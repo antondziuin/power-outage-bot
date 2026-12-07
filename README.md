@@ -1,62 +1,52 @@
 # power-outage-bot
 
-**English** | [Українська](README.uk.md)
+**Українська** | [English](README.en.md)
 
-Pure-Rust Telegram outage notification bot, Telegram Mini App, and regional schedule
-snapshot renderer for Ukrainian electricity outage schedules (DTEK, Oblenergo, and
-Power API backends).
+Pure-Rust Telegram-бот сповіщень про відключення електроенергії, Telegram Mini App та генератор регіональних знімків графіків для України (бекенди ДТЕК, обленерго та Power API).
 
-## Architecture
+## Архітектура
 
-The repository is a single Cargo workspace producing three binaries backed by six
-focused library crates, shared HTML rendering templates, and a zero-build vanilla JS
-Telegram Mini App:
+Репозиторій є єдиним Cargo workspace, що збирає три бінарники поверх шести бібліотечних крейтів, спільних HTML-шаблонів рендера та Telegram Mini App на чистому JS без збирачів:
 
-| Component | Path | Responsibility |
+| Компонент | Шлях | Призначення |
 | --- | --- | --- |
-| Worker daemon & CLI | `apps/dtek-worker` | Telegram bot long-polling, address/channel subscriptions, schedule sync & change detection, AI assistant, operator CLI tools |
-| Telegram Mini App API | `apps/dtek-webapp` | Axum HTTP server for address selection, post settings, custom HTML template studio, live preview rendering, and AI template assistant |
-| Snapshot generator | `apps/dtek-snapshot` | Headless regional schedule fetcher, PNG renderer, and git data-repo publisher |
-| Core domain & auth | `crates/dtek-core` | Configuration loader, schedule models, change diffing, Telegram `initData` and signed launch-token crypto |
-| SQLite storage | `crates/dtek-storage` | WAL-mode SQLite stores for subscriptions, resolved schedule history, drafts, grants, and retention |
-| Network & Telegram | `crates/dtek-net` | Telegram Bot API client, send gates/queues, Data API client, Mykolaiv/DTEK/OE fetchers, proxy enforcement |
-| HTML/PNG renderer | `crates/dtek-render` | Safe HTML/CSS allowlist validator, built-in/custom template renderers, `chrome-headless-shell` CDP pool |
-| AI & MCP clients | `crates/dtek-ai` | OpenAI client, Power MCP evidence-backed Q&A assistant, and HTML template studio assistant |
-| Bot workflows | `crates/dtek-bot-logic` | Command/FSM handlers, channel publisher, shared Data API address manager, admin panel |
-| End-to-end tests | `crates/dtek-integration-tests` | Full-stack integration tests across worker, webapp, renderer, storage, and snapshot pipelines |
-| Schedule templates | `templates/html/` | Built-in HTML/CSS/SVG/JS schedule card templates (single-group, all-groups, numeric, Mykolaiv) |
-| Mini App frontend | `web/wwwroot/` & `web/tests/` | Telegram Mini App UI (address wizard, post settings, visual/code template studio) and Node test suite |
+| Воркер-демон і CLI | `apps/dtek-worker` | Telegram long-polling, адресні та канальні підписки, синхронізація графіків і виявлення змін, AI-асистент, операторські CLI-утиліти |
+| API Telegram Mini App | `apps/dtek-webapp` | Axum HTTP-сервер для вибору адреси, налаштувань поста, студії кастомних HTML-шаблонів, живого прев’ю PNG та AI-асистента шаблонів |
+| Генератор знімків | `apps/dtek-snapshot` | Headless-збір регіональних графіків, рендер PNG та публікація в git-репозиторій даних |
+| Доменна логіка й автентифікація | `crates/dtek-core` | Завантаження конфігурації, моделі графіків, порівняння змін, криптографія `initData` і підписаних launch-токенів Telegram |
+| Сховище SQLite | `crates/dtek-storage` | WAL-бази SQLite для підписок, історії розв’язаних графіків, чернеток, грантів і політики ретеншну |
+| Мережа та Telegram | `crates/dtek-net` | Клієнт Telegram Bot API, черги й ліміти надсилання, клієнт Data API, колектори Миколаїв/ДТЕК/ОЕ, примусове проксування |
+| HTML/PNG рендерер | `crates/dtek-render` | Валідатор HTML/CSS за суворим allowlist, вбудовані й кастомні рендерери шаблонів, пул `chrome-headless-shell` через CDP |
+| AI та MCP клієнти | `crates/dtek-ai` | Клієнт OpenAI, Q&A-асистент на базі Power MCP із перевіркою доказів та AI-асистент студії шаблонів |
+| Логіка бота | `crates/dtek-bot-logic` | Обробники команд і FSM, публікація в канали, керування спільними адресами Data API, адмін-панель |
+| End-to-end тести | `crates/dtek-integration-tests` | Повностекові інтеграційні тести воркера, Mini App, рендерера, сховища та генератора знімків |
+| Шаблони графіків | `templates/html/` | Вбудовані HTML/CSS/SVG/JS шаблони карток графіків (одна черга, усі черги, числові, Миколаїв) |
+| Фронтенд Mini App | `web/wwwroot/` і `web/tests/` | UI Telegram Mini App (майстер адреси, налаштування поста, візуальний/кодовий редактор шаблонів) і Node-тести |
 
-## Key Features
+## Основні можливості
 
-- **Personal & Channel Subscriptions**: Track specific addresses (city/street/house) or
-  all regional queues across 18 Ukrainian regions.
-- **Schedule Change Marks**: Visual diff highlights (added/removed/changed half-hour slots)
-  and optional current-time indicators rendered consistently in both images and captions.
-- **Telegram Mini App & Template Studio**: Interactive address selector, per-subscription
-  post settings, visual/code HTML template editor with live PNG preview, strict allowlist
-  validation, and optional AI template assistant.
-- **Headless Chromium Rendering**: Renders crisp PNG schedule cards via
-  `chrome-headless-shell` over CDP without requiring Node or Playwright at runtime.
-- **Data API & MCP Integration**: Optional integration with a central Power API service
-  for shared subscriptions, change feeds, and MCP-backed schedule Q&A.
+- **Персональні та канальні підписки**: відстеження конкретних адрес (населений пункт / вулиця / будинок) або всіх черг регіону в 18 регіонах України.
+- **Графічні позначки змін**: візуальне підсвічування доданих, скасованих і змінених півгодинних слотів та опціональний індикатор поточного часу як на зображеннях, так і в підписах.
+- **Telegram Mini App і студія шаблонів**: інтерактивний вибір адреси, налаштування вигляду поста для кожної підписки, візуальний/кодовий HTML-редактор із живим PNG-прев’ю, суворою allowlist-валідацією та опціональним AI-асистентом.
+- **Рендер через headless Chromium**: формування чітких PNG-карток через `chrome-headless-shell` по CDP без потреби в Node.js чи Playwright у рантаймі.
+- **Інтеграція з Data API та MCP**: опціональне підключення до центрального сервісу Power API для спільних підписок, стрічок змін і Q&A-асистента поверх MCP.
 
-## Prerequisites
+## Вимоги
 
-- **Rust** (`rust-toolchain.toml` pins `1.100.0` with `clippy` and `rustfmt`)
-- **Node.js 20+** (only for running the frontend unit tests in `web/tests/`)
-- **Chromium / `chrome-headless-shell`** (at runtime for PNG rendering)
+- **Rust** (`rust-toolchain.toml` фіксує `1.100.0` з `clippy` та `rustfmt`)
+- **Node.js 20+** (лише для запуску фронтенд-тестів у `web/tests/`)
+- **Chromium / `chrome-headless-shell`** (у рантаймі для рендера PNG)
 
-## Quickstart
+## Швидкий старт
 
-1. Copy the example configuration files and fill in your secrets locally (never commit them):
+1. Скопіюйте приклади конфігурацій і заповніть секрети локально (ніколи не комітьте їх):
 
    ```bash
    cp config/worker.example.json worker.json
    cp config/web.example.json web.json
    ```
 
-2. Build and test the Rust workspace:
+2. Зберіть і протестуйте Rust-воркспейс:
 
    ```bash
    cargo clippy --locked --workspace --all-targets -- -D warnings
@@ -64,13 +54,13 @@ Telegram Mini App:
    cargo build --locked --release --bins
    ```
 
-3. Run the Mini App & template JavaScript test suite:
+3. Запустіть JavaScript-тести Mini App та шаблонів:
 
    ```bash
    node --test web/tests/*.test.cjs
    ```
 
-4. Inspect CLI options and run the services:
+4. Перевірте параметри CLI та запустіть сервіси:
 
    ```bash
    ./target/release/dtek-worker --help
@@ -78,22 +68,22 @@ Telegram Mini App:
    ./target/release/dtek-snapshot --help
    ```
 
-   Start the worker and Mini App using your local config:
+   Запуск воркера та Mini App із локальними конфігами:
 
    ```bash
    DTEK_CONFIG_FILE=./worker.json ./target/release/dtek-worker
    DTEK_CONFIG_FILE=./web.json ./target/release/dtek-webapp --contentRoot ./web --urls http://127.0.0.1:8091
    ```
 
-## Deployment
+## Розгортання
 
-Hardened systemd unit templates and environment examples are provided in:
+Захищені шаблони `systemd`-юнітів та приклади файлів середовища доступні тут:
 
-- `config/worker.env.example` & `config/web.env.example`
+- `config/worker.env.example` і `config/web.env.example`
 - `deploy/systemd/dtek-bot.service.example`
 - `deploy/systemd/dtek-bot-web.service.example`
 
-## License
+## Ліцензія
 
-Licensed under the **GNU General Public License v3.0 only** (`GPL-3.0-only`).
-See [`LICENSE`](./LICENSE) for the full license text.
+Ліцензовано за **GNU General Public License v3.0 only** (`GPL-3.0-only`).
+Повний текст дивіться у [`LICENSE`](./LICENSE).
