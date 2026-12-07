@@ -1,0 +1,41 @@
+<!doctype html><html lang="uk"><head><meta charset="utf-8"><style>
+body{margin:0;padding:20px;background:#e5e5e7;color:#1d2129;font-family:Segoe UI,Arial,sans-serif;}
+.page{min-width:760px;padding:20px;background:#f8f8f9;border-radius:24px;}
+.schedule-table{width:100%;border-collapse:separate;border-spacing:4px;}
+.schedule-table th{padding:6px;font-size:14px;text-align:center;}
+.schedule-table td{padding:0;}
+.schedule-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;}
+.schedule-slot{padding:8px 4px;border:1px solid #d7d8dd;border-radius:8px;text-align:center;}
+.schedule-time{font-size:15px;}
+.schedule-time-half-left,.schedule-time-half-right{display:inline-block;width:50%;}
+.schedule-time-half-left{text-align:right;}
+.schedule-time-half-right{text-align:left;}
+.schedule-state-yes{background:#ffffff;color:#1d2129;}
+.schedule-state-no{background:#182a4a;color:#ffffff;}
+.schedule-state-maybe{background:#d4d6db;color:#1d2129;}
+.schedule-state-first{background:linear-gradient(90deg,#182a4a 0 50%,#ffffff 50% 100%);}
+.schedule-state-first .schedule-time-half-left{color:#ffffff;}
+.schedule-state-first .schedule-time-half-right{color:#1d2129;}
+.schedule-state-second{background:linear-gradient(90deg,#ffffff 0 50%,#182a4a 50% 100%);}
+.schedule-state-second .schedule-time-half-left{color:#1d2129;}
+.schedule-state-second .schedule-time-half-right{color:#ffffff;}
+.schedule-state-mfirst{background:linear-gradient(90deg,#d4d6db 0 50%,#ffffff 50% 100%);}
+.schedule-state-mfirst .schedule-time-half-left{color:#1d2129;}
+.schedule-state-mfirst .schedule-time-half-right{color:#1d2129;}
+.schedule-state-msecond{background:linear-gradient(90deg,#ffffff 0 50%,#d4d6db 50% 100%);}
+.schedule-state-msecond .schedule-time-half-left{color:#1d2129;}
+.schedule-state-msecond .schedule-time-half-right{color:#1d2129;}
+.schedule-state-nmfirst{background:linear-gradient(90deg,#182a4a 0 50%,#d4d6db 50% 100%);}
+.schedule-state-nmfirst .schedule-time-half-left{color:#ffffff;}
+.schedule-state-nmfirst .schedule-time-half-right{color:#1d2129;}
+.schedule-state-nmsecond{background:linear-gradient(90deg,#d4d6db 0 50%,#182a4a 50% 100%);}
+.schedule-state-nmsecond .schedule-time-half-left{color:#1d2129;}
+.schedule-state-nmsecond .schedule-time-half-right{color:#ffffff;}
+</style></head>
+<body data-schedule-layout="numeric"><main class="page" data-schedule-container>
+<h1>Графік відключень</h1>
+<p>{{region}} · {{date}} · {{weekday}}</p>
+<p>{{address}} {{group}}</p>
+{{schedule}}
+<p>Оновлено: {{updatedAt}}</p>
+<footer></footer></main></body></html>

@@ -1,0 +1,452 @@
+:root {
+  color-scheme: var(--tg-color-scheme, light);
+  --bg-1: var(--tg-theme-secondary-bg-color, #f0f5f4);
+  --bg-2: var(--tg-theme-secondary-bg-color, #e8f1ef);
+  --card: var(--tg-theme-bg-color, #ffffff);
+  --ink: var(--tg-theme-text-color, #102024);
+  --muted: var(--tg-theme-hint-color, #4e6469);
+  --accent: var(--tg-theme-button-color, #127f74);
+  --accent-strong: var(--tg-theme-button-color, #0f695f);
+  --button-text: var(--tg-theme-button-text-color, #ffffff);
+  --line: color-mix(in srgb, var(--ink) 18%, transparent);
+  --chip: color-mix(in srgb, var(--accent) 10%, var(--card));
+  --danger: var(--tg-theme-destructive-text-color, #b23e3e);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  color: var(--ink);
+  background: var(--bg-1);
+  padding: 18px;
+}
+
+.shell {
+  max-width: 640px;
+  margin: 0 auto;
+  animation: reveal 320ms ease-out;
+}
+
+.card {
+  background: var(--card);
+  border: 1px solid rgba(16, 32, 36, 0.08);
+  border-radius: 24px;
+  box-shadow: 0 20px 45px rgba(16, 32, 36, 0.12);
+  padding: 20px;
+}
+
+.hero {
+  margin-bottom: 16px;
+}
+
+.eyebrow {
+  margin: 0;
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 800;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+}
+
+h1 {
+  margin: 8px 0 6px;
+  line-height: 1.15;
+  font-size: 28px;
+}
+
+.sub {
+  margin: 0;
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1.45;
+}
+
+.field {
+  margin-top: 14px;
+}
+
+label,
+.field-title {
+  display: block;
+  font-size: 13px;
+  font-weight: 700;
+  margin-bottom: 6px;
+}
+
+input,
+select,
+button {
+  width: 100%;
+  border-radius: 14px;
+  border: 1px solid var(--line);
+  font: inherit;
+}
+
+input,
+select {
+  padding: 11px 12px;
+  background: var(--card);
+  color: var(--ink);
+}
+
+select {
+  appearance: none;
+  background-image:
+    linear-gradient(45deg, transparent 50%, var(--muted) 50%),
+    linear-gradient(135deg, var(--muted) 50%, transparent 50%);
+  background-position:
+    calc(100% - 18px) calc(50% - 2px),
+    calc(100% - 12px) calc(50% - 2px);
+  background-size: 6px 6px, 6px 6px;
+  background-repeat: no-repeat;
+  padding-right: 34px;
+}
+
+/* A solid ring: the old 28% tint of the accent did not reach the 3:1 contrast a focus indicator needs. */
+input:focus-visible,
+select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-color: var(--accent);
+}
+
+.autocomplete {
+  position: relative;
+}
+
+.dropdown {
+  position: absolute;
+  top: 100%;
+  left: 0;
+  right: 0;
+  z-index: 40;
+  margin-top: 6px;
+  border: 1px solid rgba(16, 32, 36, 0.14);
+  border-radius: 12px;
+  background: var(--card);
+  box-shadow: 0 14px 28px rgba(16, 32, 36, 0.14);
+  max-height: 240px;
+  overflow: auto;
+}
+
+.item {
+  width: 100%;
+  border: 0;
+  border-bottom: 1px solid rgba(16, 32, 36, 0.06);
+  border-radius: 0;
+  background: var(--card);
+  text-align: left;
+  padding: 10px 12px;
+  font-size: 14px;
+  color: var(--ink);
+  cursor: pointer;
+}
+
+.item:last-child {
+  border-bottom: 0;
+}
+
+.item:hover,
+.item.active {
+  background: var(--chip);
+}
+
+.hint {
+  margin: 6px 2px 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.actions {
+  margin-top: 18px;
+}
+
+.primary-btn,
+#confirmBtn,
+#groupReviewConfirmBtn {
+  padding: 12px;
+  border: 0;
+  font-weight: 800;
+  background: linear-gradient(135deg, var(--accent), var(--accent-strong));
+  color: var(--button-text);
+  cursor: pointer;
+  min-height: 46px;
+}
+
+.primary-btn:disabled,
+#confirmBtn:disabled,
+#groupReviewConfirmBtn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.review-panel {
+  margin-top: 18px;
+  padding: 14px;
+  border: 1px solid rgba(16, 32, 36, 0.12);
+  border-radius: 14px;
+  background: var(--chip);
+}
+
+.review-text {
+  margin: 0;
+  color: var(--ink);
+  font-size: 14px;
+  line-height: 1.45;
+  white-space: pre-line;
+}
+
+.review-text + .review-text {
+  margin-top: 6px;
+}
+
+.lines-options-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+  margin-bottom: 6px;
+}
+
+.line-option-btn {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 10px 14px;
+  background: var(--card);
+  border: 1.5px solid var(--line);
+  border-radius: 12px;
+  color: var(--ink);
+  font-family: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+  transition: all 150ms ease-in-out;
+}
+
+.line-option-btn:hover {
+  background: var(--chip);
+  border-color: var(--accent);
+}
+
+.line-option-btn.selected {
+  background: var(--chip);
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+
+.line-radio {
+  font-size: 16px;
+  color: var(--accent);
+  line-height: 1;
+}
+
+.line-label {
+  flex: 1;
+  font-weight: 700;
+}
+
+.line-group {
+  padding: 3px 8px;
+  background: var(--chip);
+  border-radius: 8px;
+  font-size: 13px;
+  color: var(--accent-strong);
+  font-weight: 700;
+}
+
+.line-option-btn.selected .line-group {
+  background: var(--accent);
+  color: #ffffff;
+}
+
+.review-actions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.review-actions.single-action {
+  grid-template-columns: 1fr;
+}
+
+.review-actions button {
+  width: 100%;
+  min-height: 44px;
+}
+
+.ghost-btn {
+  background: var(--card);
+  border: 1px solid var(--line);
+  color: var(--ink);
+  font-weight: 700;
+  padding: 10px 12px;
+}
+
+.ghost-btn:hover {
+  background: var(--chip);
+}
+
+.status {
+  min-height: 20px;
+  margin: 12px 2px 0;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.status.error {
+  color: var(--danger);
+}
+
+.loading-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 999;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: color-mix(in srgb, var(--bg-1) 70%, rgba(16, 32, 36, 0.45));
+  backdrop-filter: blur(2px);
+}
+
+.loading-overlay[hidden] {
+  display: none !important;
+}
+
+.loading-card {
+  min-width: 180px;
+  padding: 14px 16px;
+  border-radius: 16px;
+  border: 1px solid rgba(16, 32, 36, 0.12);
+  background: var(--card);
+  box-shadow: 0 16px 30px rgba(16, 32, 36, 0.18);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+}
+
+.spinner {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  border: 2px solid color-mix(in srgb, var(--accent) 25%, #ffffff);
+  border-top-color: var(--accent);
+  animation: spin 700ms linear infinite;
+}
+
+.loading-text {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+body.is-loading {
+  overflow: hidden;
+}
+
+@keyframes reveal {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (max-width: 540px) {
+  body {
+    padding: 12px;
+  }
+
+  .card {
+    border-radius: 18px;
+    padding: 14px;
+  }
+
+  h1 {
+    font-size: 22px;
+  }
+
+  .review-panel {
+    padding: 12px;
+    border-radius: 12px;
+  }
+
+  .review-actions {
+    grid-template-columns: 1fr;
+  }
+
+  .review-actions button {
+    min-height: 46px;
+    font-size: 15px;
+  }
+}
+
+body {
+  padding-top: calc(16px + max(var(--tg-content-safe-area-inset-top, 0px), env(safe-area-inset-top, 0px)));
+  padding-right: calc(12px + max(var(--tg-content-safe-area-inset-right, 0px), env(safe-area-inset-right, 0px)));
+  padding-bottom: calc(24px + max(var(--tg-content-safe-area-inset-bottom, 0px), env(safe-area-inset-bottom, 0px)));
+  padding-left: calc(12px + max(var(--tg-content-safe-area-inset-left, 0px), env(safe-area-inset-left, 0px)));
+}
+
+[hidden] { display: none !important; }
+button { cursor: pointer; }
+button:disabled { cursor: not-allowed; }
+button:focus-visible, summary:focus-visible {
+  outline: 3px solid var(--accent);
+  outline-offset: 3px;
+}
+h1:focus { outline: none; }
+h2 { font-size: 19px; line-height: 1.35; margin: 0 0 12px; }
+input, select { font-size: 16px; }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.wizard-progress { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin-top: 20px; }
+.wizard-progress span { border-top: 3px solid var(--line); padding-top: 8px; font-size: 11px; color: var(--muted); }
+.wizard-progress span.active { border-color: var(--accent); color: var(--ink); font-weight: 700; }
+.wizard-panel { margin-top: 24px; }
+.choice-list { border: 0; margin: 0; padding: 0; }
+.choice-card { display: flex; align-items: flex-start; gap: 12px; padding: 16px; margin: 12px 0; border: 1px solid var(--line); border-radius: 14px; cursor: pointer; }
+.choice-card:has(input:checked) { border-color: var(--accent); background: var(--chip); }
+.choice-card input { flex: 0 0 20px; width: 20px; height: 20px; margin: 2px 0 0; accent-color: var(--accent); }
+.choice-card strong { display: block; font-size: 15px; line-height: 1.4; }
+.choice-card strong small { display: inline-block; color: var(--accent); font-size: 11px; margin-left: 4px; }
+.choice-card span span { display: block; color: var(--muted); font-size: 13px; line-height: 1.5; font-weight: 400; margin-top: 5px; }
+.wizard-actions { display: grid; grid-template-columns: minmax(74px, 1fr) minmax(0, 2fr); gap: 10px; margin-top: 24px; }
+.wizard-actions button { min-height: 48px; }
+.wizard-details { margin-top: 20px; border-top: 1px solid var(--line); padding-top: 14px; }
+.wizard-details summary { cursor: pointer; color: var(--muted); padding: 8px 0; }
+.setup-summary { margin: 0 0 18px; padding: 16px; border-radius: 14px; background: var(--chip); overflow-wrap: anywhere; }
+.setup-summary dt { color: var(--muted); font-size: 12px; margin: 14px 0 4px; }
+.setup-summary dt:first-child { margin-top: 0; }
+.setup-summary dd { font-size: 15px; line-height: 1.45; font-weight: 600; margin: 0; }
+.status { line-height: 1.5; overflow-wrap: anywhere; }
+@media (max-width: 340px) {
+  .wizard-actions { grid-template-columns: 1fr; }
+  .wizard-progress { gap: 4px; }
+  .wizard-progress span { font-size: 10px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .shell { animation: none; }
+  /* The spinner still says "working", only slower. */
+  .spinner { animation-duration: 2.4s; }
+  .line-option-btn { transition: none; }
+}

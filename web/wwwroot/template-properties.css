@@ -1,0 +1,114 @@
+.template-properties { position:relative; min-width:0; background:var(--paper); border-left:1px solid var(--line); color:var(--ink); }
+.template-properties [hidden] { display:none!important; }
+.properties-empty { padding:34px 24px; color:var(--muted); text-align:center; }
+.properties-empty>span { display:grid; place-items:center; width:48px; height:48px; margin:0 auto 17px; border:1px dashed #bacdc5; border-radius:12px; color:var(--accent); font-size:27px; }
+.properties-empty h2 { color:var(--ink); font-size:15px; }
+.properties-empty p { font-size:12px; line-height:1.7; margin:9px 0 0; }
+.properties-header { display:flex; align-items:center; justify-content:space-between; gap:10px; padding:18px 16px 14px; border-bottom:1px solid var(--line); background:var(--paper); }
+.properties-header>div { min-width:0; }
+.properties-kind { font-size:10px; font-weight:700; text-transform:uppercase; letter-spacing:.8px; color:var(--accent); margin:0 0 7px; }
+.properties-header h2 { font-size:14px; line-height:1.4; overflow-wrap:anywhere; max-height:60px; overflow:auto; }
+.property-close { display:grid; place-items:center; align-self:flex-start; flex:0 0 36px; width:36px; min-height:36px; border:0; border-radius:8px; background:transparent; color:var(--muted); font-size:25px; cursor:pointer; }
+.property-close:hover { background:var(--soft); }
+.property-actions { display:flex; gap:6px; padding:10px 16px; border-bottom:1px solid var(--line); }
+.property-actions button { min-height:36px; padding:6px 10px; border:1px solid var(--line); border-radius:7px; background:white; color:var(--ink); font-size:12px; font-weight:650; cursor:pointer; }
+.property-actions button:hover:not(:disabled) { border-color:var(--accent); background:var(--soft); }
+.property-actions .danger { margin-left:auto; color:var(--danger); border-color:#ecc9c4; }
+.property-actions .danger:hover:not(:disabled) { background:#fff0ed; border-color:var(--danger); }
+.property-note { margin:0; padding:10px 16px; font-size:11px; line-height:1.55; color:var(--muted); background:var(--soft); border-bottom:1px solid var(--line); }
+.properties-body { display:flex; flex-direction:column; padding:0 16px 18px; }
+.properties-body>fieldset { order:3; }
+#propertyTextRow { order:1; }
+#propertyTextFragments { order:1; }
+#propertySlotFields { order:2; }
+.property-section { min-width:0; border:0; border-bottom:1px solid var(--line); margin:0; padding:17px 0; }
+.property-section:last-child { border-bottom:0; padding-bottom:0; }
+.property-section legend { float:left; width:100%; padding:0; margin:0 0 13px; color:var(--ink); font-size:12px; font-weight:700; }
+.property-section legend~* { clear:both; }
+.property-grid+.property-grid { margin-top:12px; }
+.property-wide { grid-column:1/-1; }
+.property-font { margin-bottom:12px; }
+.property-grid { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:12px 10px; }
+.property-grid label,.property-section>label { font-size:11px; }
+.property-field { min-width:0; display:flex; flex-direction:column; gap:6px; }
+.property-field>input,.property-field>select,.property-font>select { display:block; width:100%; min-width:0; box-sizing:border-box; }
+/* Reserve the button's intrinsic width as well as its height: labels wrap identically
+   before and after an override, including with wider fallback fonts. Hidden controls
+   still cannot receive focus, pointer input or appear in the accessibility tree. */
+.property-label-row { display:flex; align-items:center; justify-content:space-between; gap:6px; min-width:0; min-height:28px; }
+.template-properties .property-label-row>.property-reset[hidden] { display:block!important; visibility:hidden; pointer-events:none; }
+.property-label-row>label { min-width:0; overflow-wrap:anywhere; font-size:11px; line-height:1.5; }
+.property-reset { flex:0 0 auto; min-height:28px; padding:4px 6px; border:1px solid var(--line); border-radius:6px; background:var(--paper); color:var(--accent-dark); font:inherit; font-size:10px; cursor:pointer; }
+.property-reset:hover { border-color:var(--accent); background:var(--soft); }
+.property-mode-label { font-size:10px; color:var(--muted); }
+.property-hint { display:block; margin:6px 0 0; color:var(--muted); font-size:11px; line-height:1.55; overflow-wrap:anywhere; }
+.property-error { display:block; margin-top:5px; color:var(--danger); font-size:11px; line-height:1.55; overflow-wrap:anywhere; }
+.property-section [aria-invalid=true] { border-color:var(--danger); }
+.property-section input:disabled { background:var(--soft); color:var(--muted); cursor:default; }
+.property-section :is(button,input,select,textarea,summary):focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+.property-fragment+.property-fragment { margin-top:14px; }
+.property-fragment>label { display:block; font-size:11px; }
+.property-section input,.property-section select { min-height:40px; font-size:12px; padding:8px 9px; border-radius:7px; }
+.property-section textarea { display:block; width:100%; min-height:68px; resize:vertical; margin-top:8px; padding:9px; border:1px solid #cbd9d5; border-radius:7px; color:var(--ink); background:white; font-size:13px; line-height:1.5; }
+.property-format-row { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:12px; margin:12px 0; }
+.property-button-group { display:flex; flex-wrap:wrap; gap:3px; }
+.property-format { display:grid; place-items:center; min-width:36px; min-height:38px; padding:7px 8px; border:1px solid var(--line); border-radius:6px; background:white; color:var(--ink); font-size:16px; font-weight:650; cursor:pointer; }
+.property-format[aria-pressed=true] { background:var(--soft); color:var(--accent-dark); border-color:var(--accent); box-shadow:inset 0 0 0 1px var(--accent); }
+/* Beside the format buttons a full «Скинути» would wrap the row and push the fields down,
+   so here it is a round mark on the corner of the button before it and takes no room. */
+.property-button-group .property-reset { position:relative; z-index:1; align-self:flex-start; width:20px; min-width:0; height:20px; min-height:0; margin:-7px 0 0 -23px; padding:0; border-radius:50%; font-size:0; box-shadow:0 1px 3px #10202433; }
+.property-button-group .property-reset::before { content:"↺"; font-size:13px; line-height:18px; }
+.property-format.italic { font-style:italic; }
+.property-format.underline { text-decoration:underline; text-underline-offset:3px; }
+.alignment-icon { display:block; width:17px; height:15px; position:relative; border-top:2px solid currentColor; border-bottom:2px solid currentColor; }
+.alignment-icon::before,.alignment-icon::after { position:absolute; content:''; height:2px; background:currentColor; left:0; }
+.alignment-icon::before { top:3px; width:11px; }
+.alignment-icon::after { top:7px; width:14px; }
+.alignment-icon.center::before { left:3px; }.alignment-icon.center::after { left:1px; }
+.alignment-icon.right::before { left:6px; }.alignment-icon.right::after { left:3px; }
+.property-color-label { margin-top:13px; }
+.property-color { display:flex; align-items:center; gap:8px; }
+.property-color input[type=color] { width:44px; height:40px; flex:0 0 44px; padding:3px; border:1px solid #cbd9d5; border-radius:7px; background:white; cursor:pointer; }
+.property-color input[type=text] { flex:1; width:0; font-family:Consolas,"Courier New",monospace; text-transform:uppercase; }
+.property-color input[aria-invalid=true] { border-color:var(--danger); }
+.property-advanced { margin-top:16px; }
+.property-advanced>summary { min-height:34px; padding:8px 0; color:var(--muted); font-size:11px; cursor:pointer; }
+.property-advanced[open]>summary { margin-bottom:7px; }
+.visually-hidden { position:absolute; width:1px; height:1px; padding:0; margin:-1px; overflow:hidden; clip:rect(0,0,0,0); white-space:nowrap; border:0; }
+@media(min-width:1350px) { .template-properties { overflow:auto; } .properties-header { position:sticky; top:0; z-index:1; } }
+@media(min-width:761px) and (max-width:1349px) {
+  .template-properties { display:none; position:fixed; z-index:8; right:18px; top:154px; width:286px; max-height:calc(100dvh - 178px); overflow:auto; border:1px solid var(--line); border-radius:13px; box-shadow:0 12px 40px #163b2c26; }
+  .template-properties.has-selection { display:block; }
+  .properties-header { position:sticky; top:0; z-index:1; }
+}
+@media(max-width:760px) {
+  .template-properties { display:none; position:fixed; z-index:20; inset:auto 0 0; max-height:43dvh; padding-bottom:env(safe-area-inset-bottom,0px); overflow:auto; overscroll-behavior:contain; border:1px solid #c4d6cd; border-bottom:0; border-radius:18px 18px 0 0; box-shadow:0 -8px 30px #163b2c24; }
+  .template-properties.has-selection { display:block; }
+  .properties-header { position:sticky; top:0; z-index:1; padding:12px 16px 10px; gap:12px; }
+  .properties-header h2 { font-size:14px; max-height:40px; }
+  .properties-kind { font-size:9px; margin-bottom:3px; }
+  .property-close { min-height:48px; width:48px; flex-basis:48px; }
+  .properties-body { padding:0 16px 17px; }
+  .property-section { padding:14px 0; }
+  .property-section input,.property-section select,.property-section textarea { font-size:16px; min-height:48px; }
+  .property-section label { font-size:12px; }
+  .property-format { min-height:48px; min-width:48px; }
+  .property-actions button { min-height:48px; }
+  .property-reset { padding:4px 8px; font-size:12px; }
+  .property-advanced>summary { min-height:48px; box-sizing:border-box; }
+  .property-format-row { justify-content:flex-start; gap:20px; }
+  .property-color input[type=color] { height:48px; width:48px; flex-basis:48px; }
+}
+@media(pointer:coarse) {
+  .property-close,.property-format,.property-actions button,.property-advanced>summary { min-height:48px; min-width:48px; }
+  .property-section input,.property-section select { min-height:48px; font-size:max(1rem,1em); }
+}
+/* Touch: the reset button stays small so every field does not grow; its tap area reaches past its edges. */
+@media(max-width:760px),(pointer:coarse) {
+  .property-label-row { min-height:32px; }
+  .property-reset { position:relative; min-height:32px; }
+  .property-reset::after { content:""; position:absolute; inset:-8px -8px -6px; }
+  .property-button-group .property-reset { width:24px; height:24px; min-height:0; margin:-9px 0 0 -27px; }
+  .property-button-group .property-reset::before { font-size:15px; line-height:22px; }
+  .property-button-group .property-reset::after { inset:-6px; }
+}

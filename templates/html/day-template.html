@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="uk">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Індивідуальний графік включень</title>
+  <link rel="stylesheet" href="schedule-shared.css">
+</head>
+<body class="day-template">
+  <div class="container day-container">
+    <section class="panel day-info" aria-label="Інформація про графік">
+      <p class="day-info-label">Індивідуальний графік включень</p>
+      <h1 class="day-info-address" id="dayAddress">Адреса</h1>
+      <p class="day-info-group" id="dayGroup">Група</p>
+      <p class="day-info-weekday" id="dayWeekday">День тижня</p>
+      <div class="day-info-badge" id="dayTemporaryBadge">
+        <img class="day-info-badge-icon" src="icons/no.svg" width="18" height="18" alt="" aria-hidden="true">
+        <span>тимчасовий графік</span>
+      </div>
+    </section>
+
+    <section class="panel day-panel" aria-label="Денний графік">
+      <div class="day-tabs" id="dayTabs" role="tablist" aria-label="Дні тижня"></div>
+      <div class="day-grid" id="dayGrid" aria-label="Погодинний графік"></div>
+
+      <div class="day-legend" aria-label="Легенда">
+        <div class="day-legend-item" id="dayLegendNowItem"><span class="day-legend-dot is-now"></span> поточний час</div>
+        <div class="day-legend-item"><span class="day-legend-dot is-yes"></span> є світло</div>
+        <div class="day-legend-item"><span class="day-legend-dot is-no"></span> немає світла</div>
+        <div class="day-legend-item"><span class="day-legend-dot is-maybe"></span> можливе відключення</div>
+        <div class="day-updated" id="lastUpdated" aria-live="polite"></div>
+      </div>
+    </section>
+  </div>
+
+  <script src="schedule-shared.js"></script>
+  <script>
+    const qs = new URLSearchParams(window.location.search);
+    Schedule.scheduleInit({
+      mode: 'day',
+      day: qs.get('day') || 'today',
+      dayEpoch: qs.get('dayEpoch') || '',
+      address: qs.get('address') || '',
+      temporary: qs.get('temporary') !== '0',
+      highlightCurrentTime: qs.get('highlightCurrentTime') === '1'
+    });
+  </script>
+</body>
+</html>

@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="uk">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Preview: Графік відключень по всіх групах</title>
+  <link rel="stylesheet" href="schedule-shared.css">
+  <link rel="stylesheet" href="day-groups-numeric.css">
+</head>
+<body class="day-groups-template">
+  <div class="container day-groups-container">
+    <section class="panel day-groups-info" aria-label="Інформація про графік">
+      <p class="day-groups-info-label">Приклад графіка відключень</p>
+      <h1 class="day-groups-info-title" id="dayGroupsTitle">Всі групи на сьогодні</h1>
+      <p class="day-groups-info-region" id="dayGroupsRegion"></p>
+      <p class="day-groups-info-weekday" id="dayGroupsWeekday"></p>
+    </section>
+
+    <section class="panel day-groups-panel" aria-label="Графік по всіх групах">
+      <p class="day-groups-columns-label">Групи</p>
+      <div class="table-wrap">
+        <table id="matrix" aria-label="Графік відключень по всіх групах"></table>
+      </div>
+
+      <div class="day-groups-legend" aria-label="Легенда">
+        <div class="day-groups-legend-item"><span class="day-legend-dot is-yes"></span> є світло</div>
+        <div class="day-groups-legend-item"><span class="day-legend-dot is-no"></span> немає світла</div>
+        <div class="day-groups-legend-item"><span class="day-legend-dot is-maybe"></span> можливе відключення</div>
+        <div class="day-groups-updated" id="lastUpdated" aria-live="polite"></div>
+      </div>
+      <p class="day-groups-hint">Кожна клітинка — одна година. Ліва половина — перші 30 хвилин, права — наступні 30 хвилин.</p>
+    </section>
+  </div>
+
+  <script>
+    (function () {
+      const todayEpoch = Date.parse('2026-11-09T00:00:00+02:00') / 1000;
+
+      const pad2 = (n) => String(n).padStart(2, '0');
+      const statePool = ['no', 'no', 'no', 'no', 'maybe', 'maybe', 'yes', 'yes', 'yes', 'yes'];
+
+      const timeZone = {};
+      for (let i = 0; i < 24; i++) {
+        const key = String(i + 1);
+        const hour = `${pad2(i)}:00`;
+        timeZone[key] = [hour, hour];
+      }
+
+      // Use the same readable 4h off / 2h possible / 4h on cycle for every group.
+      function makeGroupStates() {
+        const states = {};
+        for (let i = 0; i < 24; i++) {
+          states[String(i + 1)] = statePool[i % statePool.length];
+        }
+        return states;
+      }
+
+      // Create all 12 sample groups
+      const groupKeys = Array.from({ length: 6 }, (_, i) => [`GPV${i + 1}.1`, `GPV${i + 1}.2`]).flat();
+      const schNames = {};
+      const factDay = {};
+
+      groupKeys.forEach((gpv, idx) => {
+        const m = gpv.match(/^GPV(\d+\.\d+)$/);
+        schNames[gpv] = `Група ${m ? m[1] : idx}`;
+        factDay[gpv] = makeGroupStates();
+      });
+
+      window.__SCHEDULE__ = {
+        regionAffiliation: 'Дніпропетровська обл.',
+        preset: {
+          updateFact: "09.11.2026 13:21",
+          sch_names: schNames,
+          days_mini: { "1": "Пн", "2": "Вт", "3": "Ср", "4": "Чт", "5": "Пт", "6": "Сб", "7": "Нд" },
+          days: { "1": "Понеділок", "2": "Вівторок", "3": "Середа", "4": "Четвер", "5": "П'ятниця", "6": "Субота", "7": "Неділя" },
+          time_zone: timeZone,
+          time_type: {
+            "yes": "Є світло",
+            "no": "Немає світла",
+            "maybe": "Можливе відключення",
+            "mfirst": "Можливе відключення (1-ша половина)",
+            "msecond": "Можливе відключення (2-га половина)",
+            "first": "Немає світла (1-ша половина)",
+            "second": "Немає світла (2-га половина)"
+          },
+          data: {}
+        },
+        fact: {
+          update: "09.11.2026 13:21",
+          today: todayEpoch,
+          data: {
+            [String(todayEpoch)]: factDay
+          }
+        }
+      };
+    })();
+  </script>
+  <script src="schedule-shared.js"></script>
+  <script>
+    (function () {
+      const qs = new URLSearchParams(window.location.search);
+      const day = qs.get('day') || 'today';
+      const origInit = Schedule.scheduleInit;
+      Schedule.scheduleInit = async function (opts) {
+        await origInit.call(this, opts);
+
+        try {
+          const data = window.__SCHEDULE__;
+          if (!data) return;
+
+          const fact = data.fact || {};
+          const todayEpoch = fact.today != null ? Number(fact.today) : null;
+          let targetEpoch = todayEpoch;
+
+          if (Number.isFinite(targetEpoch)) {
+            const d = new Date(targetEpoch * 1000);
+            const longDate = new Intl.DateTimeFormat('uk-UA', {
+              timeZone: 'Europe/Kyiv', day: 'numeric', month: 'long'
+            }).format(d);
+            const weekday = new Intl.DateTimeFormat('uk-UA', {
+              timeZone: 'Europe/Kyiv', weekday: 'long'
+            }).format(d);
+
+            const titleEl = document.getElementById('dayGroupsTitle');
+            if (titleEl && longDate) {
+              titleEl.textContent = `Всі групи на ${longDate}`;
+            }
+            const weekdayEl = document.getElementById('dayGroupsWeekday');
+            if (weekdayEl && weekday) {
+              weekdayEl.textContent = weekday.charAt(0).toUpperCase() + weekday.slice(1);
+            }
+          }
+
+          const regionAff = (typeof data.regionAffiliation === 'string') ? data.regionAffiliation.trim() : '';
+          const regionEl = document.getElementById('dayGroupsRegion');
+          if (regionEl && regionAff) {
+            regionEl.textContent = regionAff;
+          }
+        } catch (_) { }
+      };
+
+      Schedule.scheduleInit({
+        mode: 'groups',
+        groupsLayout: 'numeric',
+        day: day
+      });
+    })();
+  </script>
+</body>
+</html>

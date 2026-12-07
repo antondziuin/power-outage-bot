@@ -1,0 +1,1835 @@
+//! Scheduled round-robin address sync batching (`AddressSyncScheduler`), missing-chat
+//! reconciliation, region source-outage & recovery admin alerting (`SourceSync.cs`),
+//! and batch sync orchestration (`sync_subscription_batch`, `run_scheduled_sync_tick`).
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use chrono::{DateTime, Duration, Utc};
+use serde_json::Value;
+
+use dtek_core::comparers::ordinal_ignore_case_eq;
+use dtek_core::config::TelegramChannelOutageBotOptions;
+use dtek_core::models::{
+    ChannelSubscriptionState, DtekAddressLookupDisposition, DtekAddressLookupRequest,
+    DtekRegionSnapshot, ResolvedAddressScheduleEntry, SourceSyncAlertState, SourceSyncRegionState,
+    TelegramApiResult,
+};
+use dtek_core::regions::source_id_for_region;
+
+use crate::error::BotResult;
+use crate::outage_text::{
+    build_manual_group_label, build_outage_info_change_key, extract_outage_info_change_key,
+    has_outage_info_changed, is_source_sync_error, normalize_outage_info_text,
+    SOURCE_SYNC_ERROR_PREFIX, STREET_SWAP_FAILURE_ERROR_PREFIX,
+};
+use crate::parsing::{resolve_history_notification_decision, sanitize_for_telegram_html};
+use crate::ports::{BotPorts, BotRuntimeConfig, SendLane, SendTextRequest};
+use crate::publication::flow::{
+    append_daily_change_history_entry, build_outage_info_change_notification,
+    build_relevant_schedule_for_group_log_json, build_schedule_change_notification,
+    filter_meaningful_schedule_change_details, interactive_sync_target,
+    is_data_api_personal_address, is_mykolaiv_schedule_source, is_rate_limited,
+    normalize_error_text, prune_daily_change_history, publication_notice_label,
+    publication_snapshot_fingerprint, read_schedule_version_stamp,
+    resolve_preferred_schedule_message_id, resolve_target_day_epochs, truncate_text,
+    ChangeHistoryInput, PublishResult, ScheduleChangeNotificationInput,
+};
+use crate::publication::publish::{
+    append_resolved_schedule_audit, apply_blocked_user_transition, apply_caption_refreshes,
+    deliver_missing_chat_owner_notice, handle_telegram_chat_failure,
+    pause_missing_subscription_chat, publish_all_groups_today_and_tomorrow,
+    publish_today_and_tomorrow, ChatCooldownTracker, PublishContext, PublishDayOptions,
+};
+use crate::state::{
+    is_missing_telegram_chat_error, StateCommand, StateHandle, SubscriptionSyncPatch,
+    MISSING_TELEGRAM_CHAT_PAUSE_ERROR,
+};
+
+const TELEGRAM_TEXT_SAFE_MAX_LEN: usize = 3900;
+
+/// One due scheduled sync batch produced by [`AddressSyncScheduler`].
+#[derive(Debug, Clone)]
+pub struct ScheduledAddressSyncBatch {
+    pub key: String,
+    pub subscriptions: Vec<ChannelSubscriptionState>,
+    pub spacing: Duration,
+}
+
+/// Deterministic round-robin address batch scheduler (`AddressSyncScheduler.cs`).
+#[derive(Debug, Default)]
+pub struct AddressSyncScheduler {
+    last_started_key: Option<String>,
+    next_sync_utc: Option<DateTime<Utc>>,
+}
+
+impl AddressSyncScheduler {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[must_use]
+    pub fn next_sync_utc(&self) -> Option<DateTime<Utc>> {
+        self.next_sync_utc
+    }
+
+    /// Returns the next due round-robin batch if `now_utc >= next_sync_utc`, or `None`.
+    #[must_use]
+    pub fn get_due_batch(
+        &self,
+        subscriptions: &[ChannelSubscriptionState],
+        options: &TelegramChannelOutageBotOptions,
+        now_utc: DateTime<Utc>,
+    ) -> Option<ScheduledAddressSyncBatch> {
+        if let Some(next_utc) = self.next_sync_utc {
+            if now_utc < next_utc {
+                return None;
+            }
+        }
+
+        let mut grouped: BTreeMap<String, Vec<ChannelSubscriptionState>> = BTreeMap::new();
+        for sub in subscriptions.iter().filter(|s| s.enabled) {
+            let key = build_batch_key(sub, options);
+            grouped.entry(key).or_default().push(sub.clone());
+        }
+        if grouped.is_empty() {
+            return None;
+        }
+
+        let group_count = grouped.len();
+        let selected_key = match &self.last_started_key {
+            Some(last) => grouped
+                .keys()
+                .find(|k| k.as_str() > last.as_str())
+                .or_else(|| grouped.keys().next())?
+                .clone(),
+            None => grouped.keys().next()?.clone(),
+        };
+
+        let subs = grouped.remove(&selected_key).unwrap_or_default();
+        let interval_secs = f64::from(options.sync_interval_minutes.max(1)) * 60.0;
+        let spacing_secs = (interval_secs / group_count as f64).max(1.0);
+        let spacing = Duration::milliseconds((spacing_secs * 1000.0).round() as i64);
+
+        Some(ScheduledAddressSyncBatch {
+            key: selected_key,
+            subscriptions: subs,
+            spacing,
+        })
+    }
+
+    /// Marks `batch` as started at `now_utc`, advancing `next_sync_utc`.
+    pub fn mark_started(&mut self, batch: &ScheduledAddressSyncBatch, now_utc: DateTime<Utc>) {
+        self.last_started_key = Some(batch.key.clone());
+        self.next_sync_utc = Some(now_utc + batch.spacing);
+    }
+
+    /// Advances `next_sync_utc` when there are no enabled subscriptions to process.
+    pub fn defer_empty(
+        &mut self,
+        options: &TelegramChannelOutageBotOptions,
+        now_utc: DateTime<Utc>,
+    ) {
+        self.next_sync_utc =
+            Some(now_utc + Duration::minutes(i64::from(options.sync_interval_minutes.max(1))));
+    }
+}
+
+fn build_batch_key(
+    sub: &ChannelSubscriptionState,
+    options: &TelegramChannelOutageBotOptions,
+) -> String {
+    let region = normalize_lookup_part(&sub.region_id);
+    if sub.is_all_groups_subscription
+        || sub
+            .manual_group_key
+            .as_deref()
+            .is_some_and(|m| !m.trim().is_empty())
+    {
+        return serde_json::to_string(&[region.as_str(), "groups"])
+            .unwrap_or_else(|_| format!("{region}|groups"));
+    }
+
+    let requires_city = !options
+        .regions_without_city
+        .iter()
+        .any(|r| ordinal_ignore_case_eq(r.trim(), sub.region_id.trim()));
+    let city = if requires_city {
+        normalize_lookup_part(&sub.city)
+    } else {
+        String::new()
+    };
+
+    let per_house = options
+        .region_sources
+        .get(sub.region_id.trim())
+        .is_some_and(|url| is_mykolaiv_schedule_source(Some(url)));
+    let house = if per_house {
+        normalize_lookup_part(&sub.house)
+            .replace(' ', "")
+            .replace('-', "/")
+    } else {
+        String::new()
+    };
+
+    let street = normalize_lookup_part(&sub.street);
+    serde_json::to_string(&[
+        region.as_str(),
+        "address",
+        city.as_str(),
+        street.as_str(),
+        house.as_str(),
+    ])
+    .unwrap_or_else(|_| format!("{region}|address|{city}|{street}|{house}"))
+}
+
+fn normalize_lookup_part(value: &str) -> String {
+    value
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_uppercase()
+        .replace('\\', "/")
+}
+
+/// Confirmed publication record returned from a regular sync batch for regional watch coordination.
+#[derive(Debug, Clone)]
+pub struct ConfirmedRegularPublication {
+    pub subscription_id: String,
+    pub target: String,
+    pub owner_revision: i64,
+    pub group_key: String,
+    pub use_api: bool,
+    pub data_obtained_at_utc: DateTime<Utc>,
+    pub source_updated_at: Option<DateTime<Utc>>,
+}
+
+/// Summary report returned from [`sync_subscription_batch`] / [`run_scheduled_sync_tick`].
+#[derive(Debug, Clone, Default)]
+pub struct SyncBatchReport {
+    pub batch_ran: bool,
+    pub completed: bool,
+    pub processed: usize,
+    pub failed: usize,
+    pub notified: usize,
+    pub changed_groups: usize,
+    pub changed_schedules: usize,
+    pub changed_outage_infos: usize,
+    pub confirmed: Vec<ConfirmedRegularPublication>,
+}
+
+/// Runs one scheduled sync tick: reconciles missing chats, picks the next due batch from
+/// `scheduler`, syncs it, and flushes admin source-sync alerts (`Scheduling.cs:28-67`).
+pub async fn run_scheduled_sync_tick(
+    ports: &BotPorts,
+    state: &StateHandle,
+    config: &BotRuntimeConfig,
+    cooldowns: &ChatCooldownTracker,
+    scheduler: &mut AddressSyncScheduler,
+    now_utc: DateTime<Utc>,
+) -> BotResult<SyncBatchReport> {
+    if !config.bot.enabled || config.bot.bot_token.trim().is_empty() {
+        return Ok(SyncBatchReport::default());
+    }
+
+    let ctx = PublishContext::new(
+        ports,
+        state,
+        config,
+        cooldowns,
+        SendLane::Background,
+        now_utc,
+    );
+    reconcile_missing_subscription_chats(&ctx).await?;
+
+    let enabled = state.enabled_subscriptions_snapshot();
+    let Some(batch) = scheduler.get_due_batch(&enabled, &config.bot, now_utc) else {
+        if enabled.is_empty() {
+            flush_source_sync_alerts(&ctx).await?;
+            scheduler.defer_empty(&config.bot, now_utc);
+        }
+        return Ok(SyncBatchReport::default());
+    };
+
+    scheduler.mark_started(&batch, now_utc);
+    let mut report = sync_subscription_batch(
+        &ctx,
+        &batch.subscriptions,
+        &enabled,
+        false,
+        config.data_api_configured(),
+    )
+    .await?;
+    report.batch_ran = true;
+    Ok(report)
+}
+
+/// Reconciles legacy saved missing-chat errors and delivers any pending missing-chat owner notices
+/// (`MissingChats.cs:62-109`).
+pub async fn reconcile_missing_subscription_chats(ctx: &PublishContext<'_>) -> BotResult<usize> {
+    let snap = ctx.state.snapshot();
+    let mut handled = 0;
+
+    for sub in snap.subscriptions.values() {
+        if sub.enabled && is_saved_missing_telegram_chat_error(sub.last_sync_error.as_deref()) {
+            pause_missing_subscription_chat(ctx, sub).await?;
+            handled += 1;
+            continue;
+        }
+        if !sub.enabled
+            && sub.last_sync_error.as_deref() == Some(MISSING_TELEGRAM_CHAT_PAUSE_ERROR)
+            && sub.last_owner_notified_sync_error.as_deref()
+                != Some(MISSING_TELEGRAM_CHAT_PAUSE_ERROR)
+        {
+            deliver_missing_chat_owner_notice(ctx, sub).await?;
+            handled += 1;
+        }
+    }
+
+    Ok(handled)
+}
+
+/// Checks whether a legacy saved `last_sync_error` matches `"Telegram publish failed for day <epoch>. <missing chat>"`.
+#[must_use]
+pub fn is_saved_missing_telegram_chat_error(error: Option<&str>) -> bool {
+    const PREFIX: &str = "Telegram publish failed for day ";
+    let Some(raw) = error else {
+        return false;
+    };
+    let Some(rest) = raw.strip_prefix(PREFIX) else {
+        return false;
+    };
+    let Some((epoch_str, desc)) = rest.split_once(". ") else {
+        return false;
+    };
+    epoch_str.parse::<i64>().is_ok_and(|e| e > 0)
+        && is_missing_telegram_chat_error(Some(400), Some(desc))
+}
+
+/// Synchronizes a selected batch of subscriptions grouped by `(region_id, use_api)` (`HostedService.cs:5874-6665`).
+pub async fn sync_subscription_batch(
+    ctx: &PublishContext<'_>,
+    subscriptions: &[ChannelSubscriptionState],
+    all_enabled_subscriptions: &[ChannelSubscriptionState],
+    publish_no_outages_today_notice: bool,
+    prefer_data_api: bool,
+) -> BotResult<SyncBatchReport> {
+    let mut report = SyncBatchReport {
+        batch_ran: true,
+        completed: true,
+        ..SyncBatchReport::default()
+    };
+
+    flush_source_sync_alerts(ctx).await?;
+
+    let eligible: Vec<ChannelSubscriptionState> = subscriptions
+        .iter()
+        .filter(|s| s.enabled)
+        .cloned()
+        .collect();
+    if eligible.is_empty() {
+        return Ok(report);
+    }
+
+    let mut active_count_by_chat: HashMap<String, usize> = HashMap::new();
+    for s in all_enabled_subscriptions.iter().filter(|s| s.enabled) {
+        *active_count_by_chat
+            .entry(s.channel_chat_id.to_ascii_lowercase())
+            .or_insert(0) += 1;
+    }
+
+    let tz = ctx.config.time_zone();
+    let base_data_dir = ctx.config.resolved_data_dir();
+    let routing = ctx.state.data_api_routing(ctx.config);
+
+    // Group by (region_id, use_api), isolating Data API personal addresses into single-row batches.
+    let batches: Vec<crate::data_api::DataApiScheduleBatch> =
+        if prefer_data_api && ctx.config.data_api_configured() && ctx.ports.data_api.is_some() {
+            crate::data_api::group_data_api_schedule_batches(
+                ctx.config,
+                &routing,
+                &eligible,
+                ctx.now_utc,
+            )
+        } else {
+            let mut legacy_grouped: BTreeMap<String, Vec<ChannelSubscriptionState>> =
+                BTreeMap::new();
+            for sub in eligible {
+                legacy_grouped
+                    .entry(sub.region_id.clone())
+                    .or_default()
+                    .push(sub);
+            }
+            legacy_grouped
+                .into_iter()
+                .map(
+                    |(region_id, subscriptions)| crate::data_api::DataApiScheduleBatch {
+                        region_id,
+                        use_api: false,
+                        subscriptions,
+                    },
+                )
+                .collect()
+        };
+
+    let mut admin_street_swap_alerts: HashSet<String> = HashSet::new();
+
+    for batch in batches {
+        let crate::data_api::DataApiScheduleBatch {
+            region_id,
+            use_api,
+            subscriptions: mut region_group,
+        } = batch;
+        let Some(source_url) = ctx
+            .config
+            .bot
+            .region_sources
+            .get(&region_id)
+            .filter(|u| !u.trim().is_empty())
+            .cloned()
+        else {
+            let err = format!(
+                "Region '{region_id}' is missing in TelegramChannelOutageBot:RegionSources."
+            );
+            for sub in &mut region_group {
+                report.failed += 1;
+                set_subscription_source_error(ctx, &region_id, sub, &err);
+            }
+            continue;
+        };
+
+        let include_city = ctx.config.requires_city(&region_id);
+        let region_affiliation = ctx
+            .config
+            .bot
+            .region_affiliations
+            .get(&region_id)
+            .map(String::as_str);
+
+        let mut requested_targets: HashMap<String, String> = HashMap::new();
+        let mut requested_revisions: HashMap<String, i64> = HashMap::new();
+        let mut lookups = Vec::new();
+        for sub in &region_group {
+            requested_targets.insert(sub.subscription_id.clone(), interactive_sync_target(sub));
+            requested_revisions.insert(
+                sub.subscription_id.clone(),
+                ctx.state.data_api_user_revision(sub.owner_user_id),
+            );
+            if sub.enabled
+                && sub
+                    .manual_group_key
+                    .as_deref()
+                    .is_none_or(|m| m.trim().is_empty())
+                && !sub.is_all_groups_subscription
+            {
+                lookups.push(DtekAddressLookupRequest {
+                    subscription_key: sub.subscription_id.clone(),
+                    city: if use_api {
+                        crate::fingerprints::data_api_settlement(&region_id, &sub.city).to_string()
+                    } else {
+                        sub.city.clone()
+                    },
+                    street: sub.street.clone(),
+                    house: sub.house.clone(),
+                });
+            }
+        }
+
+        let snapshot = fetch_routed_region_snapshot(
+            ctx,
+            &RoutedRegionFetchRequest {
+                region_id: &region_id,
+                source_url: &source_url,
+                affiliation: region_affiliation,
+                include_city,
+                lookups: &lookups,
+                region_group: &region_group,
+                base_data_dir: &base_data_dir,
+                routing: &routing,
+                use_api,
+            },
+        )
+        .await;
+
+        let region_data_obtained_utc = ctx.now_utc;
+
+        // Drop subscriptions whose target or revision changed while fetching.
+        region_group.retain(|sub| {
+            let Some(target) = requested_targets.get(&sub.subscription_id) else {
+                return false;
+            };
+            let Some(&rev) = requested_revisions.get(&sub.subscription_id) else {
+                return false;
+            };
+            ctx.is_requested_publication_current(&sub.subscription_id, target, rev)
+        });
+        if region_group.is_empty() {
+            continue;
+        }
+
+        if !snapshot.success {
+            let err = snapshot
+                .error
+                .unwrap_or_else(|| format!("Failed to fetch region '{region_id}'."));
+            for sub in &mut region_group {
+                report.failed += 1;
+                set_subscription_source_error(ctx, &region_id, sub, &err);
+            }
+            continue;
+        }
+
+        let Ok(schedule_root) = serde_json::from_str::<Value>(&snapshot.schedule_json) else {
+            let err = format!("Failed to parse schedule JSON for region '{region_id}'.");
+            for sub in &mut region_group {
+                report.failed += 1;
+                set_subscription_source_error(ctx, &region_id, sub, &err);
+            }
+            continue;
+        };
+
+        let region_source_updated_at =
+            read_schedule_version_stamp(&schedule_root, Some(&source_url), tz, ctx.now_utc);
+        let day_epochs = resolve_target_day_epochs(&schedule_root, tz, ctx.now_utc);
+        if day_epochs.is_empty() {
+            if use_api {
+                let note = "Графік на сьогодні або завтра відсутній у джерелі (fact.data порожній або містить лише інші дати).";
+                record_region_no_schedule_info(ctx, &region_id, note, &mut region_group);
+                continue;
+            }
+            let err = format!("Region '{region_id}' does not contain day epochs in fact.data.");
+            for sub in &mut region_group {
+                report.failed += 1;
+                set_subscription_source_error(ctx, &region_id, sub, &err);
+            }
+            continue;
+        }
+
+        clear_region_no_schedule_info(ctx, &region_id);
+
+        let mut manual_relevant_json_by_group: HashMap<String, String> = HashMap::new();
+
+        for sub in &mut region_group {
+            let expected_target = requested_targets
+                .get(&sub.subscription_id)
+                .cloned()
+                .unwrap_or_else(|| interactive_sync_target(sub));
+            let expected_rev = requested_revisions
+                .get(&sub.subscription_id)
+                .copied()
+                .unwrap_or(0);
+            if !ctx.is_requested_publication_current(
+                &sub.subscription_id,
+                &expected_target,
+                expected_rev,
+            ) {
+                continue;
+            }
+
+            if prune_daily_change_history(sub, tz, ctx.now_utc) {
+                let _ = ctx.state.post(StateCommand::PruneChangeHistory {
+                    subscription_id: sub.subscription_id.clone(),
+                    tz,
+                    now_utc: ctx.now_utc,
+                });
+            }
+
+            if sub.is_all_groups_subscription {
+                let pub_res = publish_all_groups_today_and_tomorrow(
+                    ctx,
+                    sub,
+                    &snapshot.schedule_json,
+                    &schedule_root,
+                    &day_epochs,
+                    tz,
+                )
+                .await?;
+                if pub_res.is_superseded
+                    || !ctx.is_requested_publication_current(
+                        &sub.subscription_id,
+                        &expected_target,
+                        expected_rev,
+                    )
+                {
+                    continue;
+                }
+                if !pub_res.success {
+                    report.failed += 1;
+                    set_publish_error(ctx, &region_id, sub, &pub_res, false).await?;
+                    continue;
+                }
+                if pub_res.has_pending_publish {
+                    report.completed = false;
+                    let prev_err = sub.last_sync_error.clone();
+                    record_subscription_source_recovery(ctx, &region_id, sub, prev_err.as_deref());
+                } else {
+                    let recovery_msg = format!(
+                        "✅ Синхронізацію відновлено для {} ({}).",
+                        sanitize_for_telegram_html(&sub.address_label),
+                        sanitize_for_telegram_html(&sub.channel_display_name)
+                    );
+                    clear_subscription_sync_error(ctx, &region_id, sub, &recovery_msg).await?;
+                }
+                report.confirmed.push(ConfirmedRegularPublication {
+                    subscription_id: sub.subscription_id.clone(),
+                    target: expected_target,
+                    owner_revision: expected_rev,
+                    group_key: String::new(),
+                    use_api,
+                    data_obtained_at_utc: region_data_obtained_utc,
+                    source_updated_at: region_source_updated_at,
+                });
+                report.processed += 1;
+                continue;
+            }
+
+            let lookup = snapshot.address_results.get(&sub.subscription_id);
+            let reference_schedule = use_api
+                && lookup.is_some_and(|l| {
+                    l.success && l.disposition == DtekAddressLookupDisposition::ReferenceOnly
+                });
+
+            let manual_group_key = sub
+                .manual_group_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+
+            if use_api
+                && manual_group_key.is_none()
+                && is_data_api_personal_address(sub)
+                && lookup.is_none_or(|l| !l.success)
+            {
+                if lookup.is_some_and(|l| l.is_deferred()) {
+                    continue;
+                }
+                report.failed += 1;
+                let err = lookup
+                    .and_then(|l| l.error.as_deref())
+                    .unwrap_or("Джерело ще не підтвердило графік цієї адреси.");
+                set_subscription_source_error(ctx, &region_id, sub, err);
+                continue;
+            }
+
+            let previous_group_key = sub.group_key.clone();
+            let previous_outage_info =
+                normalize_outage_info_text(sub.last_outage_info_text.as_deref());
+            let previous_outage_change_key = sub
+                .last_outage_info_change_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| extract_outage_info_change_key(previous_outage_info.as_deref()));
+
+            let effective_group_key = if let Some(ref manual) = manual_group_key {
+                Some(manual.clone())
+            } else if let Some(gk) = lookup
+                .filter(|l| l.success)
+                .and_then(|l| l.group_key.as_deref())
+                .filter(|g| !g.trim().is_empty())
+            {
+                Some(gk.to_string())
+            } else if use_api {
+                None
+            } else {
+                previous_group_key.clone()
+            };
+
+            let Some(effective_group_key) = effective_group_key else {
+                let err = lookup
+                    .and_then(|l| l.error.as_deref())
+                    .unwrap_or("Unable to determine outage group for address.");
+                notify_admins_about_street_swap_failure(
+                    ctx,
+                    &region_id,
+                    sub,
+                    err,
+                    &mut admin_street_swap_alerts,
+                )
+                .await?;
+                report.failed += 1;
+                set_subscription_error(ctx, sub, err, false).await?;
+                continue;
+            };
+
+            let group_changed = previous_group_key.as_deref().is_some_and(|prev| {
+                !prev.trim().is_empty() && !ordinal_ignore_case_eq(prev, &effective_group_key)
+            });
+
+            let resolved_outage_info = if manual_group_key.is_some() {
+                None
+            } else if lookup.is_some_and(|l| l.success) && !reference_schedule {
+                normalize_outage_info_text(lookup.and_then(|l| l.outage_info.as_deref()))
+            } else {
+                previous_outage_info.clone()
+            };
+            let resolved_outage_change_key = if manual_group_key.is_some() {
+                None
+            } else if lookup.is_some_and(|l| l.success) && !reference_schedule {
+                build_outage_info_change_key(
+                    lookup.and_then(|l| l.outage_sub_type.as_deref()),
+                    lookup.and_then(|l| l.outage_end_date.as_deref()),
+                )
+            } else {
+                previous_outage_change_key.clone()
+            };
+            let outage_info_changed = !reference_schedule
+                && manual_group_key.is_none()
+                && has_outage_info_changed(
+                    previous_outage_change_key.as_deref(),
+                    resolved_outage_change_key.as_deref(),
+                    previous_outage_info.as_deref(),
+                    resolved_outage_info.as_deref(),
+                );
+
+            let pre_patch_fp = publication_snapshot_fingerprint(sub);
+            sub.group_key = Some(effective_group_key.clone());
+            if use_api && manual_group_key.is_none() {
+                if let Some(l) = lookup
+                    .filter(|l| l.success && l.disposition == DtekAddressLookupDisposition::Normal)
+                {
+                    sub.last_confirmed_group_key = l.group_key.clone();
+                    sub.last_confirmed_line_count = l.line_count;
+                    sub.line_selection_needs_confirmation = false;
+                    if let Some(lid) = l.line_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                        sub.selected_line_id = lid.to_string();
+                    }
+                }
+            }
+            sub.group_label = Some(if let Some(ref manual) = manual_group_key {
+                build_manual_group_label(manual)
+            } else {
+                lookup
+                    .and_then(|l| l.group_label.clone())
+                    .or_else(|| sub.group_label.clone())
+                    .unwrap_or_else(|| effective_group_key.clone())
+            });
+            sub.last_outage_info_text = resolved_outage_info.clone();
+            sub.last_outage_info_change_key = resolved_outage_change_key.clone();
+            sub.updated_at_utc = ctx.now_utc;
+
+            // Persist updated group/line/outage metadata without overwriting concurrent user settings
+            let _ = ctx.state.post(StateCommand::PatchSubscriptionSync(Box::new(
+                SubscriptionSyncPatch {
+                    subscription_id: sub.subscription_id.clone(),
+                    expected_target: expected_target.clone(),
+                    expected_owner_revision: expected_rev,
+                    group_key: sub.group_key.clone(),
+                    group_label: sub.group_label.clone(),
+                    last_confirmed_group_key: sub.last_confirmed_group_key.clone(),
+                    last_confirmed_line_count: sub.last_confirmed_line_count,
+                    line_selection_needs_confirmation: sub.line_selection_needs_confirmation,
+                    selected_line_id: sub.selected_line_id.clone(),
+                    last_outage_info_text: sub.last_outage_info_text.clone(),
+                    last_outage_info_change_key: sub.last_outage_info_change_key.clone(),
+                    updated_at_utc: ctx.now_utc,
+                },
+            )));
+
+            // Manual-group resolved schedule audit entry
+            if manual_group_key.is_some() {
+                let norm_gk = effective_group_key.trim().to_string();
+                let rel_json = manual_relevant_json_by_group
+                    .entry(norm_gk.clone())
+                    .or_insert_with(|| {
+                        build_relevant_schedule_for_group_log_json(
+                            &snapshot.schedule_json,
+                            &norm_gk,
+                        )
+                        .unwrap_or_default()
+                    })
+                    .clone();
+                if !rel_json.is_empty() {
+                    let entry = ResolvedAddressScheduleEntry {
+                        entry_id: 0,
+                        captured_at_utc: ctx.now_utc,
+                        region_id: region_id.clone(),
+                        subscription_key: sub.subscription_id.clone(),
+                        city: sub.city.clone(),
+                        street: sub.street.clone(),
+                        house: sub.house.clone(),
+                        resolved_house_key: None,
+                        group_key: norm_gk,
+                        schedule_json: rel_json,
+                        address_lookup_json: None,
+                        outage_info: None,
+                        outage_sub_type: None,
+                        outage_start_date: None,
+                        outage_end_date: None,
+                        outage_update_timestamp: None,
+                    };
+                    let _ = append_resolved_schedule_audit(ctx, &entry).await;
+                }
+            }
+
+            let publish_ctx = ctx.with_pre_patch_fingerprint(Some(&pre_patch_fp));
+            let pub_res = publish_today_and_tomorrow(
+                &publish_ctx,
+                sub,
+                &snapshot.schedule_json,
+                &schedule_root,
+                &day_epochs,
+                tz,
+                PublishDayOptions {
+                    group_changed,
+                    previous_group_key: previous_group_key.as_deref(),
+                    current_group_key: Some(&effective_group_key),
+                    publish_no_outages_today_notice,
+                },
+            )
+            .await?;
+
+            if pub_res.is_superseded {
+                continue;
+            }
+            if pub_res.has_pending_publish {
+                report.completed = false;
+            }
+            if !pub_res.success {
+                report.failed += 1;
+                let suppress_recovery = lookup.is_some_and(|l| {
+                    matches!(
+                        l.disposition,
+                        DtekAddressLookupDisposition::Retained
+                            | DtekAddressLookupDisposition::ReferenceOnly
+                    )
+                }) && manual_group_key.is_none();
+                set_publish_error(ctx, &region_id, sub, &pub_res, suppress_recovery).await?;
+                continue;
+            }
+
+            let meaningful_details = filter_meaningful_schedule_change_details(
+                &pub_res.schedule_change_details,
+                ctx.now_utc,
+                tz,
+            );
+            let schedule_changed_for_notifs = !meaningful_details.is_empty();
+            if group_changed {
+                report.changed_groups += 1;
+            }
+            if schedule_changed_for_notifs {
+                report.changed_schedules += 1;
+            }
+            if outage_info_changed {
+                report.changed_outage_infos += 1;
+            }
+
+            let decision = resolve_history_notification_decision(
+                group_changed,
+                schedule_changed_for_notifs,
+                outage_info_changed,
+                sub.notify_on_schedule_changes,
+                sub.notify_on_outage_info_changes,
+            );
+            let notify_legacy_outage_info =
+                decision.notify_outage_info && !is_data_api_personal_address(sub);
+
+            if decision.should_append_history {
+                append_daily_change_history_entry(
+                    sub,
+                    &ChangeHistoryInput {
+                        group_changed: decision.group_changed_for_history,
+                        schedule_changed: decision.schedule_changed_for_history,
+                        outage_info_changed: decision.outage_info_changed_for_history,
+                        previous_group_key: previous_group_key.as_deref(),
+                        current_group_key: Some(&effective_group_key),
+                        details: if decision.schedule_changed_for_history {
+                            &meaningful_details
+                        } else {
+                            &[]
+                        },
+                        previous_outage_info: if decision.notify_outage_info {
+                            previous_outage_info.as_deref()
+                        } else {
+                            None
+                        },
+                        current_outage_info: if decision.notify_outage_info {
+                            resolved_outage_info.as_deref()
+                        } else {
+                            None
+                        },
+                    },
+                    tz,
+                    ctx.now_utc,
+                );
+                if let Some(entry) = sub.change_history.last().cloned() {
+                    let _ = ctx.state.post(StateCommand::AppendChangeHistoryEntry {
+                        subscription_id: sub.subscription_id.clone(),
+                        expected_target: interactive_sync_target(sub),
+                        entry,
+                        tz,
+                        now_utc: ctx.now_utc,
+                    });
+                }
+            }
+
+            if decision.notify_schedule || notify_legacy_outage_info {
+                report.notified += 1;
+            }
+
+            let include_address = active_count_by_chat
+                .get(&sub.channel_chat_id.to_ascii_lowercase())
+                .copied()
+                .unwrap_or(0)
+                > 1;
+
+            if decision.notify_schedule && !pub_res.main_message_published {
+                let reply_to = pub_res
+                    .notification_reply_message_id
+                    .or_else(|| resolve_preferred_schedule_message_id(sub, &day_epochs));
+                let notice_label = publication_notice_label(
+                    sub,
+                    Some(&effective_group_key),
+                    all_enabled_subscriptions,
+                );
+                let msg = build_schedule_change_notification(&ScheduleChangeNotificationInput {
+                    address_label: &notice_label,
+                    include_address,
+                    previous_group_key: previous_group_key.as_deref(),
+                    current_group_key: Some(&effective_group_key),
+                    group_changed: false,
+                    schedule_changed: schedule_changed_for_notifs,
+                    details: &meaningful_details,
+                    now_utc: ctx.now_utc,
+                    tz,
+                });
+                notify_subscription_chat(ctx, sub, &msg, reply_to).await?;
+            }
+
+            if notify_legacy_outage_info {
+                let reply_to = pub_res
+                    .notification_reply_message_id
+                    .or_else(|| resolve_preferred_schedule_message_id(sub, &day_epochs));
+                let msg = build_outage_info_change_notification(
+                    &sub.address_label,
+                    include_address,
+                    previous_outage_info.as_deref(),
+                    resolved_outage_info.as_deref(),
+                );
+                notify_subscription_chat(ctx, sub, &msg, reply_to).await?;
+            }
+
+            let is_retained_or_ref = lookup.is_some_and(|l| {
+                matches!(
+                    l.disposition,
+                    DtekAddressLookupDisposition::Retained
+                        | DtekAddressLookupDisposition::ReferenceOnly
+                )
+            }) && manual_group_key.is_none();
+
+            if is_retained_or_ref {
+                report.processed += 1;
+                continue;
+            }
+
+            if pub_res.has_pending_publish {
+                let prev_err = sub.last_sync_error.clone();
+                record_subscription_source_recovery(ctx, &region_id, sub, prev_err.as_deref());
+            } else {
+                let recovery_msg = format!(
+                    "✅ Синхронізацію відновлено для адреси {} ({}).",
+                    sanitize_for_telegram_html(&sub.address_label),
+                    sanitize_for_telegram_html(&sub.channel_display_name)
+                );
+                clear_subscription_sync_error(ctx, &region_id, sub, &recovery_msg).await?;
+            }
+
+            if !pub_res.caption_refreshes.is_empty() {
+                let post_patch_target = interactive_sync_target(sub);
+                let active_target = if publish_ctx.is_requested_publication_current(
+                    &sub.subscription_id,
+                    &post_patch_target,
+                    expected_rev,
+                ) {
+                    post_patch_target.as_str()
+                } else {
+                    expected_target.as_str()
+                };
+                let _ = apply_caption_refreshes(
+                    &publish_ctx,
+                    sub,
+                    &pub_res.caption_refreshes,
+                    active_target,
+                    expected_rev,
+                )
+                .await?;
+            }
+
+            if manual_group_key.is_some() || lookup.is_some_and(|l| l.success) {
+                report.confirmed.push(ConfirmedRegularPublication {
+                    subscription_id: sub.subscription_id.clone(),
+                    target: interactive_sync_target(sub),
+                    owner_revision: expected_rev,
+                    group_key: effective_group_key,
+                    use_api,
+                    data_obtained_at_utc: region_data_obtained_utc,
+                    source_updated_at: region_source_updated_at,
+                });
+            }
+
+            report.processed += 1;
+        }
+    }
+
+    flush_source_sync_alerts(ctx).await?;
+    report.completed = report.completed && report.failed == 0;
+    Ok(report)
+}
+
+struct RoutedRegionFetchRequest<'a> {
+    region_id: &'a str,
+    source_url: &'a str,
+    affiliation: Option<&'a str>,
+    include_city: bool,
+    lookups: &'a [DtekAddressLookupRequest],
+    region_group: &'a [ChannelSubscriptionState],
+    base_data_dir: &'a std::path::Path,
+    routing: &'a crate::data_api::DataApiRoutingState,
+    use_api: bool,
+}
+
+async fn fetch_routed_region_snapshot(
+    ctx: &PublishContext<'_>,
+    req: &RoutedRegionFetchRequest<'_>,
+) -> DtekRegionSnapshot {
+    let RoutedRegionFetchRequest {
+        region_id,
+        source_url,
+        affiliation,
+        include_city,
+        lookups,
+        region_group,
+        base_data_dir,
+        routing,
+        use_api,
+    } = *req;
+    if use_api {
+        if let (Some(api), Some(source_id)) = (&ctx.ports.data_api, source_id_for_region(region_id))
+        {
+            match api.get_region(source_id).await {
+                Ok(region) => {
+                    let mut by_legacy_key = HashMap::new();
+                    let mut preferred_groups: HashMap<String, Option<String>> = HashMap::new();
+                    let mut preferred_line_ids: HashMap<String, Option<String>> = HashMap::new();
+                    let mut previous_line_counts: HashMap<String, i32> = HashMap::new();
+                    let mut line_confirmations: HashMap<String, bool> = HashMap::new();
+                    let db_path = ctx.config.state_db_path();
+                    let bot_id = routing.bot_id;
+                    let mut bindings = ctx
+                        .ports
+                        .data_api_store
+                        .get_bindings(&db_path, bot_id)
+                        .await
+                        .unwrap_or_default();
+                    for (k, v) in &routing.saved_bindings {
+                        bindings.entry(k.clone()).or_insert_with(|| v.clone());
+                    }
+
+                    for sub in region_group {
+                        preferred_groups.insert(
+                            sub.subscription_id.clone(),
+                            sub.last_confirmed_group_key
+                                .clone()
+                                .or_else(|| sub.group_key.clone()),
+                        );
+                        preferred_line_ids.insert(
+                            sub.subscription_id.clone(),
+                            (!sub.selected_line_id.trim().is_empty())
+                                .then(|| sub.selected_line_id.clone()),
+                        );
+                        previous_line_counts
+                            .insert(sub.subscription_id.clone(), sub.last_confirmed_line_count);
+                        line_confirmations.insert(
+                            sub.subscription_id.clone(),
+                            sub.line_selection_needs_confirmation,
+                        );
+
+                        let binding_opt = bindings.get(&sub.subscription_id).or_else(|| {
+                            bindings
+                                .iter()
+                                .find(|(k, _)| k.eq_ignore_ascii_case(&sub.subscription_id))
+                                .map(|(_, v)| v)
+                        });
+                        if let Some(binding) = binding_opt {
+                            if binding.bot_id == bot_id
+                                && binding.telegram_user_id == sub.owner_user_id
+                                && binding.user_subscription_id > 0
+                            {
+                                match api
+                                    .get_subscription(
+                                        sub.owner_user_id,
+                                        binding.user_subscription_id,
+                                    )
+                                    .await
+                                {
+                                    Ok(addr) => {
+                                        let _ = crate::data_api::reference::maybe_send_reference_schedule_notice_with_state(
+                                            &db_path,
+                                            ctx.config,
+                                            sub,
+                                            &addr,
+                                            Some(&region),
+                                            ctx.ports,
+                                            Some(ctx.state),
+                                            ctx.now_utc,
+                                        )
+                                        .await;
+                                        by_legacy_key.insert(sub.subscription_id.clone(), addr);
+                                    }
+                                    Err(crate::error::BotLogicError::DataApi {
+                                        status_code: Some(404),
+                                        ..
+                                    }) => {}
+                                    Err(err) if region_group.len() == 1 => {
+                                        return DtekRegionSnapshot::failed(format!(
+                                            "Data API error: {err}"
+                                        ));
+                                    }
+                                    Err(_) => {}
+                                }
+                            }
+                        }
+                    }
+
+                    return crate::data_api::to_legacy_region_snapshot(
+                        region_id,
+                        &region,
+                        lookups,
+                        &by_legacy_key,
+                        &crate::data_api::RegionSnapshotHints {
+                            region_affiliation: affiliation,
+                            preferred_groups: Some(&preferred_groups),
+                            include_reference_schedules: true,
+                            preferred_line_ids: Some(&preferred_line_ids),
+                            previous_line_counts: Some(&previous_line_counts),
+                            line_selections_needing_confirmation: Some(&line_confirmations),
+                        },
+                        ctx.now_utc,
+                    );
+                }
+                Err(err) => {
+                    return DtekRegionSnapshot::failed(format!("Data API error: {err}"));
+                }
+            }
+        }
+    }
+
+    match ctx
+        .ports
+        .collector
+        .fetch_region_snapshot(
+            region_id,
+            source_url,
+            affiliation,
+            include_city,
+            lookups,
+            &ctx.config.bot,
+            base_data_dir,
+        )
+        .await
+    {
+        Ok(snap) => snap,
+        Err(err) => DtekRegionSnapshot::failed(err.to_string()),
+    }
+}
+
+async fn notify_subscription_chat(
+    ctx: &PublishContext<'_>,
+    sub: &ChannelSubscriptionState,
+    message: &str,
+    reply_to_message_id: Option<i32>,
+) -> BotResult<()> {
+    let quiet = ctx.state.is_quiet_chat(&sub.channel_chat_id, ctx.now_utc);
+    let res = ctx
+        .ports
+        .telegram
+        .send_text(
+            &ctx.config.bot.bot_token,
+            SendTextRequest {
+                chat_id: sub.channel_chat_id.clone(),
+                text: message.to_string(),
+                lane: ctx.lane,
+                remove_reply_keyboard: false,
+                reply_to_message_id,
+                message_thread_id: sub.message_thread_id,
+                disable_notification: quiet,
+            },
+        )
+        .await?;
+    if !res.success {
+        let _ = handle_telegram_chat_failure(ctx, sub, &res).await?;
+    }
+    Ok(())
+}
+
+// ── Error & SourceSync Bookkeeping (`SourceSync.cs` + `HostedService.cs:7872-8218`) ──
+
+async fn set_publish_error(
+    ctx: &PublishContext<'_>,
+    region_id: &str,
+    sub: &mut ChannelSubscriptionState,
+    publish_result: &PublishResult,
+    suppress_source_recovery: bool,
+) -> BotResult<()> {
+    let error = publish_result
+        .error
+        .as_deref()
+        .unwrap_or("Unknown publish error.");
+
+    if let Some(ref failure) = publish_result.telegram_failure {
+        if handle_telegram_chat_failure(ctx, sub, failure).await? {
+            return Ok(());
+        }
+        if is_rate_limited(failure) {
+            ctx.cooldowns
+                .start_cooldown(&sub.channel_chat_id, failure, ctx.now_utc, None);
+            return Ok(());
+        }
+    }
+
+    if publish_result.is_source_failure {
+        set_subscription_source_error(ctx, region_id, sub, error);
+        return Ok(());
+    }
+
+    set_subscription_error(ctx, sub, error, suppress_source_recovery).await
+}
+
+async fn set_subscription_error(
+    ctx: &PublishContext<'_>,
+    sub: &mut ChannelSubscriptionState,
+    error: &str,
+    suppress_source_recovery: bool,
+) -> BotResult<()> {
+    let normalized = normalize_error_text(error);
+    if is_source_sync_error(Some(&normalized)) {
+        let region_id = sub.region_id.clone();
+        set_subscription_source_error(ctx, &region_id, sub, &normalized);
+        return Ok(());
+    }
+
+    if !suppress_source_recovery {
+        let region_id = sub.region_id.clone();
+        let prev = sub.last_sync_error.clone();
+        record_subscription_source_recovery(ctx, &region_id, sub, prev.as_deref());
+    }
+
+    remember_owner_notified_sync_error(sub);
+    let changed = sub.last_owner_notified_sync_error.as_deref() != Some(normalized.as_str());
+    sub.last_sync_error = Some(normalized.clone());
+    sub.last_owner_notified_sync_error = Some(normalized.clone());
+    sub.updated_at_utc = ctx.now_utc;
+
+    let _ = ctx.state.post(StateCommand::SetSyncError {
+        subscription_id: sub.subscription_id.clone(),
+        last_sync_error: Some(normalized.clone()),
+        last_owner_notified_sync_error: Some(normalized.clone()),
+        clear_owner_notified: false,
+    });
+
+    if changed && sub.owner_user_id > 0 {
+        let owner_chat = sub.owner_user_id.to_string();
+        let text = format!(
+            "⚠️ Помилка синхронізації для адреси {} ({}): {}",
+            sanitize_for_telegram_html(&sub.address_label),
+            sanitize_for_telegram_html(&sub.channel_display_name),
+            sanitize_for_telegram_html(&normalized)
+        );
+        let res = ctx
+            .ports
+            .telegram
+            .send_text(
+                &ctx.config.bot.bot_token,
+                SendTextRequest {
+                    chat_id: owner_chat.clone(),
+                    text,
+                    lane: ctx.lane,
+                    remove_reply_keyboard: false,
+                    reply_to_message_id: None,
+                    message_thread_id: None,
+                    disable_notification: ctx.state.is_quiet_chat(&owner_chat, ctx.now_utc),
+                },
+            )
+            .await?;
+        if !res.success
+            && crate::state::is_blocked_user_telegram_failure(
+                &owner_chat,
+                res.status_code,
+                res.error_text.as_deref(),
+            )
+        {
+            apply_blocked_user_transition(ctx, sub.owner_user_id).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Marks a subscription with a source-side error (owner is NOT notified; tracked per region for admin alerts).
+pub fn set_subscription_source_error(
+    ctx: &PublishContext<'_>,
+    region_id: &str,
+    sub: &mut ChannelSubscriptionState,
+    error: &str,
+) {
+    let normalized = normalize_error_text(error);
+    let marked = if normalized.starts_with(SOURCE_SYNC_ERROR_PREFIX) {
+        normalized.clone()
+    } else {
+        format!("{SOURCE_SYNC_ERROR_PREFIX}{normalized}")
+    };
+    remember_owner_notified_sync_error(sub);
+    sub.last_sync_error = Some(marked.clone());
+    sub.updated_at_utc = ctx.now_utc;
+
+    let _ = ctx.state.post(StateCommand::SetSyncError {
+        subscription_id: sub.subscription_id.clone(),
+        last_sync_error: Some(marked),
+        last_owner_notified_sync_error: sub.last_owner_notified_sync_error.clone(),
+        clear_owner_notified: false,
+    });
+
+    record_subscription_source_failure(ctx, region_id, &sub.subscription_id, &normalized);
+}
+
+async fn clear_subscription_sync_error(
+    ctx: &PublishContext<'_>,
+    region_id: &str,
+    sub: &mut ChannelSubscriptionState,
+    owner_recovery_text: &str,
+) -> BotResult<()> {
+    remember_owner_notified_sync_error(sub);
+    let prev_err = sub.last_sync_error.clone();
+    let prev_owner_err = sub.last_owner_notified_sync_error.clone();
+    record_subscription_source_recovery(ctx, region_id, sub, prev_err.as_deref());
+
+    sub.last_sync_error = None;
+    sub.last_owner_notified_sync_error = None;
+    sub.updated_at_utc = ctx.now_utc;
+
+    let _ = ctx.state.post(StateCommand::SetSyncError {
+        subscription_id: sub.subscription_id.clone(),
+        last_sync_error: None,
+        last_owner_notified_sync_error: None,
+        clear_owner_notified: true,
+    });
+
+    if prev_owner_err
+        .as_deref()
+        .is_some_and(|e| !e.trim().is_empty())
+        && sub.owner_user_id > 0
+    {
+        let owner_chat = sub.owner_user_id.to_string();
+        let _ = ctx
+            .ports
+            .telegram
+            .send_text(
+                &ctx.config.bot.bot_token,
+                SendTextRequest {
+                    chat_id: owner_chat.clone(),
+                    text: owner_recovery_text.to_string(),
+                    lane: ctx.lane,
+                    remove_reply_keyboard: false,
+                    reply_to_message_id: None,
+                    message_thread_id: None,
+                    disable_notification: ctx.state.is_quiet_chat(&owner_chat, ctx.now_utc),
+                },
+            )
+            .await?;
+    }
+    Ok(())
+}
+
+fn remember_owner_notified_sync_error(sub: &mut ChannelSubscriptionState) {
+    if sub
+        .last_owner_notified_sync_error
+        .as_deref()
+        .is_none_or(|e| e.trim().is_empty())
+        && sub
+            .last_sync_error
+            .as_deref()
+            .is_some_and(|e| !e.trim().is_empty() && !is_source_sync_error(Some(e)))
+    {
+        sub.last_owner_notified_sync_error = sub.last_sync_error.clone();
+    }
+}
+
+/// Records a region-level source failure in `SourceSyncRegionState` (`SourceSync.cs:35-67`).
+pub fn record_subscription_source_failure(
+    ctx: &PublishContext<'_>,
+    region_id: &str,
+    subscription_id: &str,
+    error: &str,
+) {
+    let key = region_id.trim();
+    let snap = ctx.state.snapshot();
+    let mut region = snap
+        .source_sync_regions
+        .get(key)
+        .cloned()
+        .unwrap_or_else(|| seed_source_sync_region(&snap, key, false));
+
+    if !region.is_unavailable {
+        region.is_unavailable = true;
+        region.unavailable_since_utc = Some(ctx.now_utc);
+        region.affected_subscription_ids = region.failing_subscription_ids.clone();
+        region.pending_alerts.push(SourceSyncAlertState {
+            is_recovery: false,
+            error: error.to_string(),
+            subscription_count: 0,
+            created_at_utc: Some(ctx.now_utc),
+            message: None,
+            recipients_initialized: false,
+            pending_admin_user_ids: Vec::new(),
+        });
+    }
+
+    region.last_error = Some(error.to_string());
+    region
+        .failing_subscription_ids
+        .insert(subscription_id.to_string());
+    region
+        .affected_subscription_ids
+        .insert(subscription_id.to_string());
+
+    if let Some(alert) = region
+        .pending_alerts
+        .iter_mut()
+        .rev()
+        .find(|a| !a.is_recovery && a.message.is_none())
+    {
+        alert.error = error.to_string();
+        alert.subscription_count = region.affected_subscription_ids.len() as i32;
+    }
+
+    let _ = ctx.state.post(StateCommand::UpsertSourceSyncRegion {
+        region_id: key.to_string(),
+        state: region,
+    });
+}
+
+/// Records source recovery for a subscription and queues an admin recovery alert when all
+/// failing subscriptions in the region have recovered (`SourceSync.cs:96-149`).
+pub fn record_subscription_source_recovery(
+    ctx: &PublishContext<'_>,
+    region_id: &str,
+    sub: &mut ChannelSubscriptionState,
+    previous_error: Option<&str>,
+) {
+    let key = region_id.trim();
+    let snap = ctx.state.snapshot();
+    let mut region = match snap.source_sync_regions.get(key).cloned() {
+        Some(r) => r,
+        None => {
+            if !is_source_sync_error(previous_error) {
+                return;
+            }
+            let mut legacy = seed_source_sync_region(&snap, key, true);
+            legacy
+                .failing_subscription_ids
+                .insert(sub.subscription_id.clone());
+            legacy
+                .affected_subscription_ids
+                .insert(sub.subscription_id.clone());
+            legacy
+        }
+    };
+
+    region.failing_subscription_ids.remove(&sub.subscription_id);
+    region.failing_subscription_ids.retain(|id| {
+        snap.subscriptions.get(id).is_some_and(|existing| {
+            existing.enabled && ordinal_ignore_case_eq(&existing.region_id, key)
+        })
+    });
+
+    if region.is_unavailable && region.failing_subscription_ids.is_empty() {
+        region.is_unavailable = false;
+        region.unavailable_since_utc = None;
+        region.last_error = None;
+        if let Some(pos) = region
+            .pending_alerts
+            .iter()
+            .rposition(|a| !a.is_recovery && !a.recipients_initialized)
+        {
+            region.pending_alerts.remove(pos);
+        } else {
+            region.pending_alerts.push(SourceSyncAlertState {
+                is_recovery: true,
+                error: String::new(),
+                subscription_count: region.affected_subscription_ids.len() as i32,
+                created_at_utc: Some(ctx.now_utc),
+                message: None,
+                recipients_initialized: false,
+                pending_admin_user_ids: Vec::new(),
+            });
+        }
+    }
+
+    if is_source_sync_error(sub.last_sync_error.as_deref()) {
+        sub.last_sync_error = sub.last_owner_notified_sync_error.clone();
+    }
+
+    let _ = ctx.state.post(StateCommand::UpsertSourceSyncRegion {
+        region_id: key.to_string(),
+        state: region,
+    });
+}
+
+fn record_region_no_schedule_info(
+    ctx: &PublishContext<'_>,
+    region_id: &str,
+    status_note: &str,
+    region_group: &mut [ChannelSubscriptionState],
+) {
+    let key = region_id.trim();
+    let snap = ctx.state.snapshot();
+    let mut region = snap
+        .source_sync_regions
+        .get(key)
+        .cloned()
+        .unwrap_or_else(|| seed_source_sync_region(&snap, key, false));
+
+    region.last_status_note = Some(status_note.to_string());
+    region.last_status_at_utc = Some(ctx.now_utc);
+    region.last_status_subscription_count = region_group.len() as i32;
+
+    let _ = ctx.state.post(StateCommand::UpsertSourceSyncRegion {
+        region_id: key.to_string(),
+        state: region,
+    });
+
+    for sub in region_group {
+        remember_owner_notified_sync_error(sub);
+        if is_source_sync_error(sub.last_sync_error.as_deref()) {
+            let prev = sub.last_sync_error.clone();
+            record_subscription_source_recovery(ctx, key, sub, prev.as_deref());
+        }
+    }
+}
+
+fn clear_region_no_schedule_info(ctx: &PublishContext<'_>, region_id: &str) {
+    let key = region_id.trim();
+    let snap = ctx.state.snapshot();
+    let Some(mut region) = snap.source_sync_regions.get(key).cloned() else {
+        return;
+    };
+    if region.last_status_note.is_none()
+        && region.last_status_at_utc.is_none()
+        && region.last_status_subscription_count == 0
+    {
+        return;
+    }
+    region.last_status_note = None;
+    region.last_status_at_utc = None;
+    region.last_status_subscription_count = 0;
+    let _ = ctx.state.post(StateCommand::UpsertSourceSyncRegion {
+        region_id: key.to_string(),
+        state: region,
+    });
+}
+
+fn seed_source_sync_region(
+    snap: &dtek_core::models::BotPersistentState,
+    region_id: &str,
+    is_unavailable: bool,
+) -> SourceSyncRegionState {
+    let mut region = SourceSyncRegionState {
+        is_unavailable,
+        ..SourceSyncRegionState::default()
+    };
+    for sub in snap.subscriptions.values() {
+        if sub.enabled
+            && ordinal_ignore_case_eq(&sub.region_id, region_id)
+            && is_source_sync_error(sub.last_sync_error.as_deref())
+        {
+            region
+                .failing_subscription_ids
+                .insert(sub.subscription_id.clone());
+            region
+                .affected_subscription_ids
+                .insert(sub.subscription_id.clone());
+        }
+    }
+    region
+}
+
+/// Flushes due region source-failure and recovery admin alerts (`SourceSync.cs:274-392`).
+///
+/// Returns the number of admin messages delivered during this flush.
+pub async fn flush_source_sync_alerts(ctx: &PublishContext<'_>) -> BotResult<usize> {
+    let admin_ids: Vec<i64> = {
+        let mut seen = HashSet::new();
+        ctx.config
+            .bot
+            .admin_user_ids
+            .iter()
+            .copied()
+            .filter(|&id| id != 0 && seen.insert(id))
+            .collect()
+    };
+    if admin_ids.is_empty() {
+        return Ok(0);
+    }
+
+    let alert_delay = Duration::minutes(i64::from(
+        ctx.config.bot.source_sync_alert_delay_minutes.max(0),
+    ));
+    let snap = ctx.state.snapshot();
+    let mut sent_total = 0;
+
+    for (region_id, region_orig) in &snap.source_sync_regions {
+        if region_orig.pending_alerts.is_empty() {
+            continue;
+        }
+        let mut region = region_orig.clone();
+        let mut region_mutated = false;
+        let mut blocked_admins = HashSet::new();
+
+        for alert in &mut region.pending_alerts {
+            if !alert.is_recovery && !alert.recipients_initialized && alert_delay > Duration::zero()
+            {
+                let started = alert.created_at_utc.or(region.unavailable_since_utc);
+                if let Some(since) = started {
+                    if ctx.now_utc - since < alert_delay {
+                        continue;
+                    }
+                }
+            }
+
+            if !alert.recipients_initialized {
+                alert.pending_admin_user_ids = admin_ids.clone();
+                alert.recipients_initialized = true;
+                region_mutated = true;
+            } else {
+                let before = alert.pending_admin_user_ids.len();
+                alert
+                    .pending_admin_user_ids
+                    .retain(|id| admin_ids.contains(id));
+                if alert.pending_admin_user_ids.len() != before {
+                    region_mutated = true;
+                }
+            }
+
+            if alert.message.is_none() {
+                let region_name = ctx.config.region_display_name(region_id);
+                let msg = if alert.is_recovery {
+                    build_source_sync_recovery_admin_notification(
+                        &region_name,
+                        region_id,
+                        alert.subscription_count,
+                    )
+                } else {
+                    build_source_sync_failure_admin_notification(
+                        &region_name,
+                        region_id,
+                        &alert.error,
+                        alert.subscription_count,
+                    )
+                };
+                alert.message = Some(msg);
+                region_mutated = true;
+            }
+
+            let recipients = alert.pending_admin_user_ids.clone();
+            let message_body = alert.message.clone().unwrap_or_default();
+
+            for admin_id in recipients {
+                if blocked_admins.contains(&admin_id) {
+                    continue;
+                }
+                let admin_chat = admin_id.to_string();
+                let res = ctx
+                    .ports
+                    .telegram
+                    .send_text(
+                        &ctx.config.bot.bot_token,
+                        SendTextRequest {
+                            chat_id: admin_chat.clone(),
+                            text: sanitize_for_telegram_html(&message_body),
+                            lane: ctx.lane,
+                            remove_reply_keyboard: false,
+                            reply_to_message_id: None,
+                            message_thread_id: None,
+                            disable_notification: ctx.state.is_quiet_chat(&admin_chat, ctx.now_utc),
+                        },
+                    )
+                    .await?;
+
+                if !res.success {
+                    if crate::state::is_blocked_user_telegram_failure(
+                        &admin_chat,
+                        res.status_code,
+                        res.error_text.as_deref(),
+                    ) {
+                        apply_blocked_user_transition(ctx, admin_id).await?;
+                    }
+                    blocked_admins.insert(admin_id);
+                    if is_permanent_admin_delivery_failure(&res) {
+                        alert.pending_admin_user_ids.retain(|&id| id != admin_id);
+                        region_mutated = true;
+                    }
+                    continue;
+                }
+
+                alert.pending_admin_user_ids.retain(|&id| id != admin_id);
+                region_mutated = true;
+                sent_total += 1;
+            }
+        }
+
+        let before_alerts = region.pending_alerts.len();
+        region
+            .pending_alerts
+            .retain(|a| !a.recipients_initialized || !a.pending_admin_user_ids.is_empty());
+        if region.pending_alerts.len() != before_alerts {
+            region_mutated = true;
+        }
+
+        if region_mutated {
+            let _ = ctx.state.post(StateCommand::UpsertSourceSyncRegion {
+                region_id: region_id.clone(),
+                state: region,
+            });
+        }
+    }
+
+    Ok(sent_total)
+}
+
+#[must_use]
+pub fn build_source_sync_failure_admin_notification(
+    region_name: &str,
+    region_id: &str,
+    normalized_error: &str,
+    subscription_count: i32,
+) -> String {
+    let text = format!(
+        "⚠️ Джерело не надає графік.\n\
+         Регіон: {}\n\
+         Підписок зачеплено: {subscription_count}\n\
+         Власникам підписок повідомлення не надсилаються.\n\
+         Помилка: {normalized_error}",
+        format_region_for_admin(region_name, region_id)
+    );
+    truncate_text(&text, TELEGRAM_TEXT_SAFE_MAX_LEN)
+}
+
+#[must_use]
+pub fn build_source_sync_recovery_admin_notification(
+    region_name: &str,
+    region_id: &str,
+    recovered_subscription_count: i32,
+) -> String {
+    format!(
+        "✅ Джерело знову надає графік.\n\
+         Регіон: {}\n\
+         Відновлено підписок: {recovered_subscription_count}",
+        format_region_for_admin(region_name, region_id)
+    )
+}
+
+fn format_region_for_admin(region_name: &str, region_id: &str) -> String {
+    if region_id.trim().is_empty() {
+        return "<unknown>".to_string();
+    }
+    if region_name.trim().is_empty() || ordinal_ignore_case_eq(region_name, region_id) {
+        region_id.to_string()
+    } else {
+        format!("{region_name} ({region_id})")
+    }
+}
+
+fn is_permanent_admin_delivery_failure(result: &TelegramApiResult) -> bool {
+    !result.success
+        && (result.status_code == Some(403)
+            || (result.status_code == Some(400)
+                && result
+                    .error_text
+                    .as_deref()
+                    .is_some_and(|e| e.to_ascii_lowercase().contains("chat not found"))))
+}
+
+async fn notify_admins_about_street_swap_failure(
+    ctx: &PublishContext<'_>,
+    region_id: &str,
+    sub: &ChannelSubscriptionState,
+    error: &str,
+    dedup_keys: &mut HashSet<String>,
+) -> BotResult<()> {
+    let normalized = normalize_error_text(error);
+    if !normalized.starts_with(STREET_SWAP_FAILURE_ERROR_PREFIX) {
+        return Ok(());
+    }
+    if sub.last_sync_error.as_deref() == Some(normalized.as_str()) {
+        return Ok(());
+    }
+    let alert_key = format!(
+        "{}|{}|{}|{}|{}",
+        region_id.trim(),
+        sub.city.trim(),
+        sub.street.trim(),
+        sub.house.trim(),
+        normalized.trim()
+    );
+    if !dedup_keys.insert(alert_key) {
+        return Ok(());
+    }
+
+    let msg = truncate_text(
+        &format!(
+            "⚠️ DTEK: адреса не знайдена після retry з перевернутою вулицею.\n\
+             Регіон: {}\n\
+             Підписка: {}\n\
+             Адреса: {}\n\
+             Канал: {}\n\
+             OwnerUserId: {}\n\
+             Помилка: {normalized}",
+            if region_id.trim().is_empty() {
+                "<unknown>"
+            } else {
+                region_id.trim()
+            },
+            if sub.subscription_id.trim().is_empty() {
+                "<unknown>"
+            } else {
+                sub.subscription_id.trim()
+            },
+            if sub.address_label.trim().is_empty() {
+                "<unknown>"
+            } else {
+                sub.address_label.trim()
+            },
+            if sub.channel_display_name.trim().is_empty() {
+                "<unknown>"
+            } else {
+                sub.channel_display_name.trim()
+            },
+            sub.owner_user_id
+        ),
+        TELEGRAM_TEXT_SAFE_MAX_LEN,
+    );
+
+    let mut seen = HashSet::new();
+    for &admin_id in &ctx.config.bot.admin_user_ids {
+        if admin_id == 0 || !seen.insert(admin_id) {
+            continue;
+        }
+        let _ = ctx
+            .ports
+            .telegram
+            .send_text(
+                &ctx.config.bot.bot_token,
+                SendTextRequest {
+                    chat_id: admin_id.to_string(),
+                    text: sanitize_for_telegram_html(&msg),
+                    lane: ctx.lane,
+                    remove_reply_keyboard: false,
+                    reply_to_message_id: None,
+                    message_thread_id: None,
+                    disable_notification: false,
+                },
+            )
+            .await?;
+    }
+    Ok(())
+}

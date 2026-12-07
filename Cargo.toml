@@ -1,0 +1,119 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/dtek-core",
+    "crates/dtek-storage",
+    "crates/dtek-net",
+    "crates/dtek-render",
+    "crates/dtek-ai",
+    "crates/dtek-bot-logic",
+    "crates/dtek-integration-tests",
+    "apps/dtek-worker",
+    "apps/dtek-webapp",
+    "apps/dtek-snapshot",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "GPL-3.0-only"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "warn"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
+
+[workspace.dependencies]
+# Internal workspace crates
+dtek-core = { path = "crates/dtek-core" }
+dtek-storage = { path = "crates/dtek-storage" }
+dtek-net = { path = "crates/dtek-net" }
+dtek-render = { path = "crates/dtek-render" }
+dtek-ai = { path = "crates/dtek-ai" }
+dtek-bot-logic = { path = "crates/dtek-bot-logic" }
+dtek-webapp = { path = "apps/dtek-webapp" }
+dtek-snapshot = { path = "apps/dtek-snapshot" }
+dtek-worker = { path = "apps/dtek-worker" }
+
+# Async runtime & networking
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["rt", "codec", "compat"] }
+futures-util = "0.3"
+async-trait = "0.1"
+axum = { version = "0.8", features = ["macros", "ws"] }
+tower = { version = "0.5", features = ["util", "timeout", "limit"] }
+tower-http = { version = "0.6", features = ["fs", "trace", "set-header", "limit", "cors", "compression-gzip", "request-id"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "multipart", "gzip", "deflate", "brotli", "stream", "http2", "charset"] }
+tokio-tungstenite = "0.26"
+http = "1"
+http-body-util = "0.1"
+bytes = "1"
+url = { version = "2", features = ["serde"] }
+percent-encoding = "2"
+mime_guess = "2"
+
+# Storage & compression
+rusqlite = { version = "0.34", features = ["bundled", "functions", "hooks", "chrono", "modern_sqlite"] }
+flate2 = "1"
+
+# Serialization & data structures
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+indexmap = { version = "2", features = ["serde"] }
+lru = "0.12"
+parking_lot = "0.12"
+dashmap = "6"
+uuid = { version = "1", features = ["v4", "serde"] }
+
+# Crypto & randomness
+sha2 = "0.10"
+hmac = "0.12"
+base64 = "0.22"
+hex = "0.4"
+subtle = "2"
+rand = "0.8"
+
+# Time & text / regex
+chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = { version = "0.10", features = ["serde"] }
+regex = "1"
+fancy-regex = "0.14"
+unicode-normalization = "0.1"
+
+# HTML & CSS parsing
+scraper = { version = "0.23", default-features = false, features = ["deterministic", "errors"] }
+html5ever = "0.29"
+ego-tree = "0.10"
+cssparser = "0.35"
+
+# Observability, CLI & errors
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt", "chrono"] }
+tracing-appender = "0.2"
+clap = { version = "4", features = ["derive", "env"] }
+anyhow = "1"
+thiserror = "2"
+
+# Platform / OS
+libc = "0.2"
+fs4 = "0.13"
+
+# Testing
+wiremock = "0.6"
+tempfile = "3"
+tokio-test = "0.4"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

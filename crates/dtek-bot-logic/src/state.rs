@@ -1,0 +1,1692 @@
+//! Single-owner `LocalSet` bot runtime state, copy-on-write snapshot publication,
+//! background-to-main-loop `StateCommand` channel, quiet-hours snapshot cache,
+//! blocked-user & missing-chat & chat-rename tracking, and state normalization.
+//!
+//! Architecture (replaces C# `UpdateInterleaver : SynchronizationContext` + `AsyncLocal`):
+//! - ONLY the main update loop on the `tokio::task::LocalSet` owns and mutates `BotRuntimeState`
+//!   (held in `Rc<RefCell<BotRuntimeState>>`, never borrowed across `.await`).
+//! - Background loops read immutable `Arc<BotPersistentState>` snapshots from a `watch::Receiver`
+//!   and post mutations via `StateHandle::post` / `StateHandle::call`, which wakes the main loop's
+//!   `getUpdates` long poll via `Arc<Notify>` so mutations apply promptly without races.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use chrono::{DateTime, Utc};
+use parking_lot::RwLock;
+use rand::Rng;
+use tokio::sync::{mpsc, oneshot, watch, Notify};
+use uuid::Uuid;
+
+use dtek_core::models::{
+    BotDataApiBinding, BotDataApiBindingCutoverState, BotDataApiBootstrapCheckpoint,
+    BotPersistentState, ChannelSubscriptionState, DayMessageState, DtekDataApiSubscription,
+    SetupSessionState, SetupStep, SourceSyncRegionState, SubscriptionChangeHistoryItem,
+    TelegramChatDto, TelegramMessageDto, TelegramUpdateDto, WebAppSubmissionReceipt,
+};
+
+use crate::error::{BotLogicError, BotResult};
+use crate::parsing::{is_within_quiet_hours, kind_token, try_resolve_input_command};
+use crate::polling::{StateCheckSchedule, UpdateFailureTracker, UpdateRoute};
+use crate::ports::BotRuntimeConfig;
+
+/// Pause error recorded when Telegram returns 403 "bot was blocked by the user".
+pub const BLOCKED_BY_USER_PAUSE_ERROR: &str = "Telegram: bot was blocked by the user.";
+
+/// Pause error recorded when Telegram returns 400/403 "chat not found".
+pub const MISSING_TELEGRAM_CHAT_PAUSE_ERROR: &str = "Telegram: chat not found. Publication paused.";
+
+/// Refresh cadence for the quiet-hours chat window snapshot (`QuietHours.cs:12`).
+pub const QUIET_HOURS_REFRESH: Duration = Duration::from_secs(30);
+
+/// Pending admin broadcast confirmation state.
+#[derive(Debug, Clone)]
+pub struct PendingAdminBroadcastState {
+    pub awaiting_text: bool,
+    pub message_text: String,
+    pub created_at_utc: DateTime<Utc>,
+}
+
+/// Cached Telegram insights for one channel/group inspected in `/admin`.
+#[derive(Debug, Clone)]
+pub struct AdminChatInsights {
+    pub fetched_at_utc: DateTime<Utc>,
+    pub member_count: Option<i64>,
+    pub username: Option<String>,
+    pub title: Option<String>,
+    pub failed: bool,
+}
+
+/// Boxed payload for [`StateCommand::UpdateDataApiCache`] to keep enum size compact.
+#[derive(Debug, Default)]
+pub struct DataApiCacheUpdate {
+    pub checkpoint: Option<BotDataApiBootstrapCheckpoint>,
+    pub saved_bindings: Option<HashMap<String, BotDataApiBinding>>,
+    pub cutover_upsert: Option<BotDataApiBindingCutoverState>,
+    pub regional_activation: Option<(String, String)>,
+    pub operator_approvals: Option<HashMap<String, String>>,
+}
+
+/// Lock-free snapshot of cached Data API routing metadata shared with background loops.
+#[derive(Debug, Clone, Default)]
+pub struct DataApiRoutingSnapshot {
+    pub checkpoint: Option<BotDataApiBootstrapCheckpoint>,
+    pub saved_bindings: HashMap<String, BotDataApiBinding>,
+    pub binding_cutovers: HashMap<String, BotDataApiBindingCutoverState>,
+    pub operator_approvals: HashMap<String, String>,
+    pub regional_activations: HashMap<String, String>,
+}
+
+/// Targeted patch for background schedule/address sync metadata, preserving concurrent user
+/// edits (`enabled`, `post_appearance_settings`, `day_messages`, and deletion tombstones).
+#[derive(Debug, Clone)]
+pub struct SubscriptionSyncPatch {
+    pub subscription_id: String,
+    pub expected_target: String,
+    pub expected_owner_revision: i64,
+    pub group_key: Option<String>,
+    pub group_label: Option<String>,
+    pub last_confirmed_group_key: Option<String>,
+    pub last_confirmed_line_count: i32,
+    pub line_selection_needs_confirmation: bool,
+    pub selected_line_id: String,
+    pub last_outage_info_text: Option<String>,
+    pub last_outage_info_change_key: Option<String>,
+    pub updated_at_utc: DateTime<Utc>,
+}
+
+/// Mutation commands sent from background loops to the single-owner update loop.
+pub enum StateCommand {
+    /// Replace or insert a subscription snapshot (copy-on-write).
+    UpsertSubscription {
+        subscription: Box<ChannelSubscriptionState>,
+        reply: Option<oneshot::Sender<()>>,
+    },
+    /// Patch background-resolved group/line/outage fields if the subscription still exists
+    /// and matches `expected_target` and `expected_owner_revision`.
+    PatchSubscriptionSync(Box<SubscriptionSyncPatch>),
+    /// Update a single day message on a subscription if it still exists and matches target.
+    UpdateDayMessage {
+        subscription_id: String,
+        day_key: String,
+        day_state: Box<DayMessageState>,
+        reply: Option<oneshot::Sender<bool>>,
+    },
+    /// Remove specific obsolete or rolled-back day messages without overwriting user settings.
+    RemoveDayMessages {
+        subscription_id: String,
+        day_keys: Vec<String>,
+        updated_at_utc: DateTime<Utc>,
+    },
+    /// Prune expired daily change-history items on an existing subscription.
+    PruneChangeHistory {
+        subscription_id: String,
+        tz: chrono_tz::Tz,
+        now_utc: DateTime<Utc>,
+    },
+    /// Append a daily change-history entry on an existing subscription if target still matches.
+    AppendChangeHistoryEntry {
+        subscription_id: String,
+        expected_target: String,
+        entry: SubscriptionChangeHistoryItem,
+        tz: chrono_tz::Tz,
+        now_utc: DateTime<Utc>,
+    },
+    /// Record or clear sync error metadata on a subscription.
+    SetSyncError {
+        subscription_id: String,
+        last_sync_error: Option<String>,
+        last_owner_notified_sync_error: Option<String>,
+        clear_owner_notified: bool,
+    },
+    /// Pause a subscription because Telegram reported the destination chat is missing.
+    PauseMissingChat {
+        subscription_id: String,
+        reply: Option<oneshot::Sender<bool>>,
+    },
+    /// Record that the missing-chat notice was delivered (or owner was blocked).
+    MarkMissingChatNotified { subscription_id: String },
+    /// Mark a private recipient as blocked/unblocked and pause/resume their publications.
+    ApplyBlockedTransition {
+        user_id: i64,
+        blocked: bool,
+        occurred_at_utc: DateTime<Utc>,
+        resume_publications: bool,
+        reply: Option<oneshot::Sender<()>>,
+    },
+    /// Update `SourceSyncRegionState` for a region.
+    UpsertSourceSyncRegion {
+        region_id: String,
+        state: SourceSyncRegionState,
+    },
+    /// Record an assistant first-delivery timestamp on a subscription.
+    MarkAssistantFirstDelivery {
+        subscription_id: String,
+        accepted_at_utc: DateTime<Utc>,
+    },
+    /// Update cached Data API bootstrap checkpoint & bindings/cutovers in runtime memory.
+    UpdateDataApiCache(Box<DataApiCacheUpdate>),
+    /// Increment a user's Data API revision counter (invalidating in-flight stale deliveries).
+    BumpDataApiUserRevision { user_id: i64 },
+    /// Mark state dirty and trigger an explicit save pass.
+    RequestStateSave { reply: Option<oneshot::Sender<()>> },
+}
+
+/// Cloneable handle given to background loops for lock-free snapshot reads and state mutation posts.
+#[derive(Clone)]
+pub struct StateHandle {
+    tx: mpsc::UnboundedSender<StateCommand>,
+    wake: Arc<Notify>,
+    snapshots: watch::Receiver<Arc<BotPersistentState>>,
+    routing_snapshots: watch::Receiver<Arc<DataApiRoutingSnapshot>>,
+    quiet_hours: Arc<QuietHoursCache>,
+    data_api_revisions: Arc<RwLock<HashMap<i64, i64>>>,
+    bot_user_id: Arc<RwLock<Option<i64>>>,
+}
+
+impl StateHandle {
+    /// Returns the latest immutable snapshot of `BotPersistentState`.
+    #[must_use]
+    pub fn snapshot(&self) -> Arc<BotPersistentState> {
+        Arc::clone(&self.snapshots.borrow())
+    }
+
+    /// Returns a lock-free snapshot of local Data API routing metadata (checkpoint, bindings,
+    /// cutovers, operator approvals, and regional activations).
+    #[must_use]
+    pub fn data_api_routing(
+        &self,
+        config: &BotRuntimeConfig,
+    ) -> crate::data_api::DataApiRoutingState {
+        let snap = self.routing_snapshots.borrow();
+        crate::data_api::DataApiRoutingState {
+            bot_id: crate::data_api::resolve_data_api_bot_id(
+                self.bot_user_id(),
+                &config.bot.bot_token,
+            ),
+            checkpoint: snap.checkpoint.clone(),
+            saved_bindings: snap.saved_bindings.clone(),
+            binding_cutovers: snap.binding_cutovers.clone(),
+            operator_approvals: snap.operator_approvals.clone(),
+            regional_activations: snap.regional_activations.clone(),
+        }
+    }
+
+    /// Returns a list of currently enabled subscriptions whose recipients are not blocked.
+    #[must_use]
+    pub fn enabled_subscriptions_snapshot(&self) -> Vec<ChannelSubscriptionState> {
+        let state = self.snapshot();
+        state
+            .subscriptions
+            .values()
+            .filter(|sub| {
+                sub.enabled && !is_subscription_recipient_blocked_in_state(&state, sub, 0)
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Posts a fire-and-forget mutation to the single-owner update loop and wakes it immediately.
+    pub fn post(&self, command: StateCommand) -> BotResult<()> {
+        self.tx
+            .send(command)
+            .map_err(|_| BotLogicError::ActorClosed("state command receiver dropped".into()))?;
+        self.wake.notify_one();
+        Ok(())
+    }
+
+    /// Sends a command and awaits acknowledgment from the single-owner loop.
+    pub async fn upsert_subscription(
+        &self,
+        subscription: ChannelSubscriptionState,
+    ) -> BotResult<()> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.post(StateCommand::UpsertSubscription {
+            subscription: Box::new(subscription),
+            reply: Some(reply_tx),
+        })?;
+        reply_rx
+            .await
+            .map_err(|_| BotLogicError::ActorClosed("state actor dropped reply".into()))
+    }
+
+    /// Returns `true` if `chat_id` is currently within its configured Kyiv quiet-hours window.
+    #[must_use]
+    pub fn is_quiet_chat(&self, chat_id: &str, now_utc: DateTime<Utc>) -> bool {
+        let state = self.snapshot();
+        self.quiet_hours.is_quiet_chat(chat_id, &state, now_utc)
+    }
+
+    /// Forces the quiet-hours cache to rebuild on the next send.
+    pub fn invalidate_quiet_hours(&self) {
+        self.quiet_hours.invalidate();
+    }
+
+    /// Reads the current Data API revision counter for `user_id`.
+    #[must_use]
+    pub fn data_api_user_revision(&self, user_id: i64) -> i64 {
+        self.data_api_revisions
+            .read()
+            .get(&user_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Bumps the Data API revision counter for `user_id` atomically.
+    pub fn bump_data_api_user_revision(&self, user_id: i64) -> i64 {
+        let mut map = self.data_api_revisions.write();
+        let entry = map.entry(user_id).or_insert(0);
+        *entry = entry.saturating_add(1);
+        *entry
+    }
+
+    /// Reads the cached numeric Telegram bot user ID (if resolved via `getMe` or token prefix).
+    #[must_use]
+    pub fn bot_user_id(&self) -> Option<i64> {
+        *self.bot_user_id.read()
+    }
+
+    /// Caches the numeric Telegram bot user ID.
+    pub fn set_bot_user_id(&self, bot_id: i64) {
+        if bot_id > 0 {
+            *self.bot_user_id.write() = Some(bot_id);
+        }
+    }
+}
+
+/// Lock-free-on-read cached quiet-hours window table per chat ID (`QuietHours.cs`).
+#[derive(Default)]
+pub struct QuietHoursCache {
+    inner: RwLock<Option<QuietHoursSnapshot>>,
+}
+
+struct QuietHoursSnapshot {
+    built_at: Instant,
+    windows: HashMap<String, Vec<(i32, i32)>>,
+}
+
+impl QuietHoursCache {
+    /// Checks whether `chat_id` is currently inside any enabled quiet-hours window in Kyiv time.
+    #[must_use]
+    pub fn is_quiet_chat(
+        &self,
+        chat_id: &str,
+        state: &BotPersistentState,
+        now_utc: DateTime<Utc>,
+    ) -> bool {
+        let now_inst = Instant::now();
+        let needs_refresh = {
+            let guard = self.inner.read();
+            match guard.as_ref() {
+                None => true,
+                Some(snap) => {
+                    now_inst.saturating_duration_since(snap.built_at) >= QUIET_HOURS_REFRESH
+                }
+            }
+        };
+        if needs_refresh {
+            let mut windows: HashMap<String, Vec<(i32, i32)>> = HashMap::new();
+            for sub in state.subscriptions.values() {
+                if !sub.enabled {
+                    continue;
+                }
+                let Some(pa) = &sub.post_appearance_settings else {
+                    continue;
+                };
+                if !pa.quiet_hours_enabled {
+                    continue;
+                }
+                let cid = sub.channel_chat_id.trim();
+                if cid.is_empty() {
+                    continue;
+                }
+                let entry = windows.entry(cid.to_string()).or_default();
+                let pair = (pa.quiet_hours_start, pa.quiet_hours_end);
+                if !entry.contains(&pair) {
+                    entry.push(pair);
+                }
+            }
+            *self.inner.write() = Some(QuietHoursSnapshot {
+                built_at: now_inst,
+                windows,
+            });
+        }
+
+        let guard = self.inner.read();
+        let Some(snap) = guard.as_ref() else {
+            return false;
+        };
+        let Some(chat_windows) = snap.windows.get(chat_id.trim()) else {
+            return false;
+        };
+        let hour = now_utc
+            .with_timezone(&dtek_core::time::KYIV_TZ)
+            .format("%H")
+            .to_string()
+            .parse::<u32>()
+            .unwrap_or(0);
+        chat_windows
+            .iter()
+            .any(|&(start, end)| is_within_quiet_hours(hour, start, end))
+    }
+
+    /// Invalidates the cached snapshot immediately (e.g. after editing post settings).
+    pub fn invalidate(&self) {
+        *self.inner.write() = None;
+    }
+}
+
+/// Complete mutable state owned EXCLUSIVELY by the single-owner `LocalSet` update loop.
+pub struct BotRuntimeState {
+    pub persistent: BotPersistentState,
+    pub state_loaded: bool,
+    pub state_dirty: bool,
+    pub check_schedule: StateCheckSchedule,
+    pub failure_tracker: UpdateFailureTracker,
+    pub quarantined_update_kinds: HashSet<String>,
+
+    // Runtime caches & UI state owned by the main update loop
+    pub pending_admin_broadcasts: HashMap<i64, PendingAdminBroadcastState>,
+    pub admin_chat_insights: HashMap<String, AdminChatInsights>,
+    pub expanded_manage_settings: HashMap<i64, String>,
+    pub data_api_legacy_manage_users: HashMap<i64, bool>,
+    pub webapp_submission_retries: HashMap<(i64, String), (u32, DateTime<Utc>)>,
+    pub recent_template_editor_grants: HashMap<String, (i64, String, DateTime<Utc>)>,
+    pub missing_chat_notice_retry_at: HashMap<String, DateTime<Utc>>,
+    pub active_queued_webapp_receipt: Option<WebAppSubmissionReceipt>,
+
+    // Cached Data API local routing metadata
+    pub data_api_checkpoint: Option<BotDataApiBootstrapCheckpoint>,
+    pub data_api_saved_bindings: HashMap<String, BotDataApiBinding>,
+    pub data_api_live_subscriptions: HashMap<String, DtekDataApiSubscription>,
+    pub data_api_binding_cutovers: HashMap<String, BotDataApiBindingCutoverState>,
+    pub data_api_operator_approvals: HashMap<String, String>,
+    pub data_api_regional_activations: HashMap<String, String>,
+    pub data_api_unconfirmed_house_catalogs: HashMap<String, HashSet<String>>,
+
+    // Snapshot broadcaster & wake coordination
+    snapshot_tx: watch::Sender<Arc<BotPersistentState>>,
+    routing_tx: watch::Sender<Arc<DataApiRoutingSnapshot>>,
+    cmd_rx: mpsc::UnboundedReceiver<StateCommand>,
+    wake: Arc<Notify>,
+    quiet_hours: Arc<QuietHoursCache>,
+    data_api_revisions: Arc<RwLock<HashMap<i64, i64>>>,
+    bot_user_id: Arc<RwLock<Option<i64>>>,
+}
+
+impl BotRuntimeState {
+    /// Creates a new single-owner state paired with a cloneable `StateHandle` for background loops.
+    #[must_use]
+    pub fn new() -> (Self, StateHandle) {
+        let persistent = BotPersistentState::default();
+        let (snapshot_tx, snapshot_rx) = watch::channel(Arc::new(persistent.clone()));
+        let (routing_tx, routing_rx) = watch::channel(Arc::new(DataApiRoutingSnapshot::default()));
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let wake = Arc::new(Notify::new());
+        let quiet_hours = Arc::new(QuietHoursCache::default());
+        let data_api_revisions = Arc::new(RwLock::new(HashMap::new()));
+        let bot_user_id = Arc::new(RwLock::new(None));
+
+        let handle = StateHandle {
+            tx: cmd_tx,
+            wake: Arc::clone(&wake),
+            snapshots: snapshot_rx,
+            routing_snapshots: routing_rx,
+            quiet_hours: Arc::clone(&quiet_hours),
+            data_api_revisions: Arc::clone(&data_api_revisions),
+            bot_user_id: Arc::clone(&bot_user_id),
+        };
+
+        let runtime = Self {
+            persistent,
+            state_loaded: false,
+            state_dirty: false,
+            check_schedule: StateCheckSchedule::default(),
+            failure_tracker: UpdateFailureTracker::default(),
+            quarantined_update_kinds: HashSet::new(),
+            pending_admin_broadcasts: HashMap::new(),
+            admin_chat_insights: HashMap::new(),
+            expanded_manage_settings: HashMap::new(),
+            data_api_legacy_manage_users: HashMap::new(),
+            webapp_submission_retries: HashMap::new(),
+            recent_template_editor_grants: HashMap::new(),
+            missing_chat_notice_retry_at: HashMap::new(),
+            active_queued_webapp_receipt: None,
+            data_api_checkpoint: None,
+            data_api_saved_bindings: HashMap::new(),
+            data_api_live_subscriptions: HashMap::new(),
+            data_api_binding_cutovers: HashMap::new(),
+            data_api_operator_approvals: HashMap::new(),
+            data_api_regional_activations: HashMap::new(),
+            data_api_unconfirmed_house_catalogs: HashMap::new(),
+            snapshot_tx,
+            routing_tx,
+            cmd_rx,
+            wake,
+            quiet_hours,
+            data_api_revisions,
+            bot_user_id,
+        };
+
+        (runtime, handle)
+    }
+
+    /// Returns the shared wake notifier (used to interrupt `getUpdates` when commands arrive).
+    #[must_use]
+    pub fn wake_notifier(&self) -> Arc<Notify> {
+        Arc::clone(&self.wake)
+    }
+
+    /// Reads the cached numeric Telegram bot user ID.
+    #[must_use]
+    pub fn bot_user_id(&self) -> Option<i64> {
+        *self.bot_user_id.read()
+    }
+
+    /// Increments the cached Data API revision counter for `user_id` (`InvalidateDataApiUser`).
+    pub fn bump_data_api_user_revision(&self, user_id: i64) {
+        let mut map = self.data_api_revisions.write();
+        let entry = map.entry(user_id).or_insert(0);
+        *entry = entry.saturating_add(1);
+    }
+
+    /// Records unconfirmed house numbers for a setup house-catalog key (`DataApi.cs:587`),
+    /// keeping the map bounded to prevent unbounded memory growth.
+    pub fn remember_data_api_unconfirmed_houses(
+        &mut self,
+        key: String,
+        unconfirmed: HashSet<String>,
+    ) {
+        const MAX_UNCONFIRMED_CATALOG_KEYS: usize = 256;
+        if unconfirmed.is_empty() {
+            self.data_api_unconfirmed_house_catalogs.remove(&key);
+            return;
+        }
+        if self.data_api_unconfirmed_house_catalogs.len() >= MAX_UNCONFIRMED_CATALOG_KEYS
+            && !self.data_api_unconfirmed_house_catalogs.contains_key(&key)
+        {
+            self.data_api_unconfirmed_house_catalogs.clear();
+        }
+        self.data_api_unconfirmed_house_catalogs
+            .insert(key, unconfirmed);
+    }
+
+    /// Caches the numeric Telegram bot user ID.
+    pub fn set_bot_user_id(&self, bot_id: i64) {
+        if bot_id > 0 {
+            *self.bot_user_id.write() = Some(bot_id);
+        }
+    }
+
+    /// Publishes an immutable snapshot to all background loops.
+    pub fn publish_snapshot(&self) {
+        let _ = self.snapshot_tx.send(Arc::new(self.persistent.clone()));
+        self.publish_routing_snapshot();
+    }
+
+    /// Publishes an immutable Data API routing snapshot to all background loops.
+    pub fn publish_routing_snapshot(&self) {
+        let _ = self.routing_tx.send(Arc::new(DataApiRoutingSnapshot {
+            checkpoint: self.data_api_checkpoint.clone(),
+            saved_bindings: self.data_api_saved_bindings.clone(),
+            binding_cutovers: self.data_api_binding_cutovers.clone(),
+            operator_approvals: self.data_api_operator_approvals.clone(),
+            regional_activations: self.data_api_regional_activations.clone(),
+        }));
+    }
+
+    /// Drains and applies all queued background `StateCommand`s synchronously on the main loop.
+    /// Returns `true` if any command explicitly requested an immediate state save.
+    pub fn drain_commands(&mut self) -> bool {
+        let mut save_requested = false;
+        let mut mutated = false;
+        let mut routing_mutated = false;
+
+        while let Ok(cmd) = self.cmd_rx.try_recv() {
+            match cmd {
+                StateCommand::UpsertSubscription {
+                    subscription,
+                    reply,
+                } => {
+                    self.persistent
+                        .subscriptions
+                        .insert(subscription.subscription_id.clone(), *subscription);
+                    self.state_dirty = true;
+                    self.quiet_hours.invalidate();
+                    mutated = true;
+                    if let Some(tx) = reply {
+                        let _ = tx.send(());
+                    }
+                }
+                StateCommand::PatchSubscriptionSync(patch) => {
+                    let owner_rev = self
+                        .persistent
+                        .subscriptions
+                        .get(&patch.subscription_id)
+                        .map(|sub| {
+                            self.data_api_revisions
+                                .read()
+                                .get(&sub.owner_user_id)
+                                .copied()
+                                .unwrap_or(0)
+                        })
+                        .unwrap_or(0);
+                    if let Some(sub) = self.persistent.subscriptions.get_mut(&patch.subscription_id)
+                    {
+                        if crate::publication::flow::interactive_sync_target(sub)
+                            == patch.expected_target
+                            && owner_rev == patch.expected_owner_revision
+                        {
+                            sub.group_key = patch.group_key;
+                            sub.group_label = patch.group_label;
+                            sub.last_confirmed_group_key = patch.last_confirmed_group_key;
+                            sub.last_confirmed_line_count = patch.last_confirmed_line_count;
+                            sub.line_selection_needs_confirmation =
+                                patch.line_selection_needs_confirmation;
+                            sub.selected_line_id = patch.selected_line_id;
+                            sub.last_outage_info_text = patch.last_outage_info_text;
+                            sub.last_outage_info_change_key = patch.last_outage_info_change_key;
+                            sub.updated_at_utc = patch.updated_at_utc;
+                            self.state_dirty = true;
+                            mutated = true;
+                        }
+                    }
+                }
+                StateCommand::UpdateDayMessage {
+                    subscription_id,
+                    day_key,
+                    day_state,
+                    reply,
+                } => {
+                    let applied = if let Some(sub) =
+                        self.persistent.subscriptions.get_mut(&subscription_id)
+                    {
+                        sub.day_messages.insert(day_key, *day_state);
+                        sub.updated_at_utc = Utc::now();
+                        self.state_dirty = true;
+                        mutated = true;
+                        true
+                    } else {
+                        false
+                    };
+                    if let Some(tx) = reply {
+                        let _ = tx.send(applied);
+                    }
+                }
+                StateCommand::RemoveDayMessages {
+                    subscription_id,
+                    day_keys,
+                    updated_at_utc,
+                } => {
+                    if let Some(sub) = self.persistent.subscriptions.get_mut(&subscription_id) {
+                        let mut removed = false;
+                        for key in &day_keys {
+                            if sub.day_messages.remove(key).is_some() {
+                                removed = true;
+                            }
+                        }
+                        if removed {
+                            sub.updated_at_utc = updated_at_utc;
+                            self.state_dirty = true;
+                            mutated = true;
+                        }
+                    }
+                }
+                StateCommand::PruneChangeHistory {
+                    subscription_id,
+                    tz,
+                    now_utc,
+                } => {
+                    if let Some(sub) = self.persistent.subscriptions.get_mut(&subscription_id) {
+                        if crate::publication::flow::prune_daily_change_history(sub, tz, now_utc) {
+                            self.state_dirty = true;
+                            mutated = true;
+                        }
+                    }
+                }
+                StateCommand::AppendChangeHistoryEntry {
+                    subscription_id,
+                    expected_target,
+                    entry,
+                    tz,
+                    now_utc,
+                } => {
+                    if let Some(sub) = self.persistent.subscriptions.get_mut(&subscription_id) {
+                        if crate::publication::flow::interactive_sync_target(sub) == expected_target
+                        {
+                            crate::publication::flow::prune_daily_change_history(sub, tz, now_utc);
+                            sub.change_history.push(entry);
+                            if sub.change_history.len()
+                                > crate::publication::flow::MAX_DAILY_HISTORY_ITEMS
+                            {
+                                let remove = sub.change_history.len()
+                                    - crate::publication::flow::MAX_DAILY_HISTORY_ITEMS;
+                                sub.change_history.drain(0..remove);
+                            }
+                            self.state_dirty = true;
+                            mutated = true;
+                        }
+                    }
+                }
+                StateCommand::SetSyncError {
+                    subscription_id,
+                    last_sync_error,
+                    last_owner_notified_sync_error,
+                    clear_owner_notified,
+                } => {
+                    if let Some(sub) = self.persistent.subscriptions.get_mut(&subscription_id) {
+                        sub.last_sync_error = last_sync_error;
+                        if clear_owner_notified {
+                            sub.last_owner_notified_sync_error = None;
+                        } else if let Some(notified) = last_owner_notified_sync_error {
+                            sub.last_owner_notified_sync_error = Some(notified);
+                        }
+                        sub.updated_at_utc = Utc::now();
+                        self.state_dirty = true;
+                        mutated = true;
+                    }
+                }
+                StateCommand::PauseMissingChat {
+                    subscription_id,
+                    reply,
+                } => {
+                    let paused = if let Some(sub) =
+                        self.persistent.subscriptions.get_mut(&subscription_id)
+                    {
+                        if sub.enabled {
+                            sub.enabled = false;
+                            sub.last_sync_error = Some(MISSING_TELEGRAM_CHAT_PAUSE_ERROR.into());
+                            sub.last_owner_notified_sync_error = None;
+                            sub.updated_at_utc = Utc::now();
+                            self.missing_chat_notice_retry_at.remove(&subscription_id);
+                            self.state_dirty = true;
+                            self.quiet_hours.invalidate();
+                            mutated = true;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if let Some(tx) = reply {
+                        let _ = tx.send(paused);
+                    }
+                }
+                StateCommand::MarkMissingChatNotified { subscription_id } => {
+                    if let Some(sub) = self.persistent.subscriptions.get_mut(&subscription_id) {
+                        if !sub.enabled
+                            && sub.last_sync_error.as_deref()
+                                == Some(MISSING_TELEGRAM_CHAT_PAUSE_ERROR)
+                        {
+                            sub.last_owner_notified_sync_error =
+                                Some(MISSING_TELEGRAM_CHAT_PAUSE_ERROR.into());
+                            self.missing_chat_notice_retry_at.remove(&subscription_id);
+                            self.state_dirty = true;
+                            mutated = true;
+                        }
+                    }
+                }
+                StateCommand::ApplyBlockedTransition {
+                    user_id,
+                    blocked,
+                    occurred_at_utc,
+                    resume_publications,
+                    reply,
+                } => {
+                    self.apply_blocked_user_transition(
+                        user_id,
+                        blocked,
+                        occurred_at_utc,
+                        resume_publications,
+                    );
+                    mutated = true;
+                    if let Some(tx) = reply {
+                        let _ = tx.send(());
+                    }
+                }
+                StateCommand::UpsertSourceSyncRegion { region_id, state } => {
+                    self.persistent.source_sync_regions.insert(region_id, state);
+                    self.state_dirty = true;
+                    mutated = true;
+                }
+                StateCommand::MarkAssistantFirstDelivery {
+                    subscription_id,
+                    accepted_at_utc,
+                } => {
+                    if let Some(sub) = self.persistent.subscriptions.get_mut(&subscription_id) {
+                        if sub.assistant_first_delivery_at_utc.is_none() {
+                            sub.assistant_first_delivery_at_utc = Some(accepted_at_utc);
+                            self.state_dirty = true;
+                            mutated = true;
+                        }
+                    }
+                }
+                StateCommand::UpdateDataApiCache(update) => {
+                    let DataApiCacheUpdate {
+                        checkpoint,
+                        saved_bindings,
+                        cutover_upsert,
+                        regional_activation,
+                        operator_approvals,
+                    } = *update;
+                    if let Some(cp) = checkpoint {
+                        self.data_api_checkpoint = Some(cp);
+                    }
+                    if let Some(bindings) = saved_bindings {
+                        self.data_api_saved_bindings = bindings;
+                    }
+                    if let Some(cutover) = cutover_upsert {
+                        if cutover.activated_at_utc.is_some() {
+                            self.data_api_binding_cutovers
+                                .insert(cutover.binding.legacy_subscription_id.clone(), cutover);
+                        }
+                    }
+                    if let Some((sub_id, fp)) = regional_activation {
+                        self.data_api_regional_activations.insert(sub_id, fp);
+                    }
+                    if let Some(approvals) = operator_approvals {
+                        self.data_api_operator_approvals = approvals;
+                    }
+                    routing_mutated = true;
+                }
+                StateCommand::BumpDataApiUserRevision { user_id } => {
+                    let mut map = self.data_api_revisions.write();
+                    let entry = map.entry(user_id).or_insert(0);
+                    *entry = entry.saturating_add(1);
+                }
+                StateCommand::RequestStateSave { reply } => {
+                    save_requested = true;
+                    if let Some(tx) = reply {
+                        let _ = tx.send(());
+                    }
+                }
+            }
+        }
+
+        if mutated {
+            self.publish_snapshot();
+        } else if routing_mutated {
+            self.publish_routing_snapshot();
+        }
+        save_requested
+    }
+
+    /// Applies an owner-wide blocked or unblocked transition in memory (`BlockedUsers.cs`).
+    pub fn apply_blocked_user_transition(
+        &mut self,
+        user_id: i64,
+        blocked: bool,
+        occurred_at_utc: DateTime<Utc>,
+        resume_publications: bool,
+    ) {
+        if user_id <= 0 {
+            return;
+        }
+        let pref_key = user_id.to_string();
+        let pref = self
+            .persistent
+            .user_preferences
+            .entry(pref_key)
+            .or_default();
+        if blocked {
+            if pref.telegram_blocked_at_utc.is_none() {
+                pref.telegram_blocked_at_utc = Some(occurred_at_utc);
+                pref.updated_at_utc = occurred_at_utc;
+                self.state_dirty = true;
+            }
+            for sub in self.persistent.subscriptions.values_mut() {
+                let targets_user = sub.owner_user_id == user_id
+                    || sub.channel_chat_id.trim().parse::<i64>().ok() == Some(user_id);
+                if targets_user && sub.enabled {
+                    sub.enabled = false;
+                    sub.last_sync_error = Some(BLOCKED_BY_USER_PAUSE_ERROR.to_string());
+                    sub.updated_at_utc = occurred_at_utc;
+                    self.state_dirty = true;
+                }
+            }
+        } else {
+            if pref.telegram_blocked_at_utc.is_some() {
+                pref.telegram_blocked_at_utc = None;
+                pref.updated_at_utc = occurred_at_utc;
+                self.state_dirty = true;
+            }
+            if resume_publications {
+                for sub in self.persistent.subscriptions.values_mut() {
+                    let targets_user = sub.owner_user_id == user_id
+                        || sub.channel_chat_id.trim().parse::<i64>().ok() == Some(user_id);
+                    if targets_user && is_blocked_by_user_pause(sub) {
+                        sub.enabled = true;
+                        sub.last_sync_error = None;
+                        sub.updated_at_utc = occurred_at_utc;
+                        self.state_dirty = true;
+                    }
+                }
+            }
+        }
+        self.quiet_hours.invalidate();
+    }
+
+    /// Classifies an incoming update for concurrency safety (`UpdateKinds.cs:43-65`).
+    #[must_use]
+    pub fn classify_update(&self, update: &TelegramUpdateDto) -> UpdateRoute {
+        if update.my_chat_member.is_some() {
+            return UpdateRoute {
+                kind: "membership".to_string(),
+                user_key: None,
+            };
+        }
+        if let Some(cb) = &update.callback_query {
+            let cb_user = private_chat_user(
+                cb.message.as_ref().and_then(|m| m.chat.as_ref()),
+                cb.from.as_ref(),
+            );
+            let prefix = kind_token(cb.data.as_deref(), ':');
+            let kind = if prefix == "setup" && self.is_linking_channel(cb_user) {
+                "callback:setup-channel".to_string()
+            } else {
+                format!("callback:{prefix}")
+            };
+            return UpdateRoute {
+                kind,
+                user_key: cb_user,
+            };
+        }
+        if update.channel_post.is_some() || update.edited_channel_post.is_some() {
+            return UpdateRoute {
+                kind: "channel".to_string(),
+                user_key: None,
+            };
+        }
+        let Some(msg) = &update.message else {
+            return UpdateRoute {
+                kind: "other".to_string(),
+                user_key: None,
+            };
+        };
+        let Some(chat) = &msg.chat else {
+            return UpdateRoute {
+                kind: "other".to_string(),
+                user_key: None,
+            };
+        };
+        let Some(user) = private_chat_user(Some(chat), msg.from.as_ref()) else {
+            return UpdateRoute {
+                kind: "group".to_string(),
+                user_key: None,
+            };
+        };
+        if msg.forward_from_chat.is_some() || msg.forward_origin.is_some() {
+            return UpdateRoute {
+                kind: "message:forward".to_string(),
+                user_key: Some(user),
+            };
+        }
+        if msg
+            .web_app_data
+            .as_ref()
+            .and_then(|w| w.data.as_deref())
+            .is_some_and(|d| !d.trim().is_empty())
+        {
+            return UpdateRoute {
+                kind: "message:webapp".to_string(),
+                user_key: Some(user),
+            };
+        }
+        if let Some((cmd, _)) = try_resolve_input_command(msg.text.as_deref().unwrap_or("")) {
+            return UpdateRoute {
+                kind: format!("message:{}", kind_token(Some(&cmd), ' ')),
+                user_key: Some(user),
+            };
+        }
+        if self.is_linking_channel(Some(user)) {
+            return UpdateRoute {
+                kind: "message:setup-channel".to_string(),
+                user_key: Some(user),
+            };
+        }
+        let kind = if self
+            .persistent
+            .setup_sessions
+            .contains_key(&user.to_string())
+        {
+            "message:setup".to_string()
+        } else {
+            "message:text".to_string()
+        };
+        UpdateRoute {
+            kind,
+            user_key: Some(user),
+        }
+    }
+
+    #[must_use]
+    pub fn is_linking_channel(&self, user: Option<i64>) -> bool {
+        let Some(id) = user else {
+            return false;
+        };
+        self.persistent
+            .setup_sessions
+            .get(&id.to_string())
+            .is_some_and(|s| s.step == SetupStep::AwaitChannel)
+    }
+
+    /// Advances `last_update_id` and prunes finished-ahead IDs `<= update_id`.
+    pub fn advance_update_cursor(&mut self, update_id: i64) {
+        if update_id <= self.persistent.last_update_id {
+            return;
+        }
+        self.persistent.last_update_id = update_id;
+        self.check_schedule.mark_update_processed();
+        self.persistent
+            .finished_ahead_update_ids
+            .retain(|&id| id > update_id);
+    }
+
+    /// Advances cursor over the leading prefix of `ordered` IDs that are finished.
+    pub fn advance_update_cursor_over_finished(&mut self, ordered_ids: &[i64]) {
+        for &id in ordered_ids {
+            if id <= self.persistent.last_update_id {
+                continue;
+            }
+            if !self.persistent.finished_ahead_update_ids.contains(&id) {
+                return;
+            }
+            self.advance_update_cursor(id);
+        }
+    }
+
+    /// Clears finished-ahead IDs and failure tracking when switching bot tokens.
+    pub fn forget_updates_finished_ahead(&mut self) {
+        if !self.persistent.finished_ahead_update_ids.is_empty() {
+            self.persistent.finished_ahead_update_ids.clear();
+            self.check_schedule.cursor_dirty = true;
+        }
+        self.failure_tracker.reset();
+    }
+
+    /// Removes setup sessions whose `updated_at_utc` exceeded `session_timeout_minutes`.
+    pub fn cleanup_expired_setup_sessions(
+        &mut self,
+        config: &BotRuntimeConfig,
+        now_utc: DateTime<Utc>,
+    ) {
+        let timeout_mins = i64::from(config.bot.session_timeout_minutes.max(5));
+        let cutoff = now_utc - chrono::Duration::minutes(timeout_mins);
+        let before = self.persistent.setup_sessions.len();
+        self.persistent
+            .setup_sessions
+            .retain(|_, session| session.updated_at_utc >= cutoff);
+        if self.persistent.setup_sessions.len() != before {
+            self.state_dirty = true;
+        }
+    }
+
+    /// Generates a unique subscription ID (`"S" + 8 uppercase hex chars`, matching C# `CreateSubscriptionId`).
+    #[must_use]
+    pub fn create_subscription_id(&self) -> String {
+        let used: HashSet<String> = self
+            .persistent
+            .subscriptions
+            .keys()
+            .map(|k| k.to_ascii_uppercase())
+            .collect();
+        let mut rng = rand::thread_rng();
+        for _ in 0..100 {
+            let val: u32 = rng.gen();
+            let candidate = format!("S{val:08X}");
+            if !used.contains(&candidate) {
+                return candidate;
+            }
+        }
+        let uuid_hex = Uuid::new_v4().simple().to_string().to_ascii_uppercase();
+        format!("S{}", &uuid_hex[..12])
+    }
+
+    /// Generates a unique 6-digit numeric channel link code (`GenerateChannelLinkCode`).
+    #[must_use]
+    pub fn generate_channel_link_code(&self) -> String {
+        let active: HashSet<String> = self
+            .persistent
+            .setup_sessions
+            .values()
+            .map(|s| s.channel_link_code.trim().to_string())
+            .filter(|c| !c.is_empty())
+            .collect();
+        let mut rng = rand::thread_rng();
+        for _ in 0..100 {
+            let code = rng.gen_range(100_000..1_000_000).to_string();
+            if !active.contains(&code) {
+                return code;
+            }
+        }
+        rng.gen_range(100_000_000..1_000_000_000).to_string()
+    }
+
+    /// Returns whether `user_id` has advanced menu enabled.
+    #[must_use]
+    pub fn is_advanced_menu_enabled(&self, user_id: i64) -> bool {
+        self.persistent
+            .user_preferences
+            .get(&user_id.to_string())
+            .is_some_and(|p| p.advanced_menu_enabled)
+    }
+
+    /// Sets `advanced_menu_enabled` for `user_id`.
+    pub fn set_advanced_menu_enabled(&mut self, user_id: i64, enabled: bool) {
+        let entry = self
+            .persistent
+            .user_preferences
+            .entry(user_id.to_string())
+            .or_default();
+        if entry.advanced_menu_enabled != enabled {
+            entry.advanced_menu_enabled = enabled;
+            entry.updated_at_utc = Utc::now();
+            self.state_dirty = true;
+        }
+    }
+
+    /// Returns whether `user_id` is currently in GPT assistant mode.
+    #[must_use]
+    pub fn is_assistant_mode_enabled(&self, user_id: i64) -> bool {
+        self.persistent
+            .user_preferences
+            .get(&user_id.to_string())
+            .is_some_and(|p| p.assistant_mode_enabled)
+    }
+
+    /// Sets `assistant_mode_enabled` for `user_id`.
+    pub fn set_assistant_mode_enabled(&mut self, user_id: i64, enabled: bool) {
+        let key = user_id.to_string();
+        if !enabled && !self.persistent.user_preferences.contains_key(&key) {
+            return;
+        }
+        let entry = self.persistent.user_preferences.entry(key).or_default();
+        if entry.assistant_mode_enabled != enabled {
+            entry.assistant_mode_enabled = enabled;
+            entry.updated_at_utc = Utc::now();
+            self.state_dirty = true;
+        }
+    }
+
+    /// Applies chat/topic rename detection from an incoming Telegram update (`ChatRenames.cs`).
+    /// Returns the number of subscriptions updated.
+    pub fn apply_chat_rename(&mut self, update: &TelegramUpdateDto) -> usize {
+        let message = update
+            .channel_post
+            .as_ref()
+            .or(update.edited_channel_post.as_ref())
+            .or(update.message.as_ref());
+        let chat = update
+            .my_chat_member
+            .as_ref()
+            .and_then(|m| m.chat.as_ref())
+            .or_else(|| message.and_then(|m| m.chat.as_ref()));
+        let Some(chat) = chat else {
+            return 0;
+        };
+        if chat
+            .chat_type
+            .as_deref()
+            .is_some_and(|t| t.eq_ignore_ascii_case("private"))
+        {
+            return 0;
+        }
+
+        let chat_id = chat.id.to_string();
+        let title = chat
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let msg_for_topic = if update.my_chat_member.is_none() {
+            message
+        } else {
+            None
+        };
+        let topic_id = msg_for_topic.and_then(resolve_message_thread_id);
+        let topic_name = msg_for_topic
+            .and_then(|m| m.forum_topic_edited.as_ref())
+            .and_then(|e| e.name.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let mut renamed = 0;
+        for sub in self.persistent.subscriptions.values_mut() {
+            if sub.channel_chat_id != chat_id {
+                continue;
+            }
+            let mut changed = false;
+            if let Some(new_title) = title {
+                if sub.channel_display_name != new_title {
+                    sub.channel_display_name = new_title.to_string();
+                    changed = true;
+                }
+            }
+            if let (Some(new_topic), Some(tid)) = (topic_name, topic_id) {
+                if sub.message_thread_id == Some(tid)
+                    && sub.message_thread_name.as_deref() != Some(new_topic)
+                {
+                    sub.message_thread_name = Some(new_topic.to_string());
+                    changed = true;
+                }
+            }
+            if changed {
+                renamed += 1;
+            }
+        }
+
+        if renamed > 0 {
+            self.state_dirty = true;
+        }
+        renamed
+    }
+
+    /// Touches `updated_at_utc` on a user's active setup session and marks state dirty.
+    pub fn touch_setup_session(&mut self, user_id: i64) {
+        if let Some(session) = self.persistent.setup_sessions.get_mut(&user_id.to_string()) {
+            session.updated_at_utc = Utc::now();
+            self.state_dirty = true;
+        }
+    }
+
+    /// Upserts a setup session for `session.user_id` and marks state dirty.
+    pub fn upsert_setup_session(&mut self, mut session: SetupSessionState) {
+        session.updated_at_utc = Utc::now();
+        self.persistent
+            .setup_sessions
+            .insert(session.user_id.to_string(), session);
+        self.state_dirty = true;
+    }
+
+    /// Stages the active queued WebApp submission receipt for atomic persistence with state.
+    pub fn mark_pending_webapp_submission_accepted(&mut self) {
+        if let Some(receipt) = self.active_queued_webapp_receipt.clone() {
+            let key = format!("{}:{}", receipt.user_id, receipt.launch_id);
+            self.persistent
+                .pending_web_app_receipts
+                .insert(key, receipt);
+            self.state_dirty = true;
+        }
+    }
+
+    /// Discards any staged WebApp receipt if the commit rolled back.
+    pub fn discard_pending_webapp_submission_accepted(&mut self) {
+        if let Some(receipt) = &self.active_queued_webapp_receipt {
+            let key = format!("{}:{}", receipt.user_id, receipt.launch_id);
+            self.persistent.pending_web_app_receipts.remove(&key);
+        }
+    }
+
+    /// Returns all subscriptions owned by `user_id`, sorted deterministically by creation time then ID.
+    #[must_use]
+    pub fn owned_subscriptions(&self, user_id: i64) -> Vec<ChannelSubscriptionState> {
+        let mut list: Vec<ChannelSubscriptionState> = self
+            .persistent
+            .subscriptions
+            .values()
+            .filter(|sub| sub.owner_user_id == user_id)
+            .cloned()
+            .collect();
+        list.sort_by(|a, b| {
+            a.created_at_utc
+                .cmp(&b.created_at_utc)
+                .then_with(|| a.subscription_id.cmp(&b.subscription_id))
+        });
+        list
+    }
+
+    /// Looks up a subscription owned by `user_id` by full `subscription_id` or compact selector (`~<hash>`).
+    #[must_use]
+    pub fn find_owned_subscription(
+        &self,
+        user_id: i64,
+        key_or_selector: &str,
+    ) -> Option<&ChannelSubscriptionState> {
+        let selector = key_or_selector.trim();
+        if selector.is_empty() {
+            return None;
+        }
+        if let Some(sub) = self.persistent.subscriptions.get(selector) {
+            if sub.owner_user_id == user_id {
+                return Some(sub);
+            }
+        }
+        self.persistent.subscriptions.values().find(|sub| {
+            sub.owner_user_id == user_id
+                && (sub.subscription_id.eq_ignore_ascii_case(selector)
+                    || crate::parsing::compact_manage_selector(&sub.subscription_id) == selector)
+        })
+    }
+
+    /// Returns `true` if `user_id` is currently marked as having blocked the bot.
+    #[must_use]
+    pub fn blocked_recipient_since(&self, user_id: i64) -> Option<DateTime<Utc>> {
+        self.persistent
+            .user_preferences
+            .get(&user_id.to_string())
+            .and_then(|p| p.telegram_blocked_at_utc)
+    }
+
+    /// Migrates legacy blocked-user pause reasons into `user_preferences.telegram_blocked_at_utc`.
+    pub fn reconcile_legacy_blocked_pauses(&mut self) -> Vec<(i64, DateTime<Utc>)> {
+        let mut blocked_users: BTreeSet<(i64, DateTime<Utc>)> = BTreeSet::new();
+        let legacy: Vec<(i64, DateTime<Utc>)> = self
+            .persistent
+            .subscriptions
+            .values()
+            .filter(|sub| is_blocked_by_user_pause(sub))
+            .filter_map(|sub| {
+                let target = sub
+                    .channel_chat_id
+                    .trim()
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|&id| id > 0)
+                    .unwrap_or(sub.owner_user_id);
+                (target > 0).then_some((target, sub.updated_at_utc))
+            })
+            .collect();
+
+        for (uid, updated_at) in legacy {
+            let entry = self
+                .persistent
+                .user_preferences
+                .entry(uid.to_string())
+                .or_default();
+            if entry.telegram_blocked_at_utc.is_none() {
+                entry.telegram_blocked_at_utc = Some(updated_at);
+                self.state_dirty = true;
+            }
+        }
+
+        for (key, pref) in &self.persistent.user_preferences {
+            if let (Ok(uid), Some(blocked_at)) = (key.parse::<i64>(), pref.telegram_blocked_at_utc)
+            {
+                if uid > 0 {
+                    blocked_users.insert((uid, blocked_at));
+                }
+            }
+        }
+
+        blocked_users.into_iter().collect()
+    }
+}
+
+/// Returns `true` when `sub` was auto-paused specifically due to a 403 user block.
+#[must_use]
+pub fn is_blocked_by_user_pause(sub: &ChannelSubscriptionState) -> bool {
+    !sub.enabled
+        && sub
+            .last_sync_error
+            .as_deref()
+            .is_some_and(|err| err.eq_ignore_ascii_case(BLOCKED_BY_USER_PAUSE_ERROR))
+}
+
+/// Checks if a subscription's owner or direct-chat recipient is marked blocked in `state`.
+#[must_use]
+pub fn is_subscription_recipient_blocked_in_state(
+    state: &BotPersistentState,
+    sub: &ChannelSubscriptionState,
+    except_user_id: i64,
+) -> bool {
+    let is_user_blocked = |uid: i64| -> bool {
+        uid > 0
+            && uid != except_user_id
+            && state
+                .user_preferences
+                .get(&uid.to_string())
+                .and_then(|p| p.telegram_blocked_at_utc)
+                .is_some()
+    };
+    if is_user_blocked(sub.owner_user_id) {
+        return true;
+    }
+    if let Ok(chat_uid) = sub.channel_chat_id.trim().parse::<i64>() {
+        if is_user_blocked(chat_uid) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Checks if a Telegram API error indicates a missing chat (`400`/`403` `"chat not found"`).
+#[must_use]
+pub fn is_missing_telegram_chat_error(status_code: Option<u16>, error_text: Option<&str>) -> bool {
+    if !matches!(status_code, Some(400 | 403)) {
+        return false;
+    }
+    let desc = error_text.unwrap_or("").trim().trim_end_matches('.');
+    desc.eq_ignore_ascii_case("chat not found")
+        || desc.eq_ignore_ascii_case("Bad Request: chat not found")
+        || desc.eq_ignore_ascii_case("Forbidden: chat not found")
+}
+
+/// Checks if a Telegram API error indicates the user blocked the bot (`403` private chat).
+#[must_use]
+pub fn is_blocked_user_telegram_failure(
+    chat_id: &str,
+    status_code: Option<u16>,
+    error_text: Option<&str>,
+) -> bool {
+    let Ok(id) = chat_id.trim().parse::<i64>() else {
+        return false;
+    };
+    id > 0
+        && status_code == Some(403)
+        && error_text
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .contains("bot was blocked by the user")
+}
+
+/// Extracts a positive Telegram forum thread ID from a message.
+#[must_use]
+pub fn resolve_message_thread_id(message: &TelegramMessageDto) -> Option<i32> {
+    message.message_thread_id.filter(|&id| id > 0)
+}
+
+/// Extracts a forum topic name from message creation/edit/reply metadata.
+#[must_use]
+pub fn resolve_message_thread_name(message: &TelegramMessageDto) -> Option<String> {
+    resolve_message_thread_id(message)?;
+    message
+        .forum_topic_created
+        .as_ref()
+        .and_then(|t| t.name.as_deref())
+        .or_else(|| {
+            message
+                .forum_topic_edited
+                .as_ref()
+                .and_then(|t| t.name.as_deref())
+        })
+        .or_else(|| {
+            message
+                .reply_to_message
+                .as_deref()
+                .and_then(|r| r.forum_topic_created.as_ref())
+                .and_then(|t| t.name.as_deref())
+        })
+        .or_else(|| {
+            message
+                .reply_to_message
+                .as_deref()
+                .and_then(|r| r.forum_topic_edited.as_ref())
+                .and_then(|t| t.name.as_deref())
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Returns the user ID if `chat` is a private chat matching `from` (or `from` is absent).
+#[must_use]
+pub fn private_chat_user(
+    chat: Option<&TelegramChatDto>,
+    from: Option<&dtek_core::models::TelegramUserDto>,
+) -> Option<i64> {
+    let c = chat?;
+    if c.id <= 0 {
+        return None;
+    }
+    if !c
+        .chat_type
+        .as_deref()
+        .is_some_and(|t| t.eq_ignore_ascii_case("private"))
+    {
+        return None;
+    }
+    if let Some(u) = from {
+        if u.id != c.id {
+            return None;
+        }
+    }
+    Some(c.id)
+}
+
+/// Normalizes a freshly loaded `BotPersistentState` (`NormalizeState` in C#).
+pub fn normalize_bot_state(state: &mut BotPersistentState) {
+    for (id, sub) in &mut state.subscriptions {
+        if sub.subscription_id.trim().is_empty() {
+            sub.subscription_id = id.clone();
+        }
+        sub.reminder_minutes =
+            ChannelSubscriptionState::normalize_reminder_minutes(sub.reminder_minutes);
+        if sub.message_thread_id.is_some_and(|tid| tid <= 0) {
+            sub.message_thread_id = None;
+            sub.message_thread_name = None;
+        }
+        if let Some(pa) = &mut sub.post_appearance_settings {
+            pa.quiet_hours_start = pa.quiet_hours_start.clamp(0, 23);
+            pa.quiet_hours_end = pa.quiet_hours_end.clamp(0, 23);
+        }
+    }
+    state
+        .finished_ahead_update_ids
+        .retain(|&id| id > state.last_update_id);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+    use dtek_core::models::PostAppearanceSettings;
+
+    #[test]
+    fn state_commands_mutate_and_publish_snapshot() {
+        let (mut runtime, handle) = BotRuntimeState::new();
+        let sub = ChannelSubscriptionState {
+            subscription_id: "S00000001".into(),
+            owner_user_id: 42,
+            channel_chat_id: "42".into(),
+            enabled: true,
+            ..ChannelSubscriptionState::default()
+        };
+
+        handle
+            .post(StateCommand::UpsertSubscription {
+                subscription: Box::new(sub),
+                reply: None,
+            })
+            .unwrap();
+
+        assert!(runtime.persistent.subscriptions.is_empty());
+        runtime.drain_commands();
+        assert_eq!(runtime.persistent.subscriptions.len(), 1);
+        assert_eq!(handle.snapshot().subscriptions.len(), 1);
+    }
+
+    #[test]
+    fn blocked_transition_pauses_and_reengage_restores_only_auto_paused() {
+        let (mut runtime, _handle) = BotRuntimeState::new();
+        let sub_active = ChannelSubscriptionState {
+            subscription_id: "S1".into(),
+            owner_user_id: 77,
+            channel_chat_id: "77".into(),
+            enabled: true,
+            ..ChannelSubscriptionState::default()
+        };
+
+        let sub_manual_pause = ChannelSubscriptionState {
+            subscription_id: "S2".into(),
+            owner_user_id: 77,
+            channel_chat_id: "77".into(),
+            enabled: false,
+            last_sync_error: None,
+            ..ChannelSubscriptionState::default()
+        };
+
+        runtime
+            .persistent
+            .subscriptions
+            .insert("S1".into(), sub_active);
+        runtime
+            .persistent
+            .subscriptions
+            .insert("S2".into(), sub_manual_pause);
+
+        let t1 = Utc.with_ymd_and_hms(2026, 6, 1, 10, 0, 0).unwrap();
+        runtime.apply_blocked_user_transition(77, true, t1, false);
+        assert!(!runtime.persistent.subscriptions["S1"].enabled);
+        assert!(is_blocked_by_user_pause(
+            &runtime.persistent.subscriptions["S1"]
+        ));
+        assert!(!runtime.persistent.subscriptions["S2"].enabled);
+        assert!(!is_blocked_by_user_pause(
+            &runtime.persistent.subscriptions["S2"]
+        ));
+
+        let t2 = Utc.with_ymd_and_hms(2026, 6, 1, 11, 0, 0).unwrap();
+        runtime.apply_blocked_user_transition(77, false, t2, true);
+        assert!(runtime.persistent.subscriptions["S1"].enabled);
+        assert!(!runtime.persistent.subscriptions["S2"].enabled);
+    }
+
+    #[test]
+    fn quiet_hours_cache_respects_kyiv_window() {
+        let (mut runtime, handle) = BotRuntimeState::new();
+        let sub = ChannelSubscriptionState {
+            subscription_id: "S1".into(),
+            channel_chat_id: "-100123".into(),
+            enabled: true,
+            post_appearance_settings: Some(PostAppearanceSettings {
+                quiet_hours_enabled: true,
+                quiet_hours_start: 22,
+                quiet_hours_end: 7,
+                ..PostAppearanceSettings::default()
+            }),
+            ..ChannelSubscriptionState::default()
+        };
+        runtime.persistent.subscriptions.insert("S1".into(), sub);
+        runtime.publish_snapshot();
+
+        // 20:00 UTC in summer (Kyiv UTC+3) = 23:00 Kyiv -> quiet!
+        let quiet_time = Utc.with_ymd_and_hms(2026, 6, 1, 20, 0, 0).unwrap();
+        assert!(handle.is_quiet_chat("-100123", quiet_time));
+        // 09:00 UTC = 12:00 Kyiv -> not quiet!
+        let day_time = Utc.with_ymd_and_hms(2026, 6, 1, 9, 0, 0).unwrap();
+        assert!(!handle.is_quiet_chat("-100123", day_time));
+    }
+
+    #[test]
+    fn targeted_background_patches_preserve_user_edits_and_never_resurrect_deleted() {
+        let (mut runtime, handle) = BotRuntimeState::new();
+        let t0 = Utc
+            .with_ymd_and_hms(2026, 6, 1, 9, 0, 0)
+            .single()
+            .unwrap_or_else(Utc::now);
+        let mut sub = ChannelSubscriptionState {
+            subscription_id: "S_RACE".into(),
+            owner_user_id: 500,
+            channel_chat_id: "500".into(),
+            region_id: "kyiv".into(),
+            street: "Хрещатик".into(),
+            house: "1".into(),
+            group_key: Some("GPV1.1".into()),
+            enabled: true,
+            ..ChannelSubscriptionState::default()
+        };
+        sub.day_messages.insert(
+            "1000".into(),
+            DayMessageState {
+                day_epoch: 1000,
+                message_id: 77,
+                ..DayMessageState::default()
+            },
+        );
+        let expected_target = crate::publication::flow::interactive_sync_target(&sub);
+        let mut patched_sub = sub.clone();
+        patched_sub.selected_line_id = "1".into();
+        let post_patch_target = crate::publication::flow::interactive_sync_target(&patched_sub);
+        runtime
+            .persistent
+            .subscriptions
+            .insert("S_RACE".into(), sub);
+        runtime.publish_snapshot();
+
+        // User concurrently updates post_appearance_settings on the main loop while background sync runs.
+        if let Some(live) = runtime.persistent.subscriptions.get_mut("S_RACE") {
+            live.post_appearance_settings = Some(PostAppearanceSettings {
+                quiet_hours_enabled: true,
+                quiet_hours_start: 23,
+                quiet_hours_end: 6,
+                ..PostAppearanceSettings::default()
+            });
+        }
+
+        assert!(handle
+            .post(StateCommand::PatchSubscriptionSync(Box::new(
+                SubscriptionSyncPatch {
+                    subscription_id: "S_RACE".into(),
+                    expected_target: expected_target.clone(),
+                    expected_owner_revision: 0,
+                    group_key: Some("GPV2.1".into()),
+                    group_label: Some("Група 2.1".into()),
+                    last_confirmed_group_key: Some("GPV2.1".into()),
+                    last_confirmed_line_count: 1,
+                    line_selection_needs_confirmation: false,
+                    selected_line_id: "1".into(),
+                    last_outage_info_text: Some("Екстрене".into()),
+                    last_outage_info_change_key: Some("k1".into()),
+                    updated_at_utc: t0,
+                },
+            )))
+            .is_ok());
+        assert!(handle
+            .post(StateCommand::AppendChangeHistoryEntry {
+                subscription_id: "S_RACE".into(),
+                expected_target: post_patch_target,
+                entry: SubscriptionChangeHistoryItem {
+                    timestamp_utc: t0,
+                    group_changed: true,
+                    schedule_changed: false,
+                    outage_info_changed: false,
+                    summary: "група 1.1 -> 2.1".into(),
+                },
+                tz: dtek_core::time::KYIV_TZ,
+                now_utc: t0,
+            })
+            .is_ok());
+        runtime.drain_commands();
+
+        let after = &runtime.persistent.subscriptions["S_RACE"];
+        assert_eq!(after.group_key.as_deref(), Some("GPV2.1"));
+        assert!(after
+            .post_appearance_settings
+            .as_ref()
+            .is_some_and(|pa| pa.quiet_hours_enabled));
+        assert_eq!(after.day_messages.len(), 1);
+        assert_eq!(after.change_history.len(), 1);
+
+        // User deletes subscription; queued background commands MUST NOT resurrect it!
+        runtime.persistent.subscriptions.remove("S_RACE");
+        assert!(handle
+            .post(StateCommand::RemoveDayMessages {
+                subscription_id: "S_RACE".into(),
+                day_keys: vec!["1000".into()],
+                updated_at_utc: t0,
+            })
+            .is_ok());
+        assert!(handle
+            .post(StateCommand::PatchSubscriptionSync(Box::new(
+                SubscriptionSyncPatch {
+                    subscription_id: "S_RACE".into(),
+                    expected_target,
+                    expected_owner_revision: 0,
+                    group_key: Some("GPV3.1".into()),
+                    group_label: None,
+                    last_confirmed_group_key: None,
+                    last_confirmed_line_count: 0,
+                    line_selection_needs_confirmation: false,
+                    selected_line_id: String::new(),
+                    last_outage_info_text: None,
+                    last_outage_info_change_key: None,
+                    updated_at_utc: t0,
+                },
+            )))
+            .is_ok());
+        runtime.drain_commands();
+        assert!(!runtime.persistent.subscriptions.contains_key("S_RACE"));
+    }
+}

@@ -1,0 +1,224 @@
+<!doctype html>
+<html lang="uk">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <meta name="referrer" content="no-referrer">
+    <title>Редактор шаблонів графіка</title>
+    <link rel="stylesheet" href="template-editor.css?v=20261116-1">
+    <link rel="stylesheet" href="template-properties.css?v=20261117-1">
+    <link rel="stylesheet" href="template-wizard.css?v=20261110-1">
+    <link rel="stylesheet" href="template-assistant.css?v=20261110-1">
+    <link rel="stylesheet" href="template-field-tags.css?v=20261110-1">
+</head>
+<body>
+    <header class="app-header">
+        <div class="header-main">
+            <div class="brand"><span class="brand-mark" aria-hidden="true">↯</span><div><p class="eyebrow">Студія графіків</p><h1>Редактор шаблонів</h1></div></div>
+            <div class="header-actions">
+                <button class="button ghost" id="startTour" type="button"><span class="help-mark" aria-hidden="true">?</span><span class="tour-label">Як це працює?</span></button>
+            </div>
+        </div>
+        <div class="command-bar" role="group" aria-label="Інструменти редактора">
+            <div class="editor-history" role="group" aria-label="Збереження та історія змін">
+                <button class="button primary save-button" id="applyToBot" type="button" title="Зберегти в бот (Ctrl+S / ⌘S)" aria-keyshortcuts="Control+S Meta+S" hidden disabled>Зберегти</button>
+                <details class="save-more" id="saveOptions" hidden>
+                    <summary class="button primary" title="Параметри збереження" aria-label="Параметри збереження"><span aria-hidden="true">▾</span></summary>
+                    <div class="save-menu">
+                        <label class="save-option"><input type="checkbox" id="refreshPosts" checked><span>Оновити актуальні пости</span></label>
+                        <p>Бот замінить зображення в уже опублікованих постах, нових постів не буде. Без галочки вони лишаться як є, а новий вигляд з'явиться в наступних.</p>
+                    </div>
+                </details>
+                <button class="button primary save-button" id="saveFile" type="button" title="Зберегти HTML-файл (Ctrl+S / ⌘S)" aria-keyshortcuts="Control+S Meta+S" hidden disabled>Зберегти файл</button>
+                <button type="button" class="button secondary history-button" id="undoEdit" title="Скасувати (Ctrl+Z / ⌘Z)" aria-label="Скасувати останню зміну (Ctrl+Z / Command+Z)" aria-keyshortcuts="Control+Z Meta+Z" disabled><span aria-hidden="true">↶</span><span class="history-label">Скасувати</span></button>
+                <button type="button" class="button secondary history-button" id="redoEdit" title="Повторити (Ctrl+Y / ⌘⇧Z)" aria-label="Повторити скасовану зміну (Ctrl+Y / Command+Shift+Z)" aria-keyshortcuts="Control+Y Control+Shift+Z Meta+Shift+Z" disabled><span aria-hidden="true">↷</span><span class="history-label">Повторити</span></button>
+                <span class="draft-status" id="draftStatus" role="status"></span>
+            </div>
+            <div class="command-divider" aria-hidden="true"></div>
+            <button type="button" class="button secondary" id="selectCanvasGlobal" title="Загальні властивості шаблону">Загальні</button>
+            <button type="button" class="button secondary" id="showElements" aria-controls="elementsPanel" aria-expanded="true">Елементи</button>
+            <button type="button" class="button secondary" id="addCanvasText" aria-label="Додати напис" title="Додати новий напис після вибраного елемента або в кінець шаблону"><span aria-hidden="true">＋</span><span class="add-label">Напис</span></button>
+            <div class="view-controls" role="group" aria-label="Вигляд прикладу">
+            <label class="zoom-control sample-control" title="Показати в прикладі клітинки, де стан змінюється о пів на годину"><input type="checkbox" id="previewSplits" checked><span class="zoom-label">Півгодини</span></label>
+            <label class="zoom-control sample-control" title="Показати, як позначаються нові й скасовані відключення, коли графік змінився (для підписок з увімкненим «Позначати зміни в графіку»)"><input type="checkbox" id="previewChanges"><span class="zoom-label">Зміни</span></label>
+            <label class="zoom-control" id="previewGroupsControl" title="Скільки груп показати в прикладі обласного графіка. Бот малює всі групи регіону: у Києві їх 60, в області 12"><span class="zoom-label">Груп</span><select id="previewGroups" aria-label="Кількість груп у прикладі"><option value="" id="previewGroupsAuto">Типово (12)</option><option value="12">12</option><option value="24">24</option><option value="36">36</option><option value="48">48</option><option value="60">60</option></select></label>
+            <label class="zoom-control"><span class="zoom-label">Масштаб</span><select id="previewZoom" aria-label="Масштаб перегляду"><option value="fit">За шириною</option><option value="1">100%</option></select></label>
+            </div>
+            <div class="editor-tools" id="editorTools" role="group" aria-label="Помічники та файл">
+                <button type="button" class="button secondary" id="showEditorGuide" aria-controls="helperDrawer" aria-expanded="false" title="Підібрати основу, палітру й підписи за 4 кроки"><span aria-hidden="true">✦</span> Майстер</button>
+                <button type="button" class="button secondary" id="showGptAssistant" aria-controls="helperDrawer" aria-expanded="false" title="Змінити дизайн, описавши його своїми словами">GPT</button>
+                <div class="more-wrap">
+                    <button type="button" class="button secondary" id="moreTrigger" aria-haspopup="menu" aria-expanded="false" commandfor="moreMenu" command="toggle-popover" title="Файл і додаткові дії"><span aria-hidden="true">⋯</span><span class="more-label">Ще</span></button>
+                    <!-- Right after its trigger: the browser then adds no implicit aria-details. -->
+                    <div class="more-menu" id="moreMenu" popover="auto">
+                        <div class="more-list" focusgroup="menu nomemory" aria-labelledby="moreTrigger">
+                            <button type="button" class="menu-item" id="openHtmlFile">Відкрити HTML-файл…</button>
+                            <button type="button" class="menu-item" id="downloadHtml" disabled>Скачати HTML-файл</button>
+                            <button type="button" class="menu-item" id="copyHtml" disabled>Копіювати HTML</button>
+                            <hr>
+                            <button type="button" class="menu-item has-note" id="resetEdits" aria-describedby="resetEditsNote"><span>Відновити основу</span><small id="resetEditsNote" aria-hidden="true">Відкидає зміни й повертає дизайн, з якого ви почали. Можна скасувати.</small></button>
+                        </div>
+                    </div>
+                    <input class="file-picker" id="importHtml" type="file" accept=".html,.htm,text/html" tabindex="-1" aria-hidden="true">
+                </div>
+            </div>
+        </div>
+    </header>
+    <div id="loadingState" class="notice" role="status">Завантажуємо шаблони…</div>
+    <div id="errorState" class="notice error" role="alert" hidden></div>
+    <div class="bot-binding" id="botBinding" hidden>
+        <p id="botBindingLabel"></p>
+        <p class="bot-dirty" id="botDirty" hidden>Є зміни, яких ще немає в боті.</p>
+        <p class="bot-status" id="botStatus" role="status" aria-live="polite"></p>
+    </div>
+    <div class="restore-banner" id="restoreBanner" hidden>
+        <p>У цьому браузері є попередня чернетка. Відновлення замінить відкритий шаблон.</p>
+        <button class="button secondary" id="restoreDraft" type="button">Відновити чернетку</button>
+        <button class="text-button" id="dismissRestore" type="button">Залишити поточний</button>
+    </div>
+    <main class="editor-layout" id="editorWorkspace" hidden>
+        <aside class="editor-panel" id="editorPanel" aria-label="Параметри шаблону">
+            <div class="panel-heading"><h2>Шаблон</h2><span class="panel-badge">Оформлення</span></div>
+            <div id="elementsHome">
+                <section id="elementsPanel" class="elements-panel" aria-labelledby="elementsTitle">
+                    <div class="elements-heading"><h2 id="elementsTitle">Елементи</h2><button type="button" class="button secondary" id="selectCanvasParent" disabled title="Вибрати батьківський блок">↑ Батьківський</button></div>
+                    <p class="elements-hint">Виберіть блок або напис. Перетягуйте за маркер чи змінюйте порядок кнопками.</p>
+                    <nav id="templateElements" aria-label="Елементи шаблону"></nav>
+                    <p id="elementsStatus" class="visually-hidden" role="status" aria-live="polite"></p>
+                </section>
+            </div>
+            <section class="base-section">
+                <label for="preset">Готовий дизайн</label>
+                <div class="base-row"><select id="preset"></select><button class="button secondary" id="loadPreset" type="button">Відкрити</button></div>
+            </section>
+            <div class="editor-tabs" role="tablist" aria-label="Режим редагування">
+                <button type="button" id="designTab" role="tab" aria-controls="designControls" aria-selected="true" class="active">Оформлення</button>
+                <button type="button" id="codeTab" role="tab" aria-controls="codePanel" aria-selected="false">HTML / CSS</button>
+            </div>
+            <section id="designControls" role="tabpanel" aria-labelledby="designTab">
+                <details class="design-section" open><summary>Кольори</summary><div class="controls-grid">
+                    <label title="Основний фон зображення: картка, у якій стоять заголовок і графік">Фон картки<input id="designPanel" type="color" value="#f8f8f9"></label>
+                    <label title="Колір сторінки за карткою. У зображення він потрапляє лише там, де картка прозора, наприклад у заокруглених кутах">Тло за карткою<input id="designBackground" type="color" value="#e5e5e7"></label>
+                    <label>Текст<input id="designText" type="color" value="#1d2129"></label>
+                    <label>Межі клітинок<input id="designBorder" type="color" value="#d7d8dd"></label>
+                    <label>Є світло<input id="designOn" type="color" value="#ffffff"></label>
+                    <label>Немає світла<input id="designOff" type="color" value="#182a4a"></label>
+                    <label>Можливе відключення<input id="designMaybe" type="color" value="#d4d6db"></label>
+                </div><p class="hint">Бот надсилає лише картку: на полотні вона в пунктирній рамці. «Тло за карткою» видно в зображенні хіба що в заокруглених кутах картки.</p></details>
+                <details class="design-section"><summary>Шрифт і текст</summary><div class="controls-grid">
+                    <label class="grid-wide">Шрифт<select id="designFont"><option value="system">Системний</option><option value="arial">Arial</option><option value="verdana">Verdana</option><option value="georgia">Georgia</option><option value="courier">Моноширинний</option></select></label>
+                    <label>Основний розмір<input id="designBodySize" type="number" min="8" max="120" value="16"></label>
+                    <label>Розмір часу<input id="designSize" type="number" min="8" max="120" value="15"></label>
+                    <label>Насиченість<select id="designWeight"><option value="100">Тонкий</option><option value="200">Дуже легкий</option><option value="300">Легкий</option><option value="400">Звичайний</option><option value="500">Середній</option><option value="600">Напівжирний</option><option value="700">Жирний</option><option value="800">Дуже жирний</option><option value="900">Наджирний</option></select></label>
+                    <label>Накреслення<select id="designFontStyle"><option value="normal">Прямий</option><option value="italic">Курсив</option></select></label>
+                    <label>Міжряддя<input id="designLineHeight" type="number" min="0.5" max="4" step="0.1" value="1.4"></label>
+                    <label>Між літерами, px<input id="designLetterSpacing" type="number" min="-5" max="30" step="0.1" value="0"></label>
+                    <label>Вирівнювання<select id="designAlign"><option value="left">Ліворуч</option><option value="center">По центру</option><option value="right">Праворуч</option></select></label>
+                    <label>Підкреслення<select id="designTextDecoration"><option value="none">Без підкреслення</option><option value="underline">Підкреслений</option></select></label>
+                </div></details>
+                <details class="design-section"><summary>Клітинки</summary><div class="controls-grid"><label>Заокруглення, px<input id="designRadius" type="number" min="0" max="24" value="8"></label><label>Висота, px<input id="designSlotHeight" type="number" min="12" max="300" placeholder="Авто"></label><label class="grid-wide">Відстань між клітинками, px<input id="designGap" type="number" min="0" max="100" placeholder="Авто"></label></div></details>
+                <details class="design-section"><summary>Таблиця графіка</summary><div class="controls-grid">
+                    <label class="grid-wide">Розміщення<select id="designTableLayout"><option value="">Як у шаблоні</option><option value="standard">Групи в рядках, години в стовпцях</option><option value="numeric">Години в рядках, групи в стовпцях</option></select></label>
+                    <label class="grid-wide">У клітинці<select id="designCellContent"><option value="">Як у шаблоні</option><option value="time">Час</option><option value="icons">Іконка стану</option><option value="outage">Іконка лише для відключень</option><option value="both">Іконка і час</option><option value="none">Лише колір</option></select></label>
+                    <label class="grid-wide">Клітинка «Час / Група»<select id="designCorner"><option value="">Як у шаблоні</option><option value="diagonal">По діагоналі</option><option value="inline">В один рядок: Група / час</option><option value="stacked">Час над групою</option><option value="group">Лише «Група»</option><option value="time">Лише «Час»</option><option value="empty">Порожня</option></select></label>
+                    <label>Підписи годин<select id="designHourLabels"><option value="">Як у шаблоні</option><option value="horizontal">Горизонтально</option><option value="vertical">Вертикально</option></select></label>
+                    <label>Шапка таблиці<select id="designHeaderPosition"><option value="">Як у шаблоні</option><option value="top">Зверху</option><option value="bottom">Знизу</option></select></label>
+                    <label>Назви груп<select id="designGroupNames"><option value="">Як у шаблоні</option><option value="full">Група 1.1</option><option value="short">1.1</option></select></label>
+                    <label>Розмір шапки й назв груп<input id="designHeaderSize" type="number" min="6" max="60" placeholder="Авто"></label>
+                    <label>Стовпців у сітці<select id="designGridColumns"><option value="">Як у шаблоні</option><option value="2">2</option><option value="3">3</option><option value="4">4</option><option value="6">6</option><option value="8">8</option><option value="12">12</option></select></label>
+                </div><p class="hint" id="tableHint" hidden>Цей дизайн має власну форму графіка, тому таблицю в ньому не налаштувати.</p></details>
+                <details class="design-section"><summary>Позначки змін</summary><div class="controls-grid">
+                    <label>Лінія<select id="designChangeLine"><option value="dashed">Пунктир</option><option value="dotted">Крапки</option><option value="solid">Суцільна</option><option value="none">Без лінії</option></select></label>
+                    <label>Товщина лінії, px<input id="designChangeWidth" type="number" min="1" max="6" value="2"></label>
+                    <label class="grid-wide">Заливка<select id="designChangeFill"><option value="hatch">Штрихування</option><option value="solid">Суцільна заливка</option><option value="none">Без заливки</option></select></label>
+                    <label>Нове відключення<input id="designChangeAdded" type="color" value="#f97316"></label>
+                    <label>Прозорість заливки, %<input id="designChangeAddedOpacity" type="number" min="0" max="100" value="40"></label>
+                    <label>Скасоване відключення<input id="designChangeRemoved" type="color" value="#16a34a"></label>
+                    <label>Прозорість заливки, %<input id="designChangeRemovedOpacity" type="number" min="0" max="100" value="22"></label>
+                    <label>Змінено тип відключення<input id="designChangeChanged" type="color" value="#7c3aed"></label>
+                    <label>Прозорість заливки, %<input id="designChangeChangedOpacity" type="number" min="0" max="100" value="30"></label>
+                </div><p class="hint">Приклад на полотні — перемикач «Зміни». 0 % — заливка невидима, 100 % — повний колір.</p>
+                <p class="hint" id="radialChangeHint" hidden>У круговому графіку позначки змін обводять сектори.</p></details>
+                <p class="hint" id="shapeHint" hidden>Форма кругового графіка фіксована.</p>
+                <label class="wide-field">Заголовок<input id="designHeading" type="text" maxlength="120"></label>
+                <label class="wide-field">Додатковий підпис<input id="designFooter" type="text" maxlength="200" placeholder="Необов’язково"></label>
+                <div id="editorFieldTags"></div>
+            </section>
+            <section id="codePanel" role="tabpanel" aria-labelledby="codeTab" hidden>
+                <div class="code-toolbar">
+                    <label for="htmlSource">HTML шаблону</label>
+                    <button class="button secondary" id="formatSource" type="button" title="Розставити відступи й перенести кожен блок на свій рядок">Упорядкувати код</button>
+                    <button class="button secondary" id="selectSource" type="button">Виділити все</button>
+                </div>
+                <div class="code-fields" role="group" aria-label="Вставити поле в місце курсора">
+                    <span>Вставити поле:</span>
+                    <button type="button" data-code-insert="{{date}}" title="Дата графіка">{{date}}</button>
+                    <button type="button" data-code-insert="{{weekday}}" title="День тижня">{{weekday}}</button>
+                    <button type="button" data-code-insert="{{region}}" title="Область">{{region}}</button>
+                    <button type="button" data-code-insert="{{group}}" title="Група">{{group}}</button>
+                    <button type="button" data-code-insert="{{address}}" title="Адреса">{{address}}</button>
+                    <button type="button" data-code-insert="{{updatedAt}}" title="Час оновлення">{{updatedAt}}</button>
+                    <button type="button" data-code-insert="&lt;i data-schedule-icon=&quot;no&quot;&gt;&lt;/i&gt;" title="Іконка легенди «немає світла» (також yes і maybe)">іконка</button>
+                    <button type="button" data-code-insert="&lt;div data-schedule-weekdays&gt;&lt;/div&gt;" title="Смужка днів тижня Пн–Нд">дні тижня</button>
+                </div>
+                <textarea id="htmlSource" spellcheck="false" autocapitalize="off" autocomplete="off" autocorrect="off" aria-describedby="sourceHelp codeStatus"></textarea>
+                <p id="codeStatus" class="editor-status"></p>
+                <details class="code-help" id="sourceHelp"><summary>Підказки щодо коду</summary><ul>
+                    <li>Приклад праворуч оновлюється під час набору. Натисніть елемент на прикладі — редактор покаже його код.</li>
+                    <li><code>{{schedule}}</code> — обов’язковий блок графіка, він має бути в шаблоні рівно один раз.</li>
+                    <li>Кольори й розміри задає блок <code>&lt;style&gt;</code>. Клітинки графіка мають класи <code>.schedule-slot</code>, <code>.schedule-state-yes</code>, <code>.schedule-state-no</code>, <code>.schedule-state-maybe</code>.</li>
+                    <li>Іконка легенди: <code>&lt;i data-schedule-icon="no"&gt;&lt;/i&gt;</code> (також <code>yes</code> і <code>maybe</code>). Бот підставить свою іконку з класом <code>.schedule-legend-icon</code>; власний SVG вставляти не потрібно.</li>
+                    <li>Смужка днів тижня: <code>&lt;div data-schedule-weekdays&gt;&lt;/div&gt;</code>. Бот підставить Пн–Нд у блок <code>.schedule-weekdays</code> і позначить день графіка класом <code>.is-active</code>.</li>
+                    <li>Червоним підсвічено теги й поля, які бот не прийме. Скрипти, картинки та посилання заборонені.</li>
+                    <li><kbd>Tab</kbd> — відступ, <kbd>Enter</kbd> зберігає відступ рядка, <kbd>Ctrl+Z</kbd> — скасувати.</li>
+                </ul></details>
+            </section>
+        </aside>
+        <section class="preview-panel" aria-labelledby="previewTitle">
+            <div class="preview-toolbar"><h2 id="previewTitle">Полотно</h2><span class="image-size" id="imageSize" title="У зображення потрапляє лише те, що всередині пунктирної рамки. Затемнене поза нею — тло сторінки, бот його не надсилає"></span><span class="canvas-pick-hint">Натисніть елемент, щоб змінити його. Тягніть за квадратики, щоб змінити розмір</span></div>
+            <p class="bounds-legend"><span class="bounds-swatch" aria-hidden="true"></span>Пунктир — межі зображення, яке надішле бот. Затемнене поза ним у зображення не потрапляє.</p>
+            <div id="previewViewport" class="preview-viewport"><div class="template-preview-canvas" id="previewCanvas"><iframe id="templatePreview" title="Приклад графіка за вашим шаблоном" sandbox="" referrerpolicy="no-referrer"></iframe></div></div>
+            <p id="editorStatus" class="editor-status" role="status" aria-live="polite"></p>
+        </section>
+        <div id="templateInspector" class="template-inspector">
+            <div class="inspector-tabs" role="tablist" aria-label="Панель редагування">
+                <button type="button" id="elementsPanelTab" role="tab" aria-controls="elementsDrawerSlot" aria-selected="false" tabindex="-1">Елементи</button>
+                <button type="button" id="propertiesPanelTab" role="tab" aria-controls="templateProperties" aria-selected="true">Властивості</button>
+                <button type="button" id="closeInspector" class="inspector-close" aria-label="Згорнути панель редагування">⌄</button>
+            </div>
+            <div id="elementsDrawerSlot" hidden></div>
+            <aside id="templateProperties" class="template-properties" aria-label="Властивості вибраного елемента"></aside>
+        </div>
+    </main>
+    <!-- A panel the user keeps working beside: a non-modal top-layer dialog (modal on phones, where it covers the page). -->
+    <dialog class="helper-drawer" id="helperDrawer" popover="manual" aria-labelledby="helperTitle" hidden>
+        <header class="helper-head"><h2 id="helperTitle">Помічник</h2><button type="button" class="helper-close" id="closeHelper" aria-label="Закрити помічника" title="Закрити (Esc)">✕</button></header>
+        <div class="helper-body">
+            <details class="template-assistant" id="editorGuide"></details>
+            <details class="template-assistant" id="gptAssistant"></details>
+        </div>
+    </dialog>
+    <!-- The ring around the zone the tour explains; it dims the rest of the page and lets clicks through. -->
+    <div class="tour-spotlight" id="tourSpotlight" popover="manual" aria-hidden="true" hidden></div>
+    <!-- Not a <dialog>: showing one focuses it, and the first-visit tour must not take focus on page load. -->
+    <section class="tour-card" id="tourCard" role="dialog" popover="manual" aria-labelledby="tourTitle" aria-describedby="tourText" hidden>
+        <p class="tour-count" id="tourCount"></p>
+        <h2 id="tourTitle"></h2>
+        <p id="tourText"></p>
+        <div class="tour-actions">
+            <button type="button" class="text-button" id="tourSkip">Пропустити</button>
+            <button type="button" class="button secondary" id="tourBack">Назад</button>
+            <button type="button" class="button primary" id="tourNext">Далі</button>
+        </div>
+    </section>
+    <script src="schedule-template-core.js?v=20261203-1"></script>
+    <script src="template-field-tags.js?v=20261110-1"></script>
+    <script src="template-wizard.js?v=20261115-3"></script>
+    <script src="template-assistant.js?v=20261111-9"></script>
+    <script src="template-canvas-editor.js?v=20261116-1"></script>
+    <script src="template-elements.js?v=20261116-1"></script>
+    <script src="template-code-editor.js?v=20261111-9"></script>
+    <script src="template-properties.js?v=20261116-1"></script>
+    <script src="template-editor.js?v=20261124-3"></script>
+</body>
+</html>

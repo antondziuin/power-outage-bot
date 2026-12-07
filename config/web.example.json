@@ -1,0 +1,82 @@
+{
+  "Logging": {
+    "LogLevel": {
+      "Default": "Information"
+    },
+    "File": {
+      "Path": "./data/logs/dtek-webapp-.log",
+      "RollingInterval": "Day",
+      "RetainedFileCountLimit": 14
+    }
+  },
+  "AllowedHosts": "*",
+  "TelegramWebAppAuth": {
+    "Enabled": true,
+    "BotToken": "",
+    "MaxAuthAgeSeconds": 86400
+  },
+  "TemplateAssistant": {
+    "Enabled": false,
+    "ApiKey": "",
+    "Model": "gpt-5.4-mini",
+    "DailyTokenLimit": 100000,
+    "MaxOutputTokens": 8192,
+    "TimeoutSeconds": 90,
+    "TimeZoneId": "Europe/Kyiv"
+  },
+  "TelegramAddressWebApp": {
+    "FetchTimeoutSeconds": 120,
+    "DataDirectory": "./data",
+    "BrowserCacheDirectory": "outage-day/browser",
+    "ResolvedAddressScheduleDatabaseFileName": "telegram-channel-outage-bot-resolved-schedules.db",
+    "TimeZoneId": "Europe/Kyiv",
+    "ApiPathPrefix": "api",
+    "DataApiEnabled": false,
+    "DataApiBaseUrl": "https://power-api.example.invalid",
+    "DataApiServiceToken": "",
+    "RegionSources": {
+      "kyiv": "https://www.dtek-kem.com.ua/ua/shutdowns",
+      "kyiv_obl": "https://www.dtek-krem.com.ua/ua/shutdowns",
+      "dnipro": "https://www.dtek-dnem.com.ua/ua/shutdowns",
+      "odesa": "https://www.dtek-oem.com.ua/ua/shutdowns",
+      "donetsk": "https://www.dtek-dem.com.ua/ua/shutdowns",
+      "mykolaiv_obl": "https://off.energy.mk.ua/",
+      "cherkasy": "https://github.com/yaroslav2901/OE_OUTAGE_DATA/blob/main/data/Cherkasyoblenergo.json",
+      "chernihiv": "https://github.com/yaroslav2901/OE_OUTAGE_DATA/blob/main/data/Chernihivoblenergo.json",
+      "kharkiv": "https://github.com/yaroslav2901/OE_OUTAGE_DATA/blob/main/data/Kharkivoblenerho.json",
+      "khmelnytskyi": "https://github.com/yaroslav2901/OE_OUTAGE_DATA/blob/main/data/Khmelnytskoblenerho.json",
+      "lviv": "https://github.com/yaroslav2901/OE_OUTAGE_DATA/blob/main/data/Lvivoblenerho.json",
+      "poltava": "https://github.com/yaroslav2901/OE_OUTAGE_DATA/blob/main/data/Poltavaoblenergo.json",
+      "ivano-frankivsk": "https://github.com/yaroslav2901/OE_OUTAGE_DATA/blob/main/data/Prykarpattiaoblenerho.json",
+      "rivne": "https://github.com/yaroslav2901/OE_OUTAGE_DATA/blob/main/data/Rivneoblenergo.json",
+      "ternopil": "https://github.com/yaroslav2901/OE_OUTAGE_DATA/blob/main/data/Ternopiloblenerho.json",
+      "zakarpattia": "https://github.com/yaroslav2901/OE_OUTAGE_DATA/blob/main/data/Zakarpattiaoblenerho.json",
+      "zaporizhzhia": "https://github.com/yaroslav2901/OE_OUTAGE_DATA/blob/main/data/Zaporizhzhiaoblenergo.json",
+      "zhytomyr": "https://github.com/yaroslav2901/OE_OUTAGE_DATA/blob/main/data/Zhytomyroblenergo.json"
+    },
+    "RegionAffiliations": {
+      "kyiv": "м. Київ",
+      "kyiv_obl": "Київська обл.",
+      "dnipro": "Дніпропетровська обл.",
+      "odesa": "Одеська обл.",
+      "donetsk": "Донецька обл.",
+      "mykolaiv_obl": "Миколаївська обл.",
+      "cherkasy": "Черкаська обл.",
+      "chernihiv": "Чернігівська обл.",
+      "kharkiv": "Харківська обл.",
+      "khmelnytskyi": "Хмельницька обл.",
+      "lviv": "Львівська обл.",
+      "poltava": "Полтавська обл.",
+      "ivano-frankivsk": "Івано-Франківська обл.",
+      "rivne": "Рівненська обл.",
+      "ternopil": "Тернопільська обл.",
+      "zakarpattia": "Закарпатська обл.",
+      "zaporizhzhia": "Запорізька обл.",
+      "zhytomyr": "Житомирська обл."
+    },
+    "RegionsWithoutCity": [
+      "kyiv",
+      "k"
+    ]
+  }
+}

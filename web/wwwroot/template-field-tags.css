@@ -1,0 +1,43 @@
+.template-field-tags {
+    margin: 8px 0 14px;
+    padding: 0;
+    color: var(--ink, inherit);
+    font-size: 12px;
+    overflow-wrap: anywhere;
+}
+.template-field-tags > summary {
+    min-height: 44px;
+    padding: 12px 0;
+    cursor: pointer;
+    color: var(--accent, #127f74);
+    font-size: 12px;
+    font-weight: 650;
+}
+.template-tags-target { margin: 0 0 8px; color: var(--muted, #536b70); font-size: 12px; }
+.template-tags-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+.template-field-tags .template-tags-list > button {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    justify-content: center;
+    gap: 3px;
+    width: 100%;
+    min-width: 0;
+    min-height: 48px;
+    margin: 0;
+    padding: 7px 10px;
+    border: 1px solid var(--line, #cbd9d5);
+    border-radius: 9px;
+    color: inherit;
+    background: var(--paper, var(--card, #fff));
+    font: inherit;
+    text-align: left;
+    white-space: normal;
+    cursor: pointer;
+}
+.template-field-tags .template-tags-list > button code { font-size: 12px; overflow-wrap: anywhere; }
+.template-field-tags .template-tags-list > button span { color: var(--muted, #536b70); font-size: 11px; }
+.template-field-tags .template-tags-list > button:disabled { opacity: .5; cursor: default; }
+.template-field-tags summary:focus-visible,.template-field-tags .template-tags-list > button:focus-visible { outline: 3px solid var(--accent, #127f74); outline-offset: 2px; }
+.template-tags-status { margin: 8px 0 0; color: var(--danger, #a93636); font-size: 12px; line-height: 1.5; }
+.template-tags-status:empty { display: none; }

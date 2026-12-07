@@ -1,0 +1,25 @@
+# Build artifacts
+/target
+
+# Local runtime data & SQLite databases
+/data
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite*
+
+# Local secrets & runtime configuration
+.env
+.env.*
+!.env.example
+worker.json
+web.json
+appsettings.json
+appsettings.*.json
+
+# Logs & OS noise
+*.log
+*.jsonl
+.DS_Store
+Thumbs.db

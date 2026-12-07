@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="uk">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Графік відключень по всіх групах на сьогодні</title>
+  <link rel="stylesheet" href="schedule-shared.css">
+  <style>
+    body.day-groups-template {
+      background: #e5e5e7;
+      padding: 22px;
+      color: #1d2129;
+    }
+    .day-groups-template .day-groups-container {
+      display: inline-block;
+      padding: 0;
+    }
+    .day-groups-template .panel {
+      width: auto;
+      border-radius: 24px;
+      background: #f8f8f9;
+      border: 1px solid #d9d9dd;
+      box-shadow: 0 1px 2px rgba(20, 24, 40, 0.05);
+    }
+    .day-groups-template .day-groups-info {
+      padding: 26px 28px;
+      margin-bottom: 18px;
+    }
+    .day-groups-template .day-groups-info-label {
+      margin: 0 0 8px;
+      color: #85878f;
+      font-size: 17px;
+      line-height: 1.2;
+    }
+    .day-groups-template .day-groups-info-title {
+      margin: 0;
+      font-size: 22px;
+      line-height: 1.1;
+      font-weight: 700;
+      letter-spacing: 0.1px;
+    }
+    .day-groups-template .day-groups-info-region {
+      margin: 6px 0 0;
+      color: #85878f;
+      font-size: 15px;
+      line-height: 1.2;
+    }
+    .day-groups-template .day-groups-info-weekday {
+      margin: 6px 0 0;
+      color: #4e525e;
+      font-size: 17px;
+      line-height: 1.2;
+      font-weight: 500;
+    }
+
+    .day-groups-template .day-groups-panel {
+      padding: 20px;
+    }
+    .day-groups-template .table-wrap {
+      margin-bottom: 16px;
+    }
+    .day-groups-template .day-groups-legend {
+      margin-top: 18px;
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 12px 18px;
+    }
+    .day-groups-template .day-groups-legend-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      color: #2f333c;
+      font-size: 14px;
+      line-height: 1.2;
+    }
+    .day-groups-template .day-groups-updated {
+      margin-left: auto;
+      text-align: right;
+      color: #737784;
+      font-size: 13px;
+      line-height: 1.35;
+    }
+  </style>
+</head>
+<body class="day-groups-template">
+  <div class="container day-groups-container">
+    <section class="panel day-groups-info" aria-label="Інформація про графік">
+      <p class="day-groups-info-label">Графік відключень</p>
+      <h1 class="day-groups-info-title" id="dayGroupsTitle">Всі групи на сьогодні</h1>
+      <p class="day-groups-info-region" id="dayGroupsRegion"></p>
+      <p class="day-groups-info-weekday" id="dayGroupsWeekday"></p>
+    </section>
+
+    <section class="panel day-groups-panel" aria-label="Графік по всіх групах">
+      <div class="table-wrap">
+        <table id="matrix" aria-label="Графік відключень по всіх групах"></table>
+      </div>
+
+      <div class="day-groups-legend" aria-label="Легенда">
+        <div class="day-groups-legend-item">
+          <div class="legend-box state-yes"></div> є світло
+        </div>
+        <div class="day-groups-legend-item">
+          <div class="legend-box state-no">
+            <img class="cell-icon" src="icons/no.svg" width="20" height="20" alt="" aria-hidden="true">
+          </div> немає світла
+        </div>
+        <div class="day-groups-legend-item">
+          <div class="legend-box state-maybe">
+            <img class="cell-icon" src="icons/maybe.svg" width="20" height="20" alt="" aria-hidden="true">
+          </div> можливе відключення
+        </div>
+        <div class="day-groups-updated" id="lastUpdated" aria-live="polite"></div>
+      </div>
+    </section>
+  </div>
+
+  <script src="schedule-shared.js"></script>
+  <script>
+    (function () {
+      const qs = new URLSearchParams(window.location.search);
+      const day = qs.get('day') || 'today';
+      const dayEpoch = qs.get('dayEpoch') || '';
+      // After data loads, update the header with the actual date and weekday
+      const origInit = Schedule.scheduleInit;
+      Schedule.scheduleInit = async function (opts) {
+        await origInit.call(this, opts);
+
+        // Populate header from loaded data
+        try {
+          const data = window.__SCHEDULE__;
+          if (!data) return;
+
+          const targetEpoch = Schedule._resolveGroupsTargetEpoch(data, day, dayEpoch);
+
+          if (Number.isFinite(targetEpoch)) {
+            const d = new Date(targetEpoch * 1000);
+            const longDate = new Intl.DateTimeFormat('uk-UA', {
+              timeZone: 'Europe/Kyiv', day: 'numeric', month: 'long'
+            }).format(d);
+            const weekday = new Intl.DateTimeFormat('uk-UA', {
+              timeZone: 'Europe/Kyiv', weekday: 'long'
+            }).format(d);
+
+            const titleEl = document.getElementById('dayGroupsTitle');
+            if (titleEl && longDate) {
+              titleEl.textContent = `Всі групи на ${longDate}`;
+            }
+            const weekdayEl = document.getElementById('dayGroupsWeekday');
+            if (weekdayEl && weekday) {
+              weekdayEl.textContent = weekday.charAt(0).toUpperCase() + weekday.slice(1);
+            }
+          }
+
+          const regionAff = (typeof data.regionAffiliation === 'string') ? data.regionAffiliation.trim() : '';
+          const regionEl = document.getElementById('dayGroupsRegion');
+          if (regionEl && regionAff) {
+            regionEl.textContent = regionAff;
+          }
+        } catch (_) { }
+      };
+
+      Schedule.scheduleInit({
+        mode: 'groups',
+        day: day,
+        dayEpoch: dayEpoch
+      });
+    })();
+  </script>
+</body>
+</html>
