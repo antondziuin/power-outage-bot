@@ -1,5 +1,7 @@
 # power-outage-bot
 
+**English** | [Українська](README.uk.md)
+
 Pure-Rust Telegram outage notification bot, Telegram Mini App, and regional schedule
 snapshot renderer for Ukrainian electricity outage schedules (DTEK, Oblenergo, and
 Power API backends).
