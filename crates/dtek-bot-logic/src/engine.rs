@@ -451,17 +451,73 @@ impl BotEngine {
             });
         }
 
-        // 2. DataApiStatus loop
+        // 2. DataApiStatus + ReferenceScheduleNotice loop (mirrors RunDataApiStatusLoopAsync)
         {
             let ports = self.ports.clone();
+            let state = self.state_handle.clone();
             let config = self.config.clone();
             let token = cancel.clone();
             tasks.spawn(async move {
                 let worker = BotDataApiStatusWorker::new();
                 let db_path = config.state_db_path();
                 let mut canonical_bot_id: Option<i64> = None;
+                let reference_scan_interval = Duration::from_secs(
+                    u64::try_from(config.bot.sync_interval_minutes.clamp(1, 15)).unwrap_or(5) * 60,
+                );
+                let reference_delivery_interval = Duration::from_secs(15);
+                // Delay the first full owner sweep so startup sync & change feed don't share a burst.
+                let mut next_reference_scan = Instant::now() + reference_scan_interval;
+                let mut next_reference_delivery = Instant::now() + Duration::from_secs(15);
                 while !token.is_cancelled() {
                     if let Some(api) = ports.data_api.as_deref() {
+                        if config.bot.enabled && config.data_api_configured() && bot_id > 0 {
+                            let now_instant = Instant::now();
+                            if now_instant >= next_reference_scan {
+                                next_reference_scan = now_instant + reference_scan_interval;
+                                let scan_res = tokio::select! {
+                                    () = token.cancelled() => break,
+                                    res = data_api::refresh_reference_schedule_notices(
+                                        &db_path,
+                                        &config,
+                                        bot_id,
+                                        &ports,
+                                        &state,
+                                        Utc::now(),
+                                    ) => res,
+                                };
+                                if let Err(err) = scan_res {
+                                    if err.is_cancelled() {
+                                        break;
+                                    }
+                                    warn!(
+                                        error = %err,
+                                        "Reference schedule notice refresh failed."
+                                    );
+                                }
+                            }
+                            if now_instant >= next_reference_delivery {
+                                next_reference_delivery =
+                                    now_instant + reference_delivery_interval;
+                                if let Err(err) = data_api::deliver_reference_schedule_notices(
+                                    &db_path,
+                                    &config,
+                                    bot_id,
+                                    &ports,
+                                    Some(&state),
+                                    Utc::now(),
+                                )
+                                .await
+                                {
+                                    if err.is_cancelled() {
+                                        break;
+                                    }
+                                    warn!(
+                                        error = %err,
+                                        "Reference schedule notice delivery failed."
+                                    );
+                                }
+                            }
+                        }
                         if config.data_api.enabled
                             && config.data_api.report_telegram_status_enabled
                             && bot_id > 0

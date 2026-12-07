@@ -42,9 +42,10 @@ pub use readiness::{
     DataApiPublicationReadiness, LegacyRegionObservation, ReadinessLoopState, ReadinessTickSummary,
 };
 pub use reference::{
-    build_reference_schedule_notice_text, has_reference_group_schedule,
-    line_selection_became_ambiguous, maybe_send_reference_schedule_notice, selected_line_missing,
-    usable_reference_schedule, ReferenceNoticeOutcome,
+    build_reference_schedule_notice_text, deliver_reference_schedule_notices,
+    has_reference_group_schedule, line_selection_became_ambiguous, observe_reference_address,
+    refresh_reference_schedule_notices, selected_line_missing, usable_reference_schedule,
+    ReferenceNoticeDeliverySummary, ReferenceNoticeObservationOutcome,
 };
 pub use routing::{
     canonical_bootstrap_api_url, canonical_data_api_url, data_api_address_matches,

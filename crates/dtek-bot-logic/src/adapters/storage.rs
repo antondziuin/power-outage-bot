@@ -18,7 +18,6 @@ use dtek_core::models::{
 };
 use dtek_storage::dotnet_compat::{
     canonical_bootstrap_api_url, format_dotnet_offset_o, format_dotnet_utc_o,
-    parse_dotnet_datetime_utc,
 };
 use dtek_storage::{
     BotDataApiStateStore, BotStateSqliteStore, DataApiChangeCursor as StorageChangeCursor,
@@ -31,7 +30,7 @@ use dtek_storage::{
     ScheduleDeliveryMetricsStore, ScheduleReminderStore, StorageError,
     TelegramWebAppSubmissionStore, TemplateEditorGrantStore,
 };
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, TransactionBehavior};
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -40,8 +39,9 @@ use crate::error::{BotLogicError, BotResult};
 use crate::ports::{
     BotStateStorePort, DataApiChangeCursor, DataApiChangeJob, DataApiChangePage,
     DataApiStateStorePort, InteractiveSyncEnqueueOutcome, InteractiveSyncJob,
-    OperationalStoresPort, PostAppearanceLaunchRow, RetentionPruneBatchResult,
-    TemplateEditorGrantRow, WebAppSubmissionRow,
+    ObserveReferenceScheduleRequest, OperationalStoresPort, PostAppearanceLaunchRow,
+    ReferenceScheduleNoticeClaim, RetentionPruneBatchResult, TemplateEditorGrantRow,
+    WebAppSubmissionRow,
 };
 
 fn map_storage_err(err: StorageError) -> BotLogicError {
@@ -699,67 +699,52 @@ impl DataApiStateStorePort for SqliteDataApiStateStoreAdapter {
         Ok(delay.to_std().unwrap_or(Duration::ZERO))
     }
 
-    async fn get_reference_notice_at(
+    async fn observe_reference_schedule(
         &self,
         db_path: &Path,
-        subscription_id: &str,
-    ) -> BotResult<Option<DateTime<Utc>>> {
-        let path = db_path.to_path_buf();
-        let notice_key = subscription_id.to_owned();
-        run_sqlite_blocking(move || {
-            if !path.exists() {
-                return Ok(None);
-            }
-            let conn = open_rw_sqlite(&path, 10_000, false)?;
-            conn.execute_batch(
-                "CREATE TABLE IF NOT EXISTS bot_data_api_reference_notices (
-                     notice_key TEXT PRIMARY KEY,
-                     delivered_at_utc TEXT NOT NULL
-                 );",
-            )
-            .map_err(|err| BotLogicError::Storage(err.to_string()))?;
-            let raw: Option<String> = conn
-                .query_row(
-                    "SELECT delivered_at_utc FROM bot_data_api_reference_notices
-                     WHERE notice_key = ?1;",
-                    params![notice_key],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(|err| BotLogicError::Storage(err.to_string()))?;
-            Ok(raw.and_then(|s| parse_dotnet_datetime_utc(&s)))
-        })
-        .await
+        request: ObserveReferenceScheduleRequest,
+    ) -> BotResult<()> {
+        self.store
+            .observe_reference_schedule(db_path, request)
+            .await
+            .map_err(map_storage_err)
     }
 
-    async fn save_reference_notice_at(
+    async fn claim_reference_schedule_notice(
         &self,
         db_path: &Path,
-        subscription_id: &str,
-        sent_at_utc: DateTime<Utc>,
-    ) -> BotResult<()> {
-        let path = db_path.to_path_buf();
-        let notice_key = subscription_id.to_owned();
-        let ts = format_dotnet_utc_o(sent_at_utc);
-        run_sqlite_blocking(move || {
-            let conn = open_rw_sqlite(&path, 10_000, false)?;
-            conn.execute_batch(
-                "CREATE TABLE IF NOT EXISTS bot_data_api_reference_notices (
-                     notice_key TEXT PRIMARY KEY,
-                     delivered_at_utc TEXT NOT NULL
-                 );",
-            )
-            .map_err(|err| BotLogicError::Storage(err.to_string()))?;
-            conn.execute(
-                "INSERT INTO bot_data_api_reference_notices (notice_key, delivered_at_utc)
-                 VALUES (?1, ?2)
-                 ON CONFLICT(notice_key) DO UPDATE SET delivered_at_utc = excluded.delivered_at_utc;",
-                params![notice_key, ts],
-            )
-            .map_err(|err| BotLogicError::Storage(err.to_string()))?;
-            Ok(())
-        })
-        .await
+        api_base_url: &str,
+        bot_id: i64,
+        now_utc: DateTime<Utc>,
+    ) -> BotResult<Option<ReferenceScheduleNoticeClaim>> {
+        self.store
+            .claim_reference_schedule_notice(db_path, api_base_url, bot_id, now_utc)
+            .await
+            .map_err(map_storage_err)
+    }
+
+    async fn complete_reference_schedule_notice(
+        &self,
+        db_path: &Path,
+        claim: &ReferenceScheduleNoticeClaim,
+        now_utc: DateTime<Utc>,
+        delivered: bool,
+    ) -> BotResult<bool> {
+        self.store
+            .complete_reference_schedule_notice(db_path, claim.clone(), now_utc, delivered)
+            .await
+            .map_err(map_storage_err)
+    }
+
+    async fn is_reference_schedule_notice_current(
+        &self,
+        db_path: &Path,
+        claim: &ReferenceScheduleNoticeClaim,
+    ) -> BotResult<bool> {
+        self.store
+            .is_reference_schedule_notice_current(db_path, claim)
+            .await
+            .map_err(map_storage_err)
     }
 }
 

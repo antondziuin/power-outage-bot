@@ -33,6 +33,9 @@ use dtek_core::models::{
     TelegramMeInfo, TelegramUpdateDto,
 };
 use dtek_core::schedule::ScheduleDayChanges;
+pub use dtek_storage::{
+    ObserveReferenceScheduleRequest, ReferenceScheduleNotice, ReferenceScheduleNoticeClaim,
+};
 
 use crate::error::BotResult;
 
@@ -753,18 +756,33 @@ pub trait DataApiStateStorePort: Send + Sync {
         now_utc: DateTime<Utc>,
     ) -> BotResult<Duration>;
 
-    async fn get_reference_notice_at(
+    async fn observe_reference_schedule(
         &self,
         db_path: &Path,
-        subscription_id: &str,
-    ) -> BotResult<Option<DateTime<Utc>>>;
-
-    async fn save_reference_notice_at(
-        &self,
-        db_path: &Path,
-        subscription_id: &str,
-        sent_at_utc: DateTime<Utc>,
+        request: ObserveReferenceScheduleRequest,
     ) -> BotResult<()>;
+
+    async fn claim_reference_schedule_notice(
+        &self,
+        db_path: &Path,
+        api_base_url: &str,
+        bot_id: i64,
+        now_utc: DateTime<Utc>,
+    ) -> BotResult<Option<ReferenceScheduleNoticeClaim>>;
+
+    async fn complete_reference_schedule_notice(
+        &self,
+        db_path: &Path,
+        claim: &ReferenceScheduleNoticeClaim,
+        now_utc: DateTime<Utc>,
+        delivered: bool,
+    ) -> BotResult<bool>;
+
+    async fn is_reference_schedule_notice_current(
+        &self,
+        db_path: &Path,
+        claim: &ReferenceScheduleNoticeClaim,
+    ) -> BotResult<bool>;
 }
 
 /// Operational SQLite stores port (queues, reminders, house outages, metrics, launches, grants,

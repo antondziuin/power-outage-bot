@@ -40,9 +40,10 @@ use crate::ports::{
     AssistantPort, AssistantQueryRequest, BotPorts, BotStateStorePort, DataApiChangeCursor,
     DataApiChangeJob, DataApiChangePage, DataApiPort, DataApiStateStorePort, DayRendererPort,
     EditPhotoMediaRequest, FunnelStage, InlineButton, InteractiveSyncEnqueueOutcome,
-    InteractiveSyncJob, OperationalStoresPort, PostAppearanceLaunchRow, RetentionPruneBatchResult,
-    ScheduleCollectorPort, SendLane, SendPhotoRequest, SendTextRequest, TelegramPollOutcome,
-    TelegramPort, TemplateEditorGrantRow, WebAppSubmissionRow,
+    InteractiveSyncJob, ObserveReferenceScheduleRequest, OperationalStoresPort,
+    PostAppearanceLaunchRow, ReferenceScheduleNotice, ReferenceScheduleNoticeClaim,
+    RetentionPruneBatchResult, ScheduleCollectorPort, SendLane, SendPhotoRequest, SendTextRequest,
+    TelegramPollOutcome, TelegramPort, TemplateEditorGrantRow, WebAppSubmissionRow,
 };
 
 /// Recorded Telegram API outgoing call for assertions.
@@ -1157,6 +1158,20 @@ impl BotStateStorePort for MockBotStateStorePort {
     }
 }
 
+/// In-memory row mirroring `bot_data_api_address_fallback_notices`.
+#[derive(Debug, Clone)]
+pub struct MockReferenceNoticeRow {
+    pub api_base_url: String,
+    pub bot_id: i64,
+    pub notice: ReferenceScheduleNotice,
+    pub is_reference: bool,
+    pub pending: bool,
+    pub last_delivered_at_utc: Option<DateTime<Utc>>,
+    pub next_attempt_at_utc: DateTime<Utc>,
+    pub first_unconfirmed_at_utc: Option<DateTime<Utc>>,
+    pub lease_token: Option<String>,
+}
+
 /// In-memory `DataApiStateStorePort`.
 #[derive(Default)]
 pub struct MockDataApiStateStorePort {
@@ -1168,7 +1183,8 @@ pub struct MockDataApiStateStorePort {
     pub status_transitions: Mutex<VecDeque<BotDataApiStatusClaim>>,
     pub change_cursor: Mutex<Option<DataApiChangeCursor>>,
     pub change_jobs: Mutex<VecDeque<DataApiChangeJob>>,
-    pub reference_notices: Mutex<HashMap<String, DateTime<Utc>>>,
+    pub reference_notices: Mutex<BTreeMap<String, MockReferenceNoticeRow>>,
+    lease_seq: AtomicI64,
 }
 
 #[async_trait]
@@ -1454,24 +1470,165 @@ impl DataApiStateStorePort for MockDataApiStateStorePort {
         Ok(Duration::from_millis(50))
     }
 
-    async fn get_reference_notice_at(
+    async fn observe_reference_schedule(
         &self,
         _db_path: &Path,
-        subscription_id: &str,
-    ) -> BotResult<Option<DateTime<Utc>>> {
-        Ok(self.reference_notices.lock().get(subscription_id).copied())
+        request: ObserveReferenceScheduleRequest,
+    ) -> BotResult<()> {
+        let api = request.api_base_url.trim().trim_end_matches('/').to_owned();
+        let b = &request.binding;
+        let key = format!(
+            "{}|{}|{}|{}|{}|{}|{}",
+            api, b.bot_id, b.telegram_user_id, b.source_id, b.settlement, b.street, b.building
+        );
+        let is_reference = request.selected_line_missing
+            || request
+                .reference_group
+                .as_deref()
+                .is_some_and(|g| !g.trim().is_empty());
+        let mut map = self.reference_notices.lock();
+        if is_reference {
+            let mut due_at = request.now_utc + chrono::Duration::days(1);
+            if let Some(prev) = map.get(&key).and_then(|r| r.last_delivered_at_utc) {
+                let cd = prev + request.cooldown;
+                if cd > due_at {
+                    due_at = cd;
+                }
+            }
+            let mut binding = request.binding.clone();
+            binding.legacy_subscription_id = "reference-notice".to_owned();
+            binding.mapping_generation.clear();
+            binding.last_synchronized_at_utc = DateTime::<Utc>::UNIX_EPOCH;
+            binding.address_id = None;
+            let notice = ReferenceScheduleNotice {
+                binding,
+                group_key: request.reference_group.unwrap_or_default(),
+                line_id: request.selected_line_id,
+                previous_line_count: request.previous_line_count,
+                line_selection_needs_confirmation: request.line_selection_needs_confirmation,
+                selected_line_missing: request.selected_line_missing,
+            };
+            map.entry(key)
+                .and_modify(|row| {
+                    let changed_payload = row.notice != notice;
+                    let restart = !row.is_reference || row.first_unconfirmed_at_utc.is_none();
+                    row.notice = notice.clone();
+                    if !row.is_reference {
+                        row.pending = true;
+                    }
+                    row.is_reference = true;
+                    if restart {
+                        row.next_attempt_at_utc = due_at;
+                        row.first_unconfirmed_at_utc = Some(request.now_utc);
+                    }
+                    if changed_payload || restart {
+                        row.lease_token = None;
+                    }
+                })
+                .or_insert(MockReferenceNoticeRow {
+                    api_base_url: api,
+                    bot_id: request.binding.bot_id,
+                    notice,
+                    is_reference: true,
+                    pending: true,
+                    last_delivered_at_utc: None,
+                    next_attempt_at_utc: due_at,
+                    first_unconfirmed_at_utc: Some(request.now_utc),
+                    lease_token: None,
+                });
+        } else if let Some(row) = map.get_mut(&key) {
+            row.is_reference = false;
+            row.pending = false;
+            row.lease_token = None;
+            row.first_unconfirmed_at_utc = None;
+        }
+        Ok(())
     }
 
-    async fn save_reference_notice_at(
+    async fn claim_reference_schedule_notice(
         &self,
         _db_path: &Path,
-        subscription_id: &str,
-        sent_at_utc: DateTime<Utc>,
-    ) -> BotResult<()> {
-        self.reference_notices
-            .lock()
-            .insert(subscription_id.to_string(), sent_at_utc);
-        Ok(())
+        api_base_url: &str,
+        bot_id: i64,
+        now_utc: DateTime<Utc>,
+    ) -> BotResult<Option<ReferenceScheduleNoticeClaim>> {
+        let api = api_base_url.trim().trim_end_matches('/');
+        let cutoff = now_utc - chrono::Duration::days(1);
+        let mut map = self.reference_notices.lock();
+        let chosen_key = map
+            .iter()
+            .filter(|(_, r)| {
+                r.api_base_url == api
+                    && r.bot_id == bot_id
+                    && r.pending
+                    && r.is_reference
+                    && r.next_attempt_at_utc <= now_utc
+                    && r.first_unconfirmed_at_utc.is_some_and(|t| t <= cutoff)
+            })
+            .min_by(|(k1, r1), (k2, r2)| {
+                r1.next_attempt_at_utc
+                    .cmp(&r2.next_attempt_at_utc)
+                    .then_with(|| k1.cmp(k2))
+            })
+            .map(|(k, _)| k.clone());
+        let Some(notice_key) = chosen_key else {
+            return Ok(None);
+        };
+        let lease_id = self.lease_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let lease_token = format!("ref-lease-{lease_id}");
+        if let Some(row) = map.get_mut(&notice_key) {
+            row.lease_token = Some(lease_token.clone());
+            row.next_attempt_at_utc = now_utc + chrono::Duration::minutes(1);
+            return Ok(Some(ReferenceScheduleNoticeClaim {
+                notice_key,
+                lease_token,
+                notice: row.notice.clone(),
+            }));
+        }
+        Ok(None)
+    }
+
+    async fn complete_reference_schedule_notice(
+        &self,
+        _db_path: &Path,
+        claim: &ReferenceScheduleNoticeClaim,
+        now_utc: DateTime<Utc>,
+        delivered: bool,
+    ) -> BotResult<bool> {
+        let mut map = self.reference_notices.lock();
+        let Some(row) = map.get_mut(&claim.notice_key) else {
+            return Ok(false);
+        };
+        if delivered {
+            row.pending = false;
+            row.lease_token = None;
+            if row.last_delivered_at_utc.is_none_or(|prev| prev < now_utc) {
+                row.last_delivered_at_utc = Some(now_utc);
+            }
+            Ok(true)
+        } else if row.lease_token.as_deref() == Some(claim.lease_token.as_str())
+            && row.is_reference
+            && row.pending
+        {
+            row.next_attempt_at_utc = now_utc + chrono::Duration::minutes(10);
+            row.lease_token = None;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    async fn is_reference_schedule_notice_current(
+        &self,
+        _db_path: &Path,
+        claim: &ReferenceScheduleNoticeClaim,
+    ) -> BotResult<bool> {
+        let map = self.reference_notices.lock();
+        Ok(map.get(&claim.notice_key).is_some_and(|row| {
+            row.lease_token.as_deref() == Some(claim.lease_token.as_str())
+                && row.pending
+                && row.is_reference
+        }))
     }
 }
 

@@ -1,38 +1,55 @@
-//! Reference schedule resolution and cooldown-gated owner notices.
+//! Reference schedule resolution and 24-hour-delayed owner notices.
 //!
-//! Ported from `TelegramChannelOutageBotHostedService.ReferenceSchedules.cs`.
+//! Ported from `TelegramChannelOutageBotHostedService.ReferenceSchedules.cs` and
+//! `BotDataApiStateStore.ReferenceNotices.cs`.
 
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use chrono::{DateTime, Duration, Utc};
 use serde_json::{json, Value};
+use tracing::{info, warn};
 
 use dtek_core::display::ScheduleCaptionBuilder;
 use dtek_core::models::{
-    ChannelSubscriptionState, DtekAddressLookupDisposition, DtekAddressLookupResult,
-    DtekDataApiRegionSchedule, DtekDataApiSubscription,
+    BotDataApiBinding, BotDataApiBootstrapPhase, ChannelSubscriptionState,
+    DtekAddressLookupDisposition, DtekAddressLookupResult, DtekDataApiRegionSchedule,
+    DtekDataApiSubscription,
 };
 
 use crate::data_api::adapter::{resolve_target_day_epochs, to_legacy_publication_lookup};
-use crate::data_api::routing::data_api_address_matches;
-use crate::error::BotResult;
-use crate::parsing::{is_within_quiet_hours, sanitize_for_telegram_html};
-use crate::ports::{BotPorts, BotRuntimeConfig, SendLane, SendTextRequest};
+use crate::data_api::routing::{data_api_address_matches, is_data_api_personal_address};
+use crate::error::{BotLogicError, BotResult};
+use crate::parsing::sanitize_for_telegram_html;
+use crate::ports::{
+    BotPorts, BotRuntimeConfig, ObserveReferenceScheduleRequest, SendLane, SendTextRequest,
+};
 use crate::state::StateHandle;
 
-/// Result of attempting to send a cooldown-gated reference schedule owner notice.
+const MAX_DELIVERIES_PER_TICK: usize = 10;
+const SUBSCRIPTIONS_PAGE_LIMIT: i32 = 100;
+
+/// Outcome of observing an address for reference-schedule / missing-line owner notices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReferenceNoticeOutcome {
-    /// Address is confirmed, disabled, mismatched, or lacks usable reference/missing-line condition.
-    NotApplicable,
-    /// Notice suppressed because cooldown window (`reference_schedule_notice_cooldown_hours`) has not elapsed.
-    CooldownActive,
-    /// Owner has blocked the bot in private chat; send skipped.
-    RecipientBlocked,
-    /// Owner notice delivered and cooldown timestamp persisted.
-    Sent,
-    /// Telegram API returned non-success result; cooldown not updated so next pass may retry.
-    SendFailed,
+pub enum ReferenceNoticeObservationOutcome {
+    /// Feature disabled, invalid identity, or missing API configuration.
+    Ignored,
+    /// Address is in a transient non-confirmed, non-fallback state; existing observation unchanged.
+    Unchanged,
+    /// Address confirmed normal or inactive; any pending fallback notice was cleared.
+    Cleared,
+    /// Address entered or remained in unconfirmed reference/missing-line state (subject to 24h delay).
+    RecordedUnconfirmed,
+}
+
+/// Summary counters for one [`deliver_reference_schedule_notices`] pass.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReferenceNoticeDeliverySummary {
+    pub claimed: usize,
+    pub delivered: usize,
+    pub cleared: usize,
+    pub deferred: usize,
+    pub blocked: usize,
 }
 
 /// Resolves a usable fallback reference schedule lookup when primary house facts are unavailable
@@ -220,88 +237,106 @@ pub fn build_reference_schedule_notice_text(
     }
 }
 
-fn is_local_owner_chat_quiet(local: &ChannelSubscriptionState, now_utc: DateTime<Utc>) -> bool {
-    if !local.enabled || local.channel_chat_id.trim() != local.owner_user_id.to_string() {
-        return false;
-    }
-    let Some(pa) = &local.post_appearance_settings else {
-        return false;
+fn reference_notice_binding(
+    bot_id: i64,
+    owner_user_id: i64,
+    row: &DtekDataApiSubscription,
+) -> Option<BotDataApiBinding> {
+    let user_subscription_id = if row.id > 0 {
+        row.id
+    } else {
+        row.user_subscription_id
     };
-    if !pa.quiet_hours_enabled {
-        return false;
+    if bot_id <= 0
+        || owner_user_id <= 0
+        || user_subscription_id <= 0
+        || row.source_id.trim().is_empty()
+        || row.building.trim().is_empty()
+        || (row.settlement.trim().is_empty() && row.street.trim().is_empty())
+    {
+        return None;
     }
-    let hour = now_utc
-        .with_timezone(&dtek_core::time::KYIV_TZ)
-        .format("%H")
-        .to_string()
-        .parse::<u32>()
-        .unwrap_or(0);
-    is_within_quiet_hours(hour, pa.quiet_hours_start, pa.quiet_hours_end)
+    Some(BotDataApiBinding {
+        bot_id,
+        legacy_subscription_id: "reference-notice".to_owned(),
+        telegram_user_id: owner_user_id,
+        user_subscription_id,
+        address_id: None,
+        source_id: row.source_id.clone(),
+        settlement: row.settlement.clone(),
+        street: row.street.clone(),
+        building: row.building.clone(),
+        last_synchronized_at_utc: DateTime::<Utc>::UNIX_EPOCH,
+        mapping_generation: String::new(),
+    })
 }
 
-/// Evaluates whether a publication is running on a reference schedule (or missing its selected line)
-/// and delivers a cooldown-gated private notice to the owner, respecting
-/// `config.data_api.reference_schedule_notice_cooldown_hours` (`clamp(1, 168)`).
-pub async fn maybe_send_reference_schedule_notice(
-    db_path: &Path,
-    config: &BotRuntimeConfig,
-    local: &ChannelSubscriptionState,
-    personal: &DtekDataApiSubscription,
-    region: Option<&DtekDataApiRegionSchedule>,
-    ports: &BotPorts,
-    now_utc: DateTime<Utc>,
-) -> BotResult<ReferenceNoticeOutcome> {
-    maybe_send_reference_schedule_notice_with_state(
-        db_path, config, local, personal, region, ports, None, now_utc,
-    )
-    .await
-}
-
-/// Evaluates whether a publication is running on a reference schedule (or missing its selected line)
-/// and delivers a cooldown-gated private notice to the owner, consulting `state` (when provided)
-/// or `local.post_appearance_settings` to honor Kyiv quiet hours (`disable_notification`).
+/// Records an address observation in `bot_data_api_address_fallback_notices`
+/// (`ReferenceSchedules.cs:64-101`).
+///
+/// Never sends Telegram messages directly: entering `ReferenceOnly` or `selected_line_missing`
+/// starts a 24-hour continuous unconfirmed grace period (`first_unconfirmed_at_utc`), while a
+/// confirmed `Normal` state (or inactive address) immediately clears any pending notice.
 #[allow(clippy::too_many_arguments)]
-pub async fn maybe_send_reference_schedule_notice_with_state(
+pub async fn observe_reference_address(
     db_path: &Path,
     config: &BotRuntimeConfig,
-    local: &ChannelSubscriptionState,
+    bot_id: i64,
+    owner_user_id: i64,
     personal: &DtekDataApiSubscription,
+    local: Option<&ChannelSubscriptionState>,
     region: Option<&DtekDataApiRegionSchedule>,
     ports: &BotPorts,
     state: Option<&StateHandle>,
     now_utc: DateTime<Utc>,
-) -> BotResult<ReferenceNoticeOutcome> {
+) -> BotResult<ReferenceNoticeObservationOutcome> {
     if !config.bot.enabled
         || !config.data_api.enabled
-        || local.owner_user_id <= 0
-        || !personal.enabled
-        || !personal.monitoring_active
-        || !data_api_address_matches(local, personal)
+        || config.data_api.base_url.trim().is_empty()
     {
-        return Ok(ReferenceNoticeOutcome::NotApplicable);
+        return Ok(ReferenceNoticeObservationOutcome::Ignored);
     }
+    let Some(binding) = reference_notice_binding(bot_id, owner_user_id, personal) else {
+        return Ok(ReferenceNoticeObservationOutcome::Ignored);
+    };
 
-    let line_missing = selected_line_missing(personal, Some(&local.selected_line_id));
-    let group_hint = local
-        .last_confirmed_group_key
-        .as_deref()
-        .or(local.group_key.as_deref());
+    // One owner's address may have several publications with different selected lines.
+    // A healthy sibling must not cancel a missing-line notice for another selection.
+    let snapshot_guard = state.map(StateHandle::snapshot);
+    let sibling_missing_line = snapshot_guard.as_ref().and_then(|snap| {
+        snap.subscriptions.values().find(|candidate| {
+            candidate.owner_user_id == owner_user_id
+                && data_api_address_matches(candidate, personal)
+                && selected_line_missing(personal, Some(&candidate.selected_line_id))
+        })
+    });
+    let effective_local = sibling_missing_line.or(local);
+
+    let selected_line_id = effective_local
+        .map(|l| l.selected_line_id.as_str())
+        .filter(|s| !s.trim().is_empty());
+    let line_missing = selected_line_missing(personal, selected_line_id);
+    let group_hint = effective_local.and_then(|l| {
+        l.last_confirmed_group_key
+            .as_deref()
+            .or(l.group_key.as_deref())
+    });
+    let previous_line_count = effective_local.map_or(0, |l| l.last_confirmed_line_count);
+    let line_selection_needs_confirmation =
+        effective_local.is_some_and(|l| l.line_selection_needs_confirmation);
+
     let lookup = to_legacy_publication_lookup(
         personal,
         group_hint,
-        Some(&local.selected_line_id),
+        selected_line_id,
         true,
-        local.last_confirmed_line_count,
-        local.line_selection_needs_confirmation,
+        previous_line_count,
+        line_selection_needs_confirmation,
         now_utc,
     );
 
-    if lookup.success && lookup.disposition == DtekAddressLookupDisposition::Normal && !line_missing
-    {
-        return Ok(ReferenceNoticeOutcome::NotApplicable);
-    }
-
-    let reference_available = lookup.success
+    let confirmed = lookup.success && lookup.disposition == DtekAddressLookupDisposition::Normal;
+    let reference = lookup.success
         && lookup.disposition == DtekAddressLookupDisposition::ReferenceOnly
         && lookup
             .group_key
@@ -309,81 +344,437 @@ pub async fn maybe_send_reference_schedule_notice_with_state(
             .zip(region)
             .is_some_and(|(g, r)| has_reference_group_schedule(r, g, config, now_utc));
 
-    if !line_missing && !reference_available {
-        return Ok(ReferenceNoticeOutcome::NotApplicable);
+    if !confirmed && !reference && !line_missing && personal.enabled && personal.monitoring_active {
+        return Ok(ReferenceNoticeObservationOutcome::Unchanged);
     }
 
-    let cooldown_hours = i64::from(
+    let reference_group = if reference {
+        lookup.group_key.clone()
+    } else if line_missing {
+        group_hint.map(str::to_owned)
+    } else {
+        None
+    };
+
+    let cooldown = Duration::hours(i64::from(
         config
             .data_api
             .reference_schedule_notice_cooldown_hours
             .clamp(1, 168),
-    );
-    if let Some(last_sent) = ports
+    ));
+
+    ports
         .data_api_store
-        .get_reference_notice_at(db_path, &local.subscription_id)
-        .await?
-    {
-        if now_utc - last_sent < Duration::hours(cooldown_hours) {
-            return Ok(ReferenceNoticeOutcome::CooldownActive);
-        }
-    }
-
-    if ports
-        .telegram
-        .is_private_recipient_blocked(&config.bot.bot_token, local.owner_user_id)
-    {
-        return Ok(ReferenceNoticeOutcome::RecipientBlocked);
-    }
-
-    let address = [
-        personal.settlement.as_str(),
-        personal.street.as_str(),
-        personal.building.as_str(),
-    ]
-    .into_iter()
-    .map(str::trim)
-    .filter(|s| !s.is_empty())
-    .collect::<Vec<_>>()
-    .join(", ");
-
-    let group_key = lookup.group_key.as_deref().or(group_hint).unwrap_or("");
-    let notice_text = build_reference_schedule_notice_text(
-        &address,
-        group_key,
-        Some(&local.selected_line_id),
-        line_missing,
-        reference_available,
-        lookup.requires_line_selection,
-    );
-
-    let owner_chat = local.owner_user_id.to_string();
-    let disable_notification = state.map_or_else(
-        || is_local_owner_chat_quiet(local, now_utc),
-        |s| s.is_quiet_chat(&owner_chat, now_utc),
-    );
-
-    let result = ports
-        .telegram
-        .send_text(
-            &config.bot.bot_token,
-            SendTextRequest {
-                chat_id: owner_chat,
-                text: notice_text,
-                lane: SendLane::Background,
-                disable_notification,
-                ..SendTextRequest::default()
+        .observe_reference_schedule(
+            db_path,
+            ObserveReferenceScheduleRequest {
+                api_base_url: config.data_api.base_url.clone(),
+                binding,
+                reference_group: reference_group.clone(),
+                now_utc,
+                cooldown,
+                selected_line_id: selected_line_id.map(str::to_owned),
+                previous_line_count,
+                line_selection_needs_confirmation: line_selection_needs_confirmation
+                    || lookup.requires_line_selection,
+                selected_line_missing: line_missing,
             },
         )
         .await?;
 
-    if result.success {
-        ports
-            .data_api_store
-            .save_reference_notice_at(db_path, &local.subscription_id, now_utc)
-            .await?;
-        Ok(ReferenceNoticeOutcome::Sent)
+    let recorded_unconfirmed = line_missing
+        || reference_group
+            .as_deref()
+            .is_some_and(|g| !g.trim().is_empty());
+    Ok(if recorded_unconfirmed {
+        ReferenceNoticeObservationOutcome::RecordedUnconfirmed
     } else {
-        Ok(ReferenceNoticeOutcome::SendFailed)
+        ReferenceNoticeObservationOutcome::Cleared
+    })
+}
+
+/// Periodically observes all known Data API owners' addresses so both active and paused/background
+/// addresses enter or exit the 24-hour unconfirmed grace window reliably
+/// (`ReferenceSchedules.cs:103-145`).
+pub async fn refresh_reference_schedule_notices(
+    db_path: &Path,
+    config: &BotRuntimeConfig,
+    bot_id: i64,
+    ports: &BotPorts,
+    state: &StateHandle,
+    now_utc: DateTime<Utc>,
+) -> BotResult<usize> {
+    if !config.bot.enabled || !config.data_api_configured() || bot_id <= 0 {
+        return Ok(0);
     }
+    let Some(api) = ports.data_api.as_deref() else {
+        return Ok(0);
+    };
+
+    let snap = state.snapshot();
+    let routing = state.data_api_routing(config);
+    let mut owners: HashSet<i64> = snap
+        .subscriptions
+        .values()
+        .filter(|sub| is_data_api_personal_address(config, &routing, sub) && sub.owner_user_id > 0)
+        .map(|sub| sub.owner_user_id)
+        .collect();
+
+    if let Some(checkpoint) = routing.checkpoint.as_ref() {
+        if checkpoint.phase != BotDataApiBootstrapPhase::Pending {
+            if let Ok(bootstrap) = api.get_bootstrap().await {
+                if bootstrap.completed && bootstrap.bot_id == Some(checkpoint.bot_id) {
+                    if let Some(result) = bootstrap.result {
+                        for owner in result.owners {
+                            if owner.telegram_id > 0 {
+                                owners.insert(owner.telegram_id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut regions: HashMap<String, Option<DtekDataApiRegionSchedule>> = HashMap::new();
+    let mut observed = 0usize;
+
+    for owner in owners {
+        let mut offset = 0i32;
+        let mut rows = Vec::new();
+        let mut fetch_ok = true;
+        let mut rate_limited = false;
+        loop {
+            match api
+                .get_subscriptions(owner, offset, SUBSCRIPTIONS_PAGE_LIMIT)
+                .await
+            {
+                Ok(page) => {
+                    rows.extend(page.subscriptions);
+                    match page.next_offset {
+                        Some(next) if next > offset => offset = next,
+                        _ => break,
+                    }
+                }
+                Err(err) if err.is_cancelled() => return Err(err),
+                Err(BotLogicError::DataApi {
+                    status_code: Some(429),
+                    ..
+                }) => {
+                    fetch_ok = false;
+                    rate_limited = true;
+                    break;
+                }
+                Err(_) => {
+                    fetch_ok = false;
+                    break;
+                }
+            }
+        }
+        if rate_limited {
+            warn!(
+                observed,
+                "Reference schedule notice refresh paused due to Data API 429 rate limit; will resume on next interval."
+            );
+            break;
+        }
+        if !fetch_ok {
+            warn!(
+                owner_user_id = owner,
+                "Reference schedule notice observation is waiting; it will retry."
+            );
+            continue;
+        }
+
+        for row in &rows {
+            if !regions.contains_key(&row.source_id) {
+                let region = match api.get_region(&row.source_id).await {
+                    Ok(r) => Some(r),
+                    Err(err) if err.is_cancelled() => return Err(err),
+                    Err(_) => None,
+                };
+                regions.insert(row.source_id.clone(), region);
+            }
+            let publication = snap
+                .subscriptions
+                .values()
+                .find(|c| c.owner_user_id == owner && data_api_address_matches(c, row));
+            let region_ref = regions.get(&row.source_id).and_then(Option::as_ref);
+            let _ = observe_reference_address(
+                db_path,
+                config,
+                bot_id,
+                owner,
+                row,
+                publication,
+                region_ref,
+                ports,
+                Some(state),
+                now_utc,
+            )
+            .await?;
+            observed += 1;
+        }
+
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+
+    Ok(observed)
+}
+
+/// Claims due fallback/missing-line notices (only after 24 continuous unconfirmed hours),
+/// re-verifies fresh state from Data API, and delivers at most one notice per `(owner, address)`
+/// per cooldown window (`ReferenceSchedules.cs:147-229`).
+pub async fn deliver_reference_schedule_notices(
+    db_path: &Path,
+    config: &BotRuntimeConfig,
+    bot_id: i64,
+    ports: &BotPorts,
+    state: Option<&StateHandle>,
+    now_utc: DateTime<Utc>,
+) -> BotResult<ReferenceNoticeDeliverySummary> {
+    let mut summary = ReferenceNoticeDeliverySummary::default();
+    if !config.bot.enabled || !config.data_api_configured() || bot_id <= 0 {
+        return Ok(summary);
+    }
+    let Some(api) = ports.data_api.as_deref() else {
+        return Ok(summary);
+    };
+
+    for _ in 0..MAX_DELIVERIES_PER_TICK {
+        let Some(claim) = ports
+            .data_api_store
+            .claim_reference_schedule_notice(db_path, &config.data_api.base_url, bot_id, now_utc)
+            .await?
+        else {
+            break;
+        };
+        summary.claimed += 1;
+        let binding = &claim.notice.binding;
+
+        let fresh_row = match api
+            .get_subscription(binding.telegram_user_id, binding.user_subscription_id)
+            .await
+        {
+            Ok(row)
+                if (
+                    row.source_id.as_str(),
+                    row.settlement.as_str(),
+                    row.street.as_str(),
+                    row.building.as_str(),
+                ) == (
+                    binding.source_id.as_str(),
+                    binding.settlement.as_str(),
+                    binding.street.as_str(),
+                    binding.building.as_str(),
+                ) =>
+            {
+                Some(row)
+            }
+            Ok(_)
+            | Err(BotLogicError::DataApi {
+                status_code: Some(404),
+                ..
+            }) => None,
+            Err(err) if err.is_cancelled() => return Err(err),
+            Err(BotLogicError::DataApi {
+                status_code: Some(429),
+                ..
+            }) => {
+                let _ = ports
+                    .data_api_store
+                    .complete_reference_schedule_notice(db_path, &claim, now_utc, false)
+                    .await;
+                summary.deferred += 1;
+                warn!("Reference schedule owner notice delivery paused due to Data API 429; will retry.");
+                break;
+            }
+            Err(_) => {
+                let _ = ports
+                    .data_api_store
+                    .complete_reference_schedule_notice(db_path, &claim, now_utc, false)
+                    .await;
+                summary.deferred += 1;
+                warn!("Reference schedule owner notice is waiting; it will retry.");
+                continue;
+            }
+        };
+
+        if !ports
+            .data_api_store
+            .is_reference_schedule_notice_current(db_path, &claim)
+            .await?
+        {
+            continue;
+        }
+
+        let Some(row) = fresh_row.filter(|r| r.enabled && r.monitoring_active) else {
+            ports
+                .data_api_store
+                .observe_reference_schedule(
+                    db_path,
+                    ObserveReferenceScheduleRequest {
+                        api_base_url: config.data_api.base_url.clone(),
+                        binding: binding.clone(),
+                        reference_group: None,
+                        now_utc,
+                        cooldown: Duration::hours(24),
+                        selected_line_id: None,
+                        previous_line_count: 0,
+                        line_selection_needs_confirmation: false,
+                        selected_line_missing: false,
+                    },
+                )
+                .await?;
+            summary.cleared += 1;
+            continue;
+        };
+
+        let lookup = to_legacy_publication_lookup(
+            &row,
+            Some(&claim.notice.group_key),
+            claim.notice.line_id.as_deref(),
+            true,
+            claim.notice.previous_line_count,
+            claim.notice.line_selection_needs_confirmation,
+            now_utc,
+        );
+
+        if lookup.success && lookup.disposition == DtekAddressLookupDisposition::Normal {
+            ports
+                .data_api_store
+                .observe_reference_schedule(
+                    db_path,
+                    ObserveReferenceScheduleRequest {
+                        api_base_url: config.data_api.base_url.clone(),
+                        binding: binding.clone(),
+                        reference_group: None,
+                        now_utc,
+                        cooldown: Duration::hours(24),
+                        selected_line_id: None,
+                        previous_line_count: 0,
+                        line_selection_needs_confirmation: false,
+                        selected_line_missing: false,
+                    },
+                )
+                .await?;
+            summary.cleared += 1;
+            continue;
+        }
+
+        let line_missing = selected_line_missing(&row, claim.notice.line_id.as_deref());
+        let region = match api.get_region(&binding.source_id).await {
+            Ok(r) => Some(r),
+            Err(err) if err.is_cancelled() => return Err(err),
+            Err(_) if line_missing => None,
+            Err(_) => {
+                let _ = ports
+                    .data_api_store
+                    .complete_reference_schedule_notice(db_path, &claim, now_utc, false)
+                    .await;
+                summary.deferred += 1;
+                continue;
+            }
+        };
+
+        let reference_available = lookup.success
+            && lookup.disposition == DtekAddressLookupDisposition::ReferenceOnly
+            && lookup.group_key.as_deref() == Some(claim.notice.group_key.as_str())
+            && region
+                .as_ref()
+                .is_some_and(|r| has_reference_group_schedule(r, &claim.notice.group_key, config, now_utc));
+
+        if (!line_missing && !reference_available)
+            || !ports
+                .data_api_store
+                .is_reference_schedule_notice_current(db_path, &claim)
+                .await?
+        {
+            let _ = ports
+                .data_api_store
+                .complete_reference_schedule_notice(db_path, &claim, now_utc, false)
+                .await;
+            summary.deferred += 1;
+            continue;
+        }
+
+        if ports
+            .telegram
+            .is_private_recipient_blocked(&config.bot.bot_token, binding.telegram_user_id)
+        {
+            let _ = ports
+                .data_api_store
+                .complete_reference_schedule_notice(db_path, &claim, now_utc, false)
+                .await;
+            summary.blocked += 1;
+            continue;
+        }
+
+        let address = [
+            binding.settlement.as_str(),
+            binding.street.as_str(),
+            binding.building.as_str(),
+        ]
+        .into_iter()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ");
+
+        let group_key = lookup
+            .group_key
+            .as_deref()
+            .unwrap_or(&claim.notice.group_key);
+        let notice_text = build_reference_schedule_notice_text(
+            &address,
+            group_key,
+            claim.notice.line_id.as_deref(),
+            line_missing,
+            reference_available,
+            lookup.requires_line_selection,
+        );
+
+        let owner_chat = binding.telegram_user_id.to_string();
+        let disable_notification =
+            state.is_some_and(|s| s.is_quiet_chat(&owner_chat, now_utc));
+
+        let result = ports
+            .telegram
+            .send_text(
+                &config.bot.bot_token,
+                SendTextRequest {
+                    chat_id: owner_chat,
+                    text: notice_text,
+                    lane: SendLane::Background,
+                    disable_notification,
+                    ..SendTextRequest::default()
+                },
+            )
+            .await;
+
+        let delivered = match result {
+            Ok(res) => res.success,
+            Err(err) if err.is_cancelled() => return Err(err),
+            Err(_) => false,
+        };
+
+        let _ = ports
+            .data_api_store
+            .complete_reference_schedule_notice(db_path, &claim, now_utc, delivered)
+            .await;
+
+        if delivered {
+            summary.delivered += 1;
+            info!(
+                owner_user_id = binding.telegram_user_id,
+                source_id = %binding.source_id,
+                line_missing,
+                "Reference schedule owner notice delivered."
+            );
+        } else {
+            summary.deferred += 1;
+        }
+    }
+
+    Ok(summary)
 }

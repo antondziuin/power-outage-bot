@@ -1064,11 +1064,13 @@ async fn fetch_routed_region_snapshot(
                                     .await
                                 {
                                     Ok(addr) => {
-                                        let _ = crate::data_api::reference::maybe_send_reference_schedule_notice_with_state(
+                                        let _ = crate::data_api::reference::observe_reference_address(
                                             &db_path,
                                             ctx.config,
-                                            sub,
+                                            bot_id,
+                                            sub.owner_user_id,
                                             &addr,
+                                            Some(sub),
                                             Some(&region),
                                             ctx.ports,
                                             Some(ctx.state),

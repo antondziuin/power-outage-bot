@@ -33,16 +33,17 @@ use dtek_core::time::{local_day_epoch, KYIV_TZ};
 use crate::data_api::{
     canonical_bootstrap_api_url, canonical_data_api_url, capture_initial_snapshot,
     compute_dispatch_retry_delay, compute_receive_backoff, compute_status_retry_delay_secs,
-    data_api_address_matches, data_api_publication_fingerprint, ensure_first_connection,
-    evaluate_publication_readiness, group_data_api_schedule_batches, handle_shared_callback,
-    is_data_api_personal_address, is_data_api_publication_active, is_fence_region_healthy,
-    maybe_send_reference_schedule_notice, publication_button_hint, render_shared_addresses_list,
-    resolve_api_cabinet_web_app_url, resolve_data_api_bot_id, restore_local_connection_state,
-    run_readiness_loop_tick, selected_line_missing, send_api_cabinet, to_legacy_region_snapshot,
-    try_activate_new_publications, usable_reference_schedule, uses_data_api, with_address_schedule,
-    BootstrapOutcome, BotDataApiStatusWorker, ChangeFeedDispatchOutcome, ChangeFeedHandlers,
-    ChangeFeedPollOutcome, ChangeFeedRunner, DataApiRoutingState, IssueConfirmationRequest,
-    ReadinessLoopState, ReferenceNoticeOutcome, RegionSnapshotHints, SharedCallbackInput,
+    data_api_address_matches, data_api_publication_fingerprint, deliver_reference_schedule_notices,
+    ensure_first_connection, evaluate_publication_readiness, group_data_api_schedule_batches,
+    handle_shared_callback, is_data_api_personal_address, is_data_api_publication_active,
+    is_fence_region_healthy, observe_reference_address, publication_button_hint,
+    render_shared_addresses_list, resolve_api_cabinet_web_app_url, resolve_data_api_bot_id,
+    restore_local_connection_state, run_readiness_loop_tick, selected_line_missing,
+    send_api_cabinet, to_legacy_region_snapshot, try_activate_new_publications,
+    usable_reference_schedule, uses_data_api, with_address_schedule, BootstrapOutcome,
+    BotDataApiStatusWorker, ChangeFeedDispatchOutcome, ChangeFeedHandlers, ChangeFeedPollOutcome,
+    ChangeFeedRunner, DataApiRoutingState, IssueConfirmationRequest, ReadinessLoopState,
+    ReferenceNoticeObservationOutcome, RegionSnapshotHints, SharedCallbackInput,
     SharedCallbackOutcome, SharedListRequest, SharedManageUiState, StatusWorkerTickParams,
 };
 use crate::error::{BotLogicError, BotResult};
@@ -1868,22 +1869,25 @@ async fn change_feed_session_handles_rewind_and_calls_reset() -> TestResult {
 // ── 6. Reference Schedules & Notice Cooldown Tests ───────────────────────────
 
 #[tokio::test]
-async fn reference_schedule_fallback_notice_cooldown_and_blocked_guard() -> TestResult {
+async fn reference_schedule_fallback_notice_requires_24h_unconfirmed_and_deduplicates() -> TestResult {
     let harness = MockBotHarness::new();
     let cfg = test_config();
     let db = PathBuf::from("state.db");
     let t0 = test_now();
 
-    let local = make_kyiv_personal_sub("S_REF", 808, t0 - ChronoDuration::days(2));
+    let local_chat = make_kyiv_personal_sub("S_REF_CHAT", 808, t0 - ChronoDuration::days(2));
+    let mut local_channel = make_kyiv_personal_sub("S_REF_CHAN", 808, t0 - ChronoDuration::days(2));
+    local_channel.channel_chat_id = "-100123456".into();
+
     let mut region = make_region_schedule("dtek-kyiv", "GPV3.2", Some(10), false);
-    // Test advances clock across 3 Kyiv calendar days (+12h, +25h, +50h), so include days +1 and +2.
+    // Test advances clock across multiple Kyiv calendar days.
     let today_date = t0.with_timezone(&KYIV_TZ).date_naive();
     if let Some(data_map) = region
         .fact
         .get_mut("data")
         .and_then(serde_json::Value::as_object_mut)
     {
-        for offset_days in [1_u64, 2_u64] {
+        for offset_days in [1_u64, 2_u64, 3_u64, 4_u64] {
             let day = today_date + chrono::Days::new(offset_days);
             let epoch = local_day_epoch(day, KYIV_TZ);
             data_map.insert(
@@ -1908,7 +1912,9 @@ async fn reference_schedule_fallback_notice_cooldown_and_blocked_guard() -> Test
         }],
         ..DtekDataApiScheduleFallback::default()
     });
-    let fallback = usable_reference_schedule(&local, Some(&waiting), t0)
+    let confirmed = make_kyiv_api_row(80, "GPV3.2", true, false);
+
+    let fallback = usable_reference_schedule(&local_chat, Some(&waiting), t0)
         .ok_or("expected usable reference schedule")?;
     assert!(fallback.success);
     assert_eq!(
@@ -1917,68 +1923,247 @@ async fn reference_schedule_fallback_notice_cooldown_and_blocked_guard() -> Test
     );
     assert_eq!(fallback.group_key.as_deref(), Some("GPV3.2"));
 
-    let line_changed = make_kyiv_api_row(80, "GPV3.2", true, false);
-    assert!(!selected_line_missing(&line_changed, Some("1")));
-    assert!(selected_line_missing(&line_changed, Some("2")));
+    assert!(!selected_line_missing(&confirmed, Some("1")));
+    assert!(selected_line_missing(&confirmed, Some("2")));
+
+    harness
+        .data_api
+        .regions
+        .lock()
+        .insert("dtek-kyiv".into(), region.clone());
+    harness
+        .data_api
+        .subscriptions
+        .lock()
+        .insert(808, vec![waiting.clone()]);
 
     let ports = harness.ports();
-    // First notice sends and saves timestamp
-    let r1 = maybe_send_reference_schedule_notice(
+
+    // 1. First observation on both chat & channel publications (same owner + address):
+    //    records unconfirmed state, sends ZERO Telegram messages immediately.
+    let o1 = observe_reference_address(
         &db,
         &cfg,
-        &local,
+        TEST_BOT_ID,
+        808,
         &waiting,
+        Some(&local_chat),
         Some(&region),
         &ports,
+        None,
         t0,
     )
     .await?;
-    assert_eq!(r1, ReferenceNoticeOutcome::Sent);
-
-    // Within 24h cooldown -> suppressed
-    let r2 = maybe_send_reference_schedule_notice(
+    assert_eq!(o1, ReferenceNoticeObservationOutcome::RecordedUnconfirmed);
+    let o2 = observe_reference_address(
         &db,
         &cfg,
-        &local,
+        TEST_BOT_ID,
+        808,
         &waiting,
+        Some(&local_channel),
         Some(&region),
         &ports,
+        None,
+        t0 + ChronoDuration::minutes(1),
+    )
+    .await?;
+    assert_eq!(o2, ReferenceNoticeObservationOutcome::RecordedUnconfirmed);
+    assert_eq!(harness.data_api_store.reference_notices.lock().len(), 1);
+    assert!(harness.telegram.recorded_calls().is_empty());
+
+    // 2. Delivery attempts before 24h continuous unconfirmed duration send NOTHING.
+    let d_early = deliver_reference_schedule_notices(
+        &db,
+        &cfg,
+        TEST_BOT_ID,
+        &ports,
+        None,
         t0 + ChronoDuration::hours(12),
     )
     .await?;
-    assert_eq!(r2, ReferenceNoticeOutcome::CooldownActive);
+    assert_eq!(d_early.claimed, 0);
+    assert_eq!(d_early.delivered, 0);
+    assert!(harness.telegram.recorded_calls().is_empty());
 
-    // After 24h cooldown -> sends again
-    let r3 = maybe_send_reference_schedule_notice(
+    // 3. Brief DTEK hiccup recovers before 24h -> clears pending notice, nothing sent even at +25h!
+    let o_recover = observe_reference_address(
         &db,
         &cfg,
-        &local,
-        &waiting,
+        TEST_BOT_ID,
+        808,
+        &confirmed,
+        Some(&local_chat),
         Some(&region),
         &ports,
+        None,
+        t0 + ChronoDuration::hours(12),
+    )
+    .await?;
+    assert_eq!(o_recover, ReferenceNoticeObservationOutcome::Cleared);
+    let d_after_recover = deliver_reference_schedule_notices(
+        &db,
+        &cfg,
+        TEST_BOT_ID,
+        &ports,
+        None,
         t0 + ChronoDuration::hours(25),
     )
     .await?;
-    assert_eq!(r3, ReferenceNoticeOutcome::Sent);
-    assert_eq!(harness.telegram.recorded_calls().len(), 2);
+    assert_eq!(d_after_recover.claimed, 0);
+    assert!(harness.telegram.recorded_calls().is_empty());
 
-    // Blocked private recipient is skipped cleanly
+    // 4. Address stays continuously unconfirmed for a full 24h -> delivers EXACTLY ONE notice
+    //    for the (owner, address) pair (not two for chat + channel).
+    let t_fail = t0 + ChronoDuration::hours(26);
+    observe_reference_address(
+        &db,
+        &cfg,
+        TEST_BOT_ID,
+        808,
+        &waiting,
+        Some(&local_chat),
+        Some(&region),
+        &ports,
+        None,
+        t_fail,
+    )
+    .await?;
+    observe_reference_address(
+        &db,
+        &cfg,
+        TEST_BOT_ID,
+        808,
+        &waiting,
+        Some(&local_channel),
+        Some(&region),
+        &ports,
+        None,
+        t_fail + ChronoDuration::hours(12),
+    )
+    .await?;
+    let d_23h = deliver_reference_schedule_notices(
+        &db,
+        &cfg,
+        TEST_BOT_ID,
+        &ports,
+        None,
+        t_fail + ChronoDuration::hours(23),
+    )
+    .await?;
+    assert_eq!(d_23h.delivered, 0);
+
+    let d_24h = deliver_reference_schedule_notices(
+        &db,
+        &cfg,
+        TEST_BOT_ID,
+        &ports,
+        None,
+        t_fail + ChronoDuration::hours(24),
+    )
+    .await?;
+    assert_eq!(d_24h.claimed, 1);
+    assert_eq!(d_24h.delivered, 1);
+    assert_eq!(harness.telegram.recorded_calls().len(), 1);
+
+    // 5. While remaining continuously unconfirmed, does NOT spam again.
+    let d_repeat = deliver_reference_schedule_notices(
+        &db,
+        &cfg,
+        TEST_BOT_ID,
+        &ports,
+        None,
+        t_fail + ChronoDuration::hours(25),
+    )
+    .await?;
+    assert_eq!(d_repeat.claimed, 0);
+    assert_eq!(harness.telegram.recorded_calls().len(), 1);
+
+    // 6. Fresh recovery right before delivery clears pending notice without sending.
+    let t_recover_cycle = t_fail + ChronoDuration::hours(26);
+    observe_reference_address(
+        &db,
+        &cfg,
+        TEST_BOT_ID,
+        808,
+        &confirmed,
+        Some(&local_chat),
+        Some(&region),
+        &ports,
+        None,
+        t_recover_cycle,
+    )
+    .await?;
+    observe_reference_address(
+        &db,
+        &cfg,
+        TEST_BOT_ID,
+        808,
+        &waiting,
+        Some(&local_chat),
+        Some(&region),
+        &ports,
+        None,
+        t_recover_cycle + ChronoDuration::hours(1),
+    )
+    .await?;
+    harness
+        .data_api
+        .subscriptions
+        .lock()
+        .insert(808, vec![confirmed.clone()]);
+    let d_fresh_ok = deliver_reference_schedule_notices(
+        &db,
+        &cfg,
+        TEST_BOT_ID,
+        &ports,
+        None,
+        t_recover_cycle + ChronoDuration::hours(26),
+    )
+    .await?;
+    assert_eq!(d_fresh_ok.claimed, 1);
+    assert_eq!(d_fresh_ok.cleared, 1);
+    assert_eq!(d_fresh_ok.delivered, 0);
+    assert_eq!(harness.telegram.recorded_calls().len(), 1);
+
+    // 7. Blocked private recipient is skipped cleanly without calling Telegram send_text.
+    let t_blocked = t_recover_cycle + ChronoDuration::hours(27);
+    harness
+        .data_api
+        .subscriptions
+        .lock()
+        .insert(808, vec![waiting.clone()]);
+    observe_reference_address(
+        &db,
+        &cfg,
+        TEST_BOT_ID,
+        808,
+        &waiting,
+        Some(&local_chat),
+        Some(&region),
+        &ports,
+        None,
+        t_blocked,
+    )
+    .await?;
     harness
         .telegram
         .blocked_users
         .lock()
-        .insert(808, t0 + ChronoDuration::hours(50));
-    let r4 = maybe_send_reference_schedule_notice(
+        .insert(808, t_blocked + ChronoDuration::hours(24));
+    let d_blocked = deliver_reference_schedule_notices(
         &db,
         &cfg,
-        &local,
-        &waiting,
-        Some(&region),
+        TEST_BOT_ID,
         &ports,
-        t0 + ChronoDuration::hours(50),
+        None,
+        t_blocked + ChronoDuration::hours(24),
     )
     .await?;
-    assert_eq!(r4, ReferenceNoticeOutcome::RecipientBlocked);
+    assert_eq!(d_blocked.claimed, 1);
+    assert_eq!(d_blocked.blocked, 1);
+    assert_eq!(d_blocked.delivered, 0);
+    assert_eq!(harness.telegram.recorded_calls().len(), 1);
     Ok(())
 }
 
