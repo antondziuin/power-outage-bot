@@ -1435,10 +1435,13 @@ mod tests {
 
         let calls = Arc::new(AtomicUsize::new(0));
         let calls_clone = Arc::clone(&calls);
+        let dispatched = Arc::new(tokio::sync::Notify::new());
+        let dispatched_clone = Arc::clone(&dispatched);
         Mock::given(method("POST"))
             .and(path("/v1/responses"))
             .respond_with(move |_req: &Request| {
                 calls_clone.fetch_add(1, Ordering::SeqCst);
+                dispatched_clone.notify_one();
                 ResponseTemplate::new(200)
                     .set_delay(Duration::from_secs(3))
                     .set_body_json(ok_response_body(SAMPLE_HTML, "completed", None))
@@ -1505,10 +1508,13 @@ mod tests {
         assert_eq!(anon.remaining_tokens, 0);
 
         // Post-dispatch cancellation retains reservation!
+        // Synchronize on actual HTTP arrival at wiremock instead of a fixed sleep so slow CI
+        // SQLite reservation steps never cancel before dispatch.
         let post_cancel = CancellationToken::new();
         let cancel_trigger = post_cancel.clone();
+        let wait_dispatched = Arc::clone(&dispatched);
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(120)).await;
+            wait_dispatched.notified().await;
             cancel_trigger.cancel();
         });
         let err = service
