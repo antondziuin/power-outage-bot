@@ -33,11 +33,16 @@ use crate::data_api::routing::{
 use crate::error::{BotLogicError, BotResult};
 use crate::fingerprints::data_api_settlement;
 use crate::outage_text::{
-    build_advance_no_outages_notification_hash, build_outage_info_change_key,
-    has_outage_info_changed, is_no_outages_notice_content_hash, is_source_sync_error,
+    build_advance_no_outages_notification_hash, build_manual_group_label,
+    build_outage_info_change_key, has_outage_info_changed, is_no_outages_notice_content_hash,
+    is_obsolete_group_error, is_placeholder_scraper_error, is_source_sync_error,
     normalize_outage_info_text, resolve_publish_day_label,
 };
-use crate::ports::{BotPorts, BotRuntimeConfig, DataApiPort, DataApiStateStorePort};
+use crate::parsing::sanitize_for_telegram_html;
+use crate::ports::{
+    BotPorts, BotRuntimeConfig, DataApiPort, DataApiStateStorePort, SendLane, SendTextRequest,
+};
+use crate::publication::source_sync::is_group_obsolete_in_fact_and_preset;
 use crate::state::{DataApiCacheUpdate, StateCommand, StateHandle};
 
 /// Cached legacy collector regional schedule observation used as parity evidence for
@@ -121,7 +126,16 @@ pub fn evaluate_publication_readiness(
         return DataApiPublicationReadiness::not_ready("region_stale");
     }
 
-    let only_legacy_source = has_only_legacy_source_errors(local);
+    let placeholder_scraper_err = is_placeholder_scraper_error(local.last_sync_error.as_deref())
+        && local
+            .last_owner_notified_sync_error
+            .as_deref()
+            .is_none_or(|e| {
+                e.trim().is_empty()
+                    || is_source_sync_error(Some(e))
+                    || is_placeholder_scraper_error(Some(e))
+            });
+    let only_legacy_source = has_only_legacy_source_errors(local) || placeholder_scraper_err;
     let mut source_recovery = only_legacy_source;
     let has_any_sync_error = local
         .last_sync_error
@@ -204,14 +218,16 @@ pub fn evaluate_publication_readiness(
         }
 
         effective_region = with_address_schedule(&effective_region, personal, &lookup, now_utc);
-        source_recovery = source_recovery
-            && reference.is_none()
+        let live_data_api_current = reference.is_none()
             && personal
                 .data_status
                 .as_ref()
                 .is_some_and(|s| s.status == "current")
             && !personal.is_stale
             && personal.state.as_ref().is_some_and(Value::is_object);
+        // When legacy scraping does not exist in this Rust binary (`Direct DTEK browser scraping
+        // is not implemented`), allow cutover recovery whenever Data API returned a valid lookup.
+        source_recovery = source_recovery && (live_data_api_current || placeholder_scraper_err);
         if !source_recovery && only_legacy_source {
             return DataApiPublicationReadiness::not_ready("legacy_sync_error");
         }
@@ -837,6 +853,63 @@ pub async fn run_readiness_loop_tick(
         }
 
         let region_key = local.region_id.to_ascii_lowercase();
+        // Auto-migrate address subscriptions whose manual_group_key no longer exists in the
+        // region's live Data API schedule (e.g., old Kyiv/Dnipro *.2 manual overrides).
+        if let (Some(region), Some(manual)) = (
+            regions.get(&region_key),
+            local
+                .manual_group_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        ) {
+            let has_address = !local.street.trim().is_empty() || !local.house.trim().is_empty();
+            if has_address
+                && !region.is_stale
+                && is_group_obsolete_in_fact_and_preset(&region.fact, Some(&region.preset), manual)
+            {
+                let _ = state_handle.post(StateCommand::ClearObsoleteManualGroup {
+                    subscription_id: local.subscription_id.clone(),
+                    updated_at_utc: now_utc,
+                });
+                if local.owner_user_id > 0 {
+                    let owner_chat = local.owner_user_id.to_string();
+                    let region_name = config.region_display_name(&local.region_id);
+                    let old_label = build_manual_group_label(manual);
+                    let text = format!(
+                        "ℹ️ Оператор оновив схему черг у регіоні {}, тому вручну задана {} більше не існує в графіку.\n\nДля адреси {} ({}) автоматично увімкнено автовизначення черги за адресою.",
+                        sanitize_for_telegram_html(&region_name),
+                        sanitize_for_telegram_html(&old_label),
+                        sanitize_for_telegram_html(&local.address_label),
+                        sanitize_for_telegram_html(&local.channel_display_name),
+                    );
+                    let _ = ports
+                        .telegram
+                        .send_text(
+                            &config.bot.bot_token,
+                            SendTextRequest {
+                                chat_id: owner_chat.clone(),
+                                text,
+                                lane: SendLane::Background,
+                                remove_reply_keyboard: false,
+                                reply_to_message_id: None,
+                                message_thread_id: None,
+                                disable_notification: state_handle
+                                    .is_quiet_chat(&owner_chat, now_utc),
+                            },
+                        )
+                        .await;
+                }
+                all_ready = false;
+                continue;
+            }
+        }
+
+        if is_obsolete_group_error(local.last_sync_error.as_deref()) {
+            inactive.insert(local.subscription_id.clone());
+            continue;
+        }
+
         let mut readiness = if let Some(failure) = failures.get(&local.subscription_id) {
             DataApiPublicationReadiness::not_ready(failure)
         } else if let Some(region_failure) = region_failures.get(&region_key) {

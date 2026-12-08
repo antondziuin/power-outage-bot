@@ -3137,6 +3137,7 @@ pub async fn handle_manage_callback(
                         .retain(|_, expanded_id| expanded_id != sub_id);
                     s.recent_template_editor_grants.remove(sub_id);
                     s.missing_chat_notice_retry_at.remove(sub_id);
+                    s.reconcile_source_sync_regions();
                     s.state_dirty = true;
                     s.publish_snapshot();
                     if routing_changed {

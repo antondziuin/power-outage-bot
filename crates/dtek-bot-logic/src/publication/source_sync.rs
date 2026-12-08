@@ -19,11 +19,12 @@ use dtek_core::regions::source_id_for_region;
 use crate::error::BotResult;
 use crate::outage_text::{
     build_manual_group_label, build_outage_info_change_key, extract_outage_info_change_key,
-    has_outage_info_changed, is_source_sync_error, normalize_outage_info_text,
-    SOURCE_SYNC_ERROR_PREFIX, STREET_SWAP_FAILURE_ERROR_PREFIX,
+    has_outage_info_changed, is_personal_tracking_inactive_error, is_source_sync_error,
+    normalize_outage_info_text, OBSOLETE_GROUP_ERROR_PREFIX, SOURCE_SYNC_ERROR_PREFIX,
+    STREET_SWAP_FAILURE_ERROR_PREFIX,
 };
 use crate::parsing::{resolve_history_notification_decision, sanitize_for_telegram_html};
-use crate::ports::{BotPorts, BotRuntimeConfig, SendLane, SendTextRequest};
+use crate::ports::{BotPorts, BotRuntimeConfig, InlineButton, SendLane, SendTextRequest};
 use crate::publication::flow::{
     append_daily_change_history_entry, build_outage_info_change_notification,
     build_relevant_schedule_for_group_log_json, build_schedule_change_notification,
@@ -618,12 +619,41 @@ pub async fn sync_subscription_batch(
                     l.success && l.disposition == DtekAddressLookupDisposition::ReferenceOnly
                 });
 
-            let manual_group_key = sub
+            let mut manual_group_key = sub
                 .manual_group_key
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
+
+            // Detect obsolete manual groups when the region schedule is healthy and populated
+            // (e.g., DTEK Dnipro switching from 12 *.1/*.2 groups to 18 *.1 groups, or Kyiv).
+            if let Some(ref manual) = manual_group_key.clone() {
+                if is_group_obsolete_in_fact_and_preset(
+                    schedule_root.get("fact").unwrap_or(&Value::Null),
+                    schedule_root.get("preset"),
+                    manual,
+                ) {
+                    let has_address =
+                        !sub.street.trim().is_empty() || !sub.house.trim().is_empty();
+                    if has_address {
+                        auto_migrate_obsolete_address_manual_group(ctx, &region_id, sub, manual)
+                            .await?;
+                        manual_group_key = None;
+                        if lookup.is_none() {
+                            // Lookup was skipped because manual_group_key was set before fetch;
+                            // next scheduled or interactive sync will resolve the live address group.
+                            report.processed += 1;
+                            continue;
+                        }
+                    } else {
+                        notify_obsolete_group_only_subscription(ctx, &region_id, sub, manual)
+                            .await?;
+                        report.processed += 1;
+                        continue;
+                    }
+                }
+            }
 
             if use_api
                 && manual_group_key.is_none()
@@ -633,10 +663,29 @@ pub async fn sync_subscription_batch(
                 if lookup.is_some_and(|l| l.is_deferred()) {
                     continue;
                 }
-                report.failed += 1;
                 let err = lookup
                     .and_then(|l| l.error.as_deref())
                     .unwrap_or("Джерело ще не підтвердило графік цієї адреси.");
+                if is_personal_tracking_inactive_error(Some(err)) {
+                    // Per-subscription cabinet pause/removal must NOT mark the whole region unavailable.
+                    let prev = sub.last_sync_error.clone();
+                    record_subscription_source_recovery(ctx, &region_id, sub, prev.as_deref());
+                    let normalized = normalize_error_text(err);
+                    if sub.last_sync_error.as_deref() != Some(normalized.as_str()) {
+                        sub.last_sync_error = Some(normalized.clone());
+                        sub.updated_at_utc = ctx.now_utc;
+                        let _ = ctx.state.post(StateCommand::SetSyncError {
+                            subscription_id: sub.subscription_id.clone(),
+                            last_sync_error: Some(normalized),
+                            last_owner_notified_sync_error: sub
+                                .last_owner_notified_sync_error
+                                .clone(),
+                            clear_owner_notified: false,
+                        });
+                    }
+                    continue;
+                }
+                report.failed += 1;
                 set_subscription_source_error(ctx, &region_id, sub, err);
                 continue;
             }
@@ -1346,6 +1395,187 @@ async fn set_subscription_error(
     Ok(())
 }
 
+/// Returns `true` only when the regional schedule is demonstrably populated (`>= 6` valid `GPV*`
+/// groups on at least one scheduled day) AND `group_key` is absent from every scheduled day as well
+/// as from `preset.sch_names` (when present with `>= 6` groups).
+///
+/// Prevents false positives on empty, partial, or degraded upstream payloads.
+#[must_use]
+pub fn is_group_obsolete_in_fact_and_preset(
+    fact: &Value,
+    preset: Option<&Value>,
+    group_key: &str,
+) -> bool {
+    let wanted = group_key.trim();
+    if wanted.is_empty() {
+        return false;
+    }
+    let Some(days_obj) = fact.get("data").and_then(Value::as_object) else {
+        return false;
+    };
+    let mut populated_day_seen = false;
+    for day_val in days_obj.values() {
+        let Some(groups_obj) = day_val.as_object() else {
+            continue;
+        };
+        let valid_gpv_count = groups_obj
+            .keys()
+            .filter(|k| k.to_ascii_uppercase().starts_with("GPV"))
+            .count();
+        if valid_gpv_count >= 6 {
+            populated_day_seen = true;
+        }
+        if groups_obj
+            .keys()
+            .any(|k| ordinal_ignore_case_eq(k, wanted))
+        {
+            return false;
+        }
+    }
+    if !populated_day_seen {
+        return false;
+    }
+    if let Some(sch_names) = preset
+        .and_then(|p| p.get("sch_names"))
+        .and_then(Value::as_object)
+    {
+        let valid_preset_count = sch_names
+            .keys()
+            .filter(|k| k.to_ascii_uppercase().starts_with("GPV"))
+            .count();
+        if valid_preset_count >= 6
+            && sch_names
+                .keys()
+                .any(|k| ordinal_ignore_case_eq(k, wanted))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+async fn auto_migrate_obsolete_address_manual_group(
+    ctx: &PublishContext<'_>,
+    region_id: &str,
+    sub: &mut ChannelSubscriptionState,
+    old_manual_group: &str,
+) -> BotResult<()> {
+    let prev_err = sub.last_sync_error.clone();
+    record_subscription_source_recovery(ctx, region_id, sub, prev_err.as_deref());
+    sub.manual_group_key = None;
+    sub.last_sync_error = None;
+    sub.last_owner_notified_sync_error = None;
+    sub.updated_at_utc = ctx.now_utc;
+
+    let _ = ctx.state.post(StateCommand::ClearObsoleteManualGroup {
+        subscription_id: sub.subscription_id.clone(),
+        updated_at_utc: ctx.now_utc,
+    });
+
+    if sub.owner_user_id > 0 {
+        let owner_chat = sub.owner_user_id.to_string();
+        let region_name = ctx.config.region_display_name(region_id);
+        let old_label = build_manual_group_label(old_manual_group);
+        let text = format!(
+            "ℹ️ Оператор оновив схему черг у регіоні {}, тому вручну задана {} більше не існує в графіку.\n\nДля адреси {} ({}) автоматично увімкнено автовизначення черги за адресою.",
+            sanitize_for_telegram_html(&region_name),
+            sanitize_for_telegram_html(&old_label),
+            sanitize_for_telegram_html(&sub.address_label),
+            sanitize_for_telegram_html(&sub.channel_display_name),
+        );
+        let res = ctx
+            .ports
+            .telegram
+            .send_text(
+                &ctx.config.bot.bot_token,
+                SendTextRequest {
+                    chat_id: owner_chat.clone(),
+                    text,
+                    lane: ctx.lane,
+                    remove_reply_keyboard: false,
+                    reply_to_message_id: None,
+                    message_thread_id: None,
+                    disable_notification: ctx.state.is_quiet_chat(&owner_chat, ctx.now_utc),
+                },
+            )
+            .await?;
+        if !res.success
+            && crate::state::is_blocked_user_telegram_failure(
+                &owner_chat,
+                res.status_code,
+                res.error_text.as_deref(),
+            )
+        {
+            apply_blocked_user_transition(ctx, sub.owner_user_id).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn notify_obsolete_group_only_subscription(
+    ctx: &PublishContext<'_>,
+    region_id: &str,
+    sub: &mut ChannelSubscriptionState,
+    old_manual_group: &str,
+) -> BotResult<()> {
+    let prev_err = sub.last_sync_error.clone();
+    record_subscription_source_recovery(ctx, region_id, sub, prev_err.as_deref());
+
+    let old_label = build_manual_group_label(old_manual_group);
+    let error_marker = format!(
+        "{OBSOLETE_GROUP_ERROR_PREFIX}{old_label} більше не існує в оновленому графіку регіону."
+    );
+    let changed = sub.last_owner_notified_sync_error.as_deref() != Some(error_marker.as_str());
+    sub.last_sync_error = Some(error_marker.clone());
+    sub.last_owner_notified_sync_error = Some(error_marker.clone());
+    sub.updated_at_utc = ctx.now_utc;
+
+    let _ = ctx.state.post(StateCommand::SetSyncError {
+        subscription_id: sub.subscription_id.clone(),
+        last_sync_error: Some(error_marker.clone()),
+        last_owner_notified_sync_error: Some(error_marker),
+        clear_owner_notified: false,
+    });
+
+    if changed && sub.owner_user_id > 0 {
+        let owner_chat = sub.owner_user_id.to_string();
+        let region_name = ctx.config.region_display_name(region_id);
+        let text = format!(
+            "⚠️ Оператор оновив графік і схему черг у регіоні {}: {} більше не існує.\n\nПідписка: {} ({})\nОберіть нову чергу через кнопку нижче або команду /setgroup.",
+            sanitize_for_telegram_html(&region_name),
+            sanitize_for_telegram_html(&old_label),
+            sanitize_for_telegram_html(&sub.address_label),
+            sanitize_for_telegram_html(&sub.channel_display_name),
+        );
+        let group_cb = format!("manage:group_change:{}|0", sub.subscription_id);
+        let rows = vec![
+            vec![InlineButton::callback("⚙️ Обрати нову групу", group_cb)],
+            vec![InlineButton::callback("📋 Мої адреси", "manage:list:0")],
+        ];
+        let res = ctx
+            .ports
+            .telegram
+            .send_inline_keyboard(
+                &ctx.config.bot.bot_token,
+                sub.owner_user_id,
+                &text,
+                &rows,
+                ctx.lane,
+            )
+            .await?;
+        if !res.success
+            && crate::state::is_blocked_user_telegram_failure(
+                &owner_chat,
+                res.status_code,
+                res.error_text.as_deref(),
+            )
+        {
+            apply_blocked_user_transition(ctx, sub.owner_user_id).await?;
+        }
+    }
+    Ok(())
+}
+
 /// Marks a subscription with a source-side error (owner is NOT notified; tracked per region for admin alerts).
 pub fn set_subscription_source_error(
     ctx: &PublishContext<'_>,
@@ -1365,12 +1595,14 @@ pub fn set_subscription_source_error(
 
     let _ = ctx.state.post(StateCommand::SetSyncError {
         subscription_id: sub.subscription_id.clone(),
-        last_sync_error: Some(marked),
+        last_sync_error: Some(marked.clone()),
         last_owner_notified_sync_error: sub.last_owner_notified_sync_error.clone(),
         clear_owner_notified: false,
     });
 
-    record_subscription_source_failure(ctx, region_id, &sub.subscription_id, &normalized);
+    if is_source_sync_error(Some(&marked)) {
+        record_subscription_source_failure(ctx, region_id, &sub.subscription_id, &normalized);
+    }
 }
 
 async fn clear_subscription_sync_error(

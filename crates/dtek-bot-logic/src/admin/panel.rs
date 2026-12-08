@@ -385,7 +385,28 @@ pub async fn render_admin_users_list(
         let total_addresses: usize = users.iter().map(|u| u.address_count).sum();
         let total_enabled: usize = users.iter().map(|u| u.enabled_address_count).sum();
         let total_disabled: usize = users.iter().map(|u| u.disabled_address_count).sum();
-        let total_errors: usize = users.iter().map(|u| u.error_address_count).sum();
+        let active_errors = st
+            .persistent
+            .subscriptions
+            .values()
+            .filter(|s| {
+                s.enabled
+                    && s.last_sync_error
+                        .as_deref()
+                        .is_some_and(|e| !e.trim().is_empty())
+            })
+            .count();
+        let disabled_errors = st
+            .persistent
+            .subscriptions
+            .values()
+            .filter(|s| {
+                !s.enabled
+                    && s.last_sync_error
+                        .as_deref()
+                        .is_some_and(|e| !e.trim().is_empty())
+            })
+            .count();
         let total_sessions: usize = users.iter().map(|u| u.setup_session_count).sum();
 
         let mut text = String::from("Адмінка: користувачі\n");
@@ -399,7 +420,14 @@ pub async fn render_admin_users_list(
             "Адрес всього: {total_addresses} (активних: {total_enabled})"
         );
         let _ = writeln!(text, "Вимкнених адрес: {total_disabled}");
-        let _ = writeln!(text, "Адрес з помилками sync: {total_errors}");
+        if disabled_errors > 0 {
+            let _ = writeln!(
+                text,
+                "Адрес з помилками sync: {active_errors} (вимкнених: {disabled_errors})"
+            );
+        } else {
+            let _ = writeln!(text, "Адрес з помилками sync: {active_errors}");
+        }
         let _ = writeln!(text, "Активних setup-сесій: {total_sessions}");
         let _ = writeln!(
             text,

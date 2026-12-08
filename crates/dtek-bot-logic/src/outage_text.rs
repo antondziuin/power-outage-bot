@@ -14,6 +14,7 @@ use crate::parsing::{
 
 pub const NO_OUTAGES_NOTICE_CONTENT_HASH_PREFIX: &str = "no-outages-notice:";
 pub const SOURCE_SYNC_ERROR_PREFIX: &str = "source-unavailable: ";
+pub const OBSOLETE_GROUP_ERROR_PREFIX: &str = "obsolete-group: ";
 pub const SOURCE_UNAVAILABLE_OWNER_NOTICE: &str =
     "⏳ Оновлюємо дані графіка. Повторимо перевірку автоматично.";
 pub const STREET_SWAP_FAILURE_ERROR_PREFIX: &str =
@@ -436,12 +437,49 @@ pub fn prepend_schedule_update_banner(
     }
 }
 
+/// Checks whether a saved `last_sync_error` indicates a per-subscription personal tracking pause
+/// or removal in Data API rather than a regional provider outage.
+#[must_use]
+pub fn is_personal_tracking_inactive_error(error: Option<&str>) -> bool {
+    let Some(raw) = error.map(str::trim) else {
+        return false;
+    };
+    let trimmed = raw
+        .strip_prefix(SOURCE_SYNC_ERROR_PREFIX)
+        .map(str::trim)
+        .unwrap_or(raw);
+    trimmed == "Адресу ще не підключено до відстеження."
+        || trimmed == "Відстеження адреси призупинено."
+}
+
+/// Checks whether a saved `last_sync_error` indicates an obsolete group removed from the region schedule.
+#[must_use]
+pub fn is_obsolete_group_error(error: Option<&str>) -> bool {
+    error
+        .map(str::trim)
+        .is_some_and(|trimmed| trimmed.starts_with(OBSOLETE_GROUP_ERROR_PREFIX))
+}
+
+/// Checks whether a saved `last_sync_error` came from the Rust placeholder legacy scraper.
+#[must_use]
+pub fn is_placeholder_scraper_error(error: Option<&str>) -> bool {
+    error
+        .map(str::trim)
+        .is_some_and(|trimmed| trimmed.contains("Direct DTEK browser scraping is not implemented"))
+}
+
 /// Checks whether a saved `last_sync_error` is a transient source-unavailable error.
 #[must_use]
 pub fn is_source_sync_error(error: Option<&str>) -> bool {
     let Some(trimmed) = error.map(str::trim) else {
         return false;
     };
+    if is_personal_tracking_inactive_error(Some(trimmed))
+        || is_obsolete_group_error(Some(trimmed))
+        || is_placeholder_scraper_error(Some(trimmed))
+    {
+        return false;
+    }
     trimmed.starts_with(SOURCE_SYNC_ERROR_PREFIX)
         || trimmed.starts_with("Could not read DisconSchedule payload from page")
         || trimmed.starts_with("Schedule data is unavailable for day")
@@ -450,8 +488,10 @@ pub fn is_source_sync_error(error: Option<&str>) -> bool {
 /// Formats a source error for display to subscription owners.
 #[must_use]
 pub fn describe_sync_error_for_owner(error: &str) -> String {
-    if is_source_sync_error(Some(error)) {
+    if is_source_sync_error(Some(error)) || is_placeholder_scraper_error(Some(error)) {
         SOURCE_UNAVAILABLE_OWNER_NOTICE.to_string()
+    } else if let Some(rest) = error.trim().strip_prefix(OBSOLETE_GROUP_ERROR_PREFIX) {
+        rest.trim().to_string()
     } else {
         error.trim().to_string()
     }
@@ -522,5 +562,16 @@ mod tests {
             build_schedule_reminder_text("Київ, вул. 1", start, end, chrono_tz::Europe::Kyiv, now);
         assert!(text.contains("За 15 хв — вимкнення за графіком."));
         assert!(text.contains("Плановий період: 12:00–15:30."));
+    }
+
+    #[test]
+    fn placeholder_scraper_error_is_non_regional_but_friendly_for_owner() {
+        let err = "source-unavailable: Direct DTEK browser scraping is not implemented in the Rust worker; configure DtekDataApi instead.";
+        assert!(is_placeholder_scraper_error(Some(err)));
+        assert!(!is_source_sync_error(Some(err)));
+        assert_eq!(
+            describe_sync_error_for_owner(err),
+            SOURCE_UNAVAILABLE_OWNER_NOTICE
+        );
     }
 }

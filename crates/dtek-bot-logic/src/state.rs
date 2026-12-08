@@ -141,6 +141,12 @@ pub enum StateCommand {
         last_owner_notified_sync_error: Option<String>,
         clear_owner_notified: bool,
     },
+    /// Clear an obsolete `manual_group_key` on an address subscription so it returns to
+    /// automatic group detection after an operator queue-scheme change.
+    ClearObsoleteManualGroup {
+        subscription_id: String,
+        updated_at_utc: DateTime<Utc>,
+    },
     /// Pause a subscription because Telegram reported the destination chat is missing.
     PauseMissingChat {
         subscription_id: String,
@@ -900,6 +906,41 @@ impl BotRuntimeState {
                         mutated = true;
                     }
                 }
+                StateCommand::ClearObsoleteManualGroup {
+                    subscription_id,
+                    updated_at_utc,
+                } => {
+                    if let Some(sub) = self.persistent.subscriptions.get_mut(&subscription_id) {
+                        if sub
+                            .manual_group_key
+                            .as_deref()
+                            .is_some_and(|m| !m.trim().is_empty())
+                        {
+                            sub.manual_group_key = None;
+                            sub.last_sync_error = None;
+                            sub.last_owner_notified_sync_error = None;
+                            sub.updated_at_utc = updated_at_utc;
+                            let new_fp = crate::fingerprints::data_api_publication_config_fingerprint(
+                                &sub.subscription_id,
+                                sub.owner_user_id,
+                                &sub.region_id,
+                                &sub.city,
+                                &sub.street,
+                                &sub.house,
+                                None,
+                                sub.is_all_groups_subscription,
+                            );
+                            if let Some(cutover) =
+                                self.data_api_binding_cutovers.get_mut(&subscription_id)
+                            {
+                                cutover.configuration_fingerprint = new_fp;
+                                routing_mutated = true;
+                            }
+                            self.state_dirty = true;
+                            mutated = true;
+                        }
+                    }
+                }
                 StateCommand::PauseMissingChat {
                     subscription_id,
                     reply,
@@ -1497,6 +1538,46 @@ impl BotRuntimeState {
     }
 
     /// Migrates legacy blocked-user pause reasons into `user_preferences.telegram_blocked_at_utc`.
+    /// Prunes stale `source_sync_regions` entries for regions with zero enabled subscriptions
+    /// and removes disabled/deleted/non-source-error subscription IDs from `failing_subscription_ids`.
+    pub fn reconcile_source_sync_regions(&mut self) -> bool {
+        let mut changed = false;
+        self.persistent.source_sync_regions.retain(|region_id, _| {
+            let has_enabled = self
+                .persistent
+                .subscriptions
+                .values()
+                .any(|sub| sub.enabled && sub.region_id.eq_ignore_ascii_case(region_id));
+            if !has_enabled {
+                changed = true;
+            }
+            has_enabled
+        });
+        for (region_id, region) in &mut self.persistent.source_sync_regions {
+            let before = region.failing_subscription_ids.len();
+            region.failing_subscription_ids.retain(|id| {
+                self.persistent.subscriptions.get(id).is_some_and(|sub| {
+                    sub.enabled
+                        && sub.region_id.eq_ignore_ascii_case(region_id)
+                        && crate::outage_text::is_source_sync_error(sub.last_sync_error.as_deref())
+                })
+            });
+            if region.failing_subscription_ids.len() != before {
+                changed = true;
+            }
+            if region.is_unavailable && region.failing_subscription_ids.is_empty() {
+                region.is_unavailable = false;
+                region.unavailable_since_utc = None;
+                region.last_error = None;
+                changed = true;
+            }
+        }
+        if changed {
+            self.state_dirty = true;
+        }
+        changed
+    }
+
     pub fn reconcile_legacy_blocked_pauses(&mut self) -> Vec<(i64, DateTime<Utc>)> {
         let mut blocked_users: BTreeSet<(i64, DateTime<Utc>)> = BTreeSet::new();
         let legacy: Vec<(i64, DateTime<Utc>)> = self

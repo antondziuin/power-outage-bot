@@ -2811,3 +2811,148 @@ async fn source_sync_batch_failures_preserve_all_subscription_ids() {
     assert!(region_state.failing_subscription_ids.contains("S_FAIL_2"));
     assert!(region_state.failing_subscription_ids.contains("S_FAIL_3"));
 }
+
+#[tokio::test]
+async fn obsolete_manual_group_migrates_address_sub_and_notifies_group_only_once() {
+    let harness = MockBotHarness::new();
+    let ports = harness.ports();
+    let cfg = sample_config();
+    let cooldowns = ChatCooldownTracker::new();
+    let (mut runtime, handle) = BotRuntimeState::new();
+    let now = Utc.with_ymd_and_hms(2026, 6, 1, 10, 0, 0).unwrap();
+    let today_ep = local_day_epoch(now.with_timezone(&KYIV_TZ).date_naive(), KYIV_TZ);
+
+    // Build a populated 18-group DTEK Dnipro schedule (GPV1.1..GPV18.1, NO *.2 groups).
+    let mut day_groups = serde_json::Map::new();
+    let mut hours = serde_json::Map::new();
+    for h in 1..=24 {
+        hours.insert(h.to_string(), serde_json::Value::String("yes".into()));
+    }
+    for i in 1..=18 {
+        day_groups.insert(format!("GPV{i}.1"), serde_json::Value::Object(hours.clone()));
+    }
+    let mut data_map = serde_json::Map::new();
+    data_map.insert(today_ep.to_string(), serde_json::Value::Object(day_groups));
+    let sched_root = serde_json::json!({
+        "fact": {
+            "today": today_ep,
+            "update": "01.06.2026 12:00",
+            "data": data_map,
+        }
+    });
+
+    assert!(
+        crate::publication::source_sync::is_group_obsolete_in_fact_and_preset(
+            &sched_root["fact"],
+            None,
+            "GPV3.2"
+        )
+    );
+    assert!(
+        !crate::publication::source_sync::is_group_obsolete_in_fact_and_preset(
+            &sched_root["fact"],
+            None,
+            "GPV18.1"
+        )
+    );
+    // Partial schedule (< 6 groups) must NEVER trigger obsolete-group detection.
+    let partial_fact = serde_json::json!({
+        "data": { today_ep.to_string(): { "GPV1.1": hours } }
+    });
+    assert!(
+        !crate::publication::source_sync::is_group_obsolete_in_fact_and_preset(
+            &partial_fact,
+            None,
+            "GPV3.2"
+        )
+    );
+
+    // Address subscription with obsolete manual group GPV1.2 -> auto-migrated to auto lookup.
+    let mut addr_sub = make_subscription("S_OBS_ADDR", 901, "901");
+    addr_sub.region_id = "dnipro".into();
+    addr_sub.city = "м. Дніпро".into();
+    addr_sub.street = "вул. Робоча".into();
+    addr_sub.house = "10".into();
+    addr_sub.manual_group_key = Some("GPV1.2".into());
+    addr_sub.group_key = Some("GPV1.2".into());
+
+    // Group-only subscription with obsolete GPV3.2 -> notifies owner ONCE with inline button.
+    let mut grp_sub = make_subscription("S_OBS_GRP", 902, "902");
+    grp_sub.region_id = "dnipro".into();
+    grp_sub.city.clear();
+    grp_sub.street.clear();
+    grp_sub.house.clear();
+    grp_sub.address_label = "Дніпропетровська обл., Група 3.2".into();
+    grp_sub.manual_group_key = Some("GPV3.2".into());
+    grp_sub.group_key = Some("GPV3.2".into());
+
+    register_sub(&mut runtime, &addr_sub);
+    register_sub(&mut runtime, &grp_sub);
+    // Seed a ghost region with 0 subscriptions ("rivne") to test reconcile_source_sync_regions.
+    runtime.persistent.source_sync_regions.insert(
+        "rivne".into(),
+        dtek_core::models::SourceSyncRegionState {
+            is_unavailable: true,
+            failing_subscription_ids: ["S_DELETED".to_string()].into_iter().collect(),
+            ..dtek_core::models::SourceSyncRegionState::default()
+        },
+    );
+    assert!(runtime.reconcile_source_sync_regions());
+    assert!(!runtime.persistent.source_sync_regions.contains_key("rivne"));
+
+    harness.collector.snapshots.lock().insert(
+        "dnipro".into(),
+        DtekRegionSnapshot::ok(sched_root.to_string(), HashMap::new(), None, None),
+    );
+
+    let ctx = PublishContext::new(&ports, &handle, &cfg, &cooldowns, SendLane::Background, now);
+    let enabled = handle.enabled_subscriptions_snapshot();
+    let batch = vec![addr_sub.clone(), grp_sub.clone()];
+    sync_subscription_batch(&ctx, &batch, &enabled, false, false)
+        .await
+        .unwrap();
+    runtime.drain_commands();
+
+    // 1) Address sub had manual_group_key cleared automatically and owner 901 notified.
+    let updated_addr = &runtime.persistent.subscriptions["S_OBS_ADDR"];
+    assert_eq!(updated_addr.manual_group_key, None);
+    assert_eq!(updated_addr.last_sync_error, None);
+    assert!(harness.telegram.recorded_calls().iter().any(|c| matches!(
+        c,
+        RecordedTelegramCall::SendText { chat_id, text, .. }
+            if chat_id == "901" && text.contains("автовизначення черги")
+    )));
+
+    // 2) Group-only sub received inline keyboard notice once & marked with obsolete-group error.
+    let updated_grp = &runtime.persistent.subscriptions["S_OBS_GRP"];
+    assert!(updated_grp
+        .last_sync_error
+        .as_deref()
+        .is_some_and(|e| e.starts_with(crate::outage_text::OBSOLETE_GROUP_ERROR_PREFIX)));
+    assert!(harness.telegram.recorded_calls().iter().any(|c| matches!(
+        c,
+        RecordedTelegramCall::SendInlineKeyboard { chat_id, text, rows, .. }
+            if *chat_id == 902
+                && text.contains("більше не існує")
+                && rows.iter().flatten().any(|b| matches!(b, crate::ports::InlineButton::Callback { text, .. } if text.contains("Обрати нову групу")))
+    )));
+
+    // 3) dnipro must NOT be marked unavailable in source_sync_regions.
+    assert!(runtime
+        .persistent
+        .source_sync_regions
+        .get("dnipro")
+        .is_none_or(|r| !r.is_unavailable));
+
+    // 4) Second sync tick must NOT spam owner 902 again.
+    harness.telegram.calls.lock().clear();
+    let grp_again = vec![runtime.persistent.subscriptions["S_OBS_GRP"].clone()];
+    let enabled2 = handle.enabled_subscriptions_snapshot();
+    sync_subscription_batch(&ctx, &grp_again, &enabled2, false, false)
+        .await
+        .unwrap();
+    assert!(
+        harness.telegram.recorded_calls().is_empty(),
+        "second sync tick must not re-notify owner for already-notified obsolete group"
+    );
+}

@@ -2686,3 +2686,60 @@ async fn status_worker_429_cooldown_does_not_use_high_row_attempt_backoff() -> T
     assert_eq!(worker.next_allowed_utc(), t0 + ChronoDuration::seconds(30));
     Ok(())
 }
+
+#[tokio::test]
+async fn status_worker_404_not_found_completes_and_continues_draining() -> TestResult {
+    let harness = MockBotHarness::new();
+    let db = PathBuf::from("/mock/status_404_drain.db");
+    let t0 = test_now();
+
+    for (uid, offset) in [(1111_i64, 0_i64), (2222_i64, 1_i64)] {
+        harness
+            .data_api_store
+            .enqueue_status_transition(
+                &db,
+                &BotDataApiTelegramTransition {
+                    bot_id: TEST_BOT_ID,
+                    telegram_user_id: uid,
+                    blocked: true,
+                    occurred_at_utc: t0 + ChronoDuration::seconds(offset),
+                },
+            )
+            .await?;
+    }
+
+    let api = ProgrammableDataApi::new();
+    // First call (uid=1111) returns 404 not_found; second call (uid=2222) succeeds.
+    *api.fail_status_with.lock() = Some(BotLogicError::DataApi {
+        classification: "not_found".into(),
+        status_code: Some(404),
+        retry_after_secs: None,
+        message: "user not found".into(),
+    });
+
+    let worker = BotDataApiStatusWorker::new();
+    let completed = worker
+        .tick(
+            &api,
+            harness.data_api_store.as_ref(),
+            &StatusWorkerTickParams {
+                db_path: &db,
+                bot_id: TEST_BOT_ID,
+                canonical_bot_id: Some(TEST_BOT_ID),
+                enabled: true,
+                now_utc: t0 + ChronoDuration::seconds(5),
+            },
+        )
+        .await?;
+
+    assert_eq!(completed, 2);
+    assert!(
+        harness
+            .data_api_store
+            .status_transitions
+            .lock()
+            .is_empty(),
+        "both 404 not_found and subsequent user transition must be drained in one tick"
+    );
+    Ok(())
+}

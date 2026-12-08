@@ -121,6 +121,18 @@ impl BotDataApiStatusWorker {
                         _ => ("delivery_failed", None, None),
                     };
 
+                    // A Telegram user that has never registered a personal address on Data API
+                    // returns 404 (not_found); there is no remote user record to block/unblock,
+                    // so acknowledge the transition and continue draining the rest of the outbox.
+                    if status_code == Some(404)
+                        || matches!(classification, "not_found" | "user_not_found")
+                    {
+                        if data_api_store.complete_status(db_path, &claim).await? {
+                            completed += 1;
+                        }
+                        continue;
+                    }
+
                     let finished_at = now_utc
                         + Duration::seconds(
                             i64::try_from(tick_started.elapsed().as_secs()).unwrap_or(0),

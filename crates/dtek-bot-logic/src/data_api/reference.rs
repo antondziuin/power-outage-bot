@@ -591,7 +591,7 @@ pub async fn refresh_reference_schedule_notices(
             break;
         }
 
-        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
     }
 
     Ok(observed)

@@ -146,6 +146,7 @@ impl BotEngine {
             let mut rt = self.runtime_state.borrow_mut();
             rt.persistent = persistent;
             let newly_blocked = rt.reconcile_legacy_blocked_pauses();
+            rt.reconcile_source_sync_regions();
             rt.publish_snapshot();
             newly_blocked
         };
