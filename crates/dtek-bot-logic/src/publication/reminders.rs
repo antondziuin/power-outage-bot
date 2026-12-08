@@ -110,6 +110,15 @@ pub async fn run_schedule_reminder_tick(
                 .await
             {
                 Ok(addr) => house = Some(addr),
+                Err(BotLogicError::DataApi {
+                    status_code: Some(429),
+                    ..
+                }) => break,
+                Err(BotLogicError::DataApi { classification, .. })
+                    if classification == "rate_limited" =>
+                {
+                    break;
+                }
                 Err(_) => continue,
             }
         } else {
@@ -126,6 +135,15 @@ pub async fn run_schedule_reminder_tick(
                     Ok(fetched) => {
                         checked_regions.insert(source_id.to_string(), fetched.clone());
                         region = Some(fetched);
+                    }
+                    Err(BotLogicError::DataApi {
+                        status_code: Some(429),
+                        ..
+                    }) => break,
+                    Err(BotLogicError::DataApi { classification, .. })
+                        if classification == "rate_limited" =>
+                    {
+                        break;
                     }
                     Err(_) => {
                         failed_regions.insert(source_id.to_string());

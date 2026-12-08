@@ -291,6 +291,7 @@ impl ChangeFeedRunner {
             res = fut => res,
         };
 
+        let mut rate_limit_retry_secs: Option<u64> = None;
         let done = match outcome {
             Ok(completed) => completed,
             Err(BotLogicError::Cancelled) => {
@@ -312,6 +313,17 @@ impl ChangeFeedRunner {
                 });
             }
             Err(err) => {
+                if let BotLogicError::DataApi {
+                    classification,
+                    status_code,
+                    retry_after_secs,
+                    ..
+                } = &err
+                {
+                    if *status_code == Some(429) || classification == "rate_limited" {
+                        rate_limit_retry_secs = Some(retry_after_secs.unwrap_or(60).max(30));
+                    }
+                }
                 if job.attempt <= 1 || job.attempt % 10 == 0 {
                     warn!(
                         kind = %kind,
@@ -336,7 +348,11 @@ impl ChangeFeedRunner {
                 wake_address_graph: kind == "address",
             })
         } else {
-            let retry_in = compute_dispatch_retry_delay(job.attempt);
+            let base_retry = compute_dispatch_retry_delay(job.attempt);
+            let retry_in = match rate_limit_retry_secs {
+                Some(secs) => base_retry.max(Duration::from_secs(secs)),
+                None => base_retry,
+            };
             let retry_at = now_utc
                 + chrono::Duration::seconds(i64::try_from(retry_in.as_secs()).unwrap_or(30));
             data_api_store

@@ -412,6 +412,19 @@ impl DataApiStateStorePort for SqliteDataApiStateStoreAdapter {
             .map_err(map_storage_err)
     }
 
+    async fn backfill_binding_address_id(
+        &self,
+        db_path: &Path,
+        bot_id: i64,
+        legacy_subscription_id: &str,
+        address_id: &str,
+    ) -> BotResult<bool> {
+        self.store
+            .backfill_binding_address_id(db_path, bot_id, legacy_subscription_id, address_id)
+            .await
+            .map_err(map_storage_err)
+    }
+
     async fn get_binding_cutovers(
         &self,
         db_path: &Path,

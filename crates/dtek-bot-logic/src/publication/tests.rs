@@ -2401,3 +2401,378 @@ async fn schedule_changes_are_forwarded_to_renderer_for_all_groups_and_personal_
         assert_eq!(changes["GPV1.1"].changes[33], "added");
     }
 }
+
+#[tokio::test]
+async fn address_hint_ignores_null_address_id_bindings() {
+    let mut cfg = sample_config();
+    enable_data_api(&mut cfg);
+    let (mut runtime, handle) = BotRuntimeState::new();
+    handle.set_bot_user_id(999_001);
+    let harness = MockBotHarness::new();
+    let ports = harness.ports();
+    let now = Utc.with_ymd_and_hms(2026, 6, 1, 10, 0, 0).unwrap();
+
+    let sub_null = make_subscription("S_NULL_ADDR", 611, "611");
+    let sub_other = make_subscription("S_OTHER_ADDR", 612, "612");
+    register_sub(&mut runtime, &sub_null);
+    register_sub(&mut runtime, &sub_other);
+
+    harness.data_api_store.bindings.lock().insert(
+        "S_NULL_ADDR".into(),
+        BotDataApiBinding {
+            bot_id: 999_001,
+            legacy_subscription_id: "S_NULL_ADDR".into(),
+            telegram_user_id: 611,
+            user_subscription_id: 88,
+            address_id: None,
+            source_id: "dtek-kyiv".into(),
+            settlement: String::new(),
+            street: "Хрещатик".into(),
+            building: "1".into(),
+            last_synchronized_at_utc: now,
+            mapping_generation: "g1".into(),
+        },
+    );
+    harness.data_api_store.bindings.lock().insert(
+        "S_OTHER_ADDR".into(),
+        BotDataApiBinding {
+            bot_id: 999_001,
+            legacy_subscription_id: "S_OTHER_ADDR".into(),
+            telegram_user_id: 612,
+            user_subscription_id: 89,
+            address_id: Some("addr-other".into()),
+            source_id: "dtek-kyiv".into(),
+            settlement: String::new(),
+            street: "Хрещатик".into(),
+            building: "1".into(),
+            last_synchronized_at_utc: now,
+            mapping_generation: "g2".into(),
+        },
+    );
+
+    let mut regional = RegionalWatchCoordinator::new();
+    let house_coord = HouseOutageCoordinator::new();
+    let ok = regional
+        .publish_address_house_change_hint(
+            &house_coord,
+            &ports,
+            &handle,
+            &cfg,
+            &AddressHouseChangeHint {
+                address_id: "addr-target",
+                event_id: 500,
+                now_utc: now,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(ok);
+    assert!(
+        harness.telegram.recorded_calls().is_empty(),
+        "NULL or unrelated address_id bindings must not receive unrelated address hints"
+    );
+}
+
+#[tokio::test]
+async fn source_sync_rate_limited_does_not_raise_source_unavailable_alert() {
+    let mut cfg = sample_config();
+    enable_data_api(&mut cfg);
+    cfg.bot
+        .region_sources
+        .insert("lviv".into(), "https://poweron.loe.lviv.ua/".into());
+    let (mut runtime, handle) = BotRuntimeState::new();
+    handle.set_bot_user_id(999_001);
+    let harness = MockBotHarness::new();
+    *harness.data_api.region_error.lock() = Some(crate::test_doubles::MockDataApiError {
+        classification: "rate_limited".into(),
+        status_code: Some(429),
+        retry_after_secs: Some(60),
+        message: "DTEK data API request failed (rate_limited).".into(),
+    });
+    let ports = harness.ports();
+    let now = Utc.with_ymd_and_hms(2026, 6, 1, 10, 0, 0).unwrap();
+
+    let mut sub = make_subscription("S_LVIV_RL", 701, "-100701");
+    sub.region_id = "lviv".into();
+    sub.manual_group_key = Some("GPV6.2".into());
+    register_sub(&mut runtime, &sub);
+
+    let cooldowns = ChatCooldownTracker::new();
+    let ctx = PublishContext::new(&ports, &handle, &cfg, &cooldowns, SendLane::Background, now);
+    let report = sync_subscription_batch(
+        &ctx,
+        &[sub],
+        &handle.enabled_subscriptions_snapshot(),
+        false,
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(!report.completed);
+    assert_eq!(report.failed, 1);
+
+    runtime.drain_commands();
+    let sent_alerts = flush_source_sync_alerts(&ctx).await.unwrap();
+    assert_eq!(
+        sent_alerts, 0,
+        "429 rate_limited must not trigger admin source-unavailable alert"
+    );
+    assert!(
+        !runtime.persistent.source_sync_regions.contains_key("lviv"),
+        "lviv must not be marked unavailable on Data API 429"
+    );
+    assert!(
+        runtime.persistent.subscriptions["S_LVIV_RL"]
+            .last_sync_error
+            .is_none(),
+        "last_sync_error must remain clean on transient Data API 429"
+    );
+}
+
+struct DelayedRenderer {
+    inner: Arc<crate::test_doubles::MockDayRendererPort>,
+    delay: std::time::Duration,
+}
+
+#[async_trait]
+impl crate::ports::DayRendererPort for DelayedRenderer {
+    async fn warm_up(
+        &self,
+        options: &dtek_core::config::TelegramChannelOutageBotOptions,
+        base_data_dir: &Path,
+    ) -> BotResult<()> {
+        self.inner.warm_up(options, base_data_dir).await
+    }
+
+    async fn render_personal(
+        &self,
+        schedule_json: &str,
+        group_key: &str,
+        day_epoch: i64,
+        address_label: &str,
+        subscription: Option<&ChannelSubscriptionState>,
+        schedule_changes: Option<
+            &std::collections::BTreeMap<String, dtek_core::schedule::ScheduleDayChanges>,
+        >,
+        options: &dtek_core::config::TelegramChannelOutageBotOptions,
+        base_data_dir: &Path,
+    ) -> BotResult<Vec<u8>> {
+        tokio::time::sleep(self.delay).await;
+        self.inner
+            .render_personal(
+                schedule_json,
+                group_key,
+                day_epoch,
+                address_label,
+                subscription,
+                schedule_changes,
+                options,
+                base_data_dir,
+            )
+            .await
+    }
+
+    async fn render_all_groups(
+        &self,
+        schedule_json: &str,
+        day_epoch: i64,
+        subscription: Option<&ChannelSubscriptionState>,
+        schedule_changes: Option<
+            &std::collections::BTreeMap<String, dtek_core::schedule::ScheduleDayChanges>,
+        >,
+        options: &dtek_core::config::TelegramChannelOutageBotOptions,
+        base_data_dir: &Path,
+    ) -> BotResult<Vec<u8>> {
+        tokio::time::sleep(self.delay).await;
+        self.inner
+            .render_all_groups(
+                schedule_json,
+                day_epoch,
+                subscription,
+                schedule_changes,
+                options,
+                base_data_dir,
+            )
+            .await
+    }
+
+    fn validate_custom_html(&self, html: &str) -> Result<String, String> {
+        self.inner.validate_custom_html(html)
+    }
+
+    fn image_template_identity(&self, subscription: &ChannelSubscriptionState) -> String {
+        self.inner.image_template_identity(subscription)
+    }
+}
+
+#[tokio::test]
+async fn concurrent_scheduled_sync_and_regional_watch_publish_once_without_duplicates() {
+    let cfg = sample_config();
+    let (mut runtime, handle) = BotRuntimeState::new();
+    let harness = MockBotHarness::new();
+    let mut ports = harness.ports();
+    ports.renderer = Arc::new(DelayedRenderer {
+        inner: Arc::clone(&harness.renderer),
+        delay: std::time::Duration::from_millis(60),
+    });
+
+    let now = Utc.with_ymd_and_hms(2026, 6, 1, 10, 0, 0).unwrap();
+    let today_ep = local_day_epoch(now.with_timezone(&KYIV_TZ).date_naive(), KYIV_TZ);
+
+    let (sched_v1, root_v1) = build_schedule_json(
+        today_ep,
+        None,
+        &[17, 18, 19],
+        &[],
+        None,
+        None,
+        "01.06.2026 05:54",
+    );
+    let (sched_v2, _root_v2) = build_schedule_json(
+        today_ep,
+        None,
+        &[16, 17, 18, 19],
+        &[],
+        None,
+        None,
+        "01.06.2026 10:07",
+    );
+
+    // Seed subscription with delete_old_message_on_schedule_update=true and an initial published day (v1)
+    let mut sub = make_subscription("S_RACE_1", 950, "-318590452");
+    sub.manual_group_key = Some("GPV1.1".into());
+    sub.group_key = Some("GPV1.1".into());
+    sub.delete_old_message_on_schedule_update = true;
+    sub.notify_on_schedule_changes = true;
+    register_sub(&mut runtime, &sub);
+
+    let cooldowns = ChatCooldownTracker::new();
+    let init_ctx = PublishContext::new(&ports, &handle, &cfg, &cooldowns, SendLane::Background, now);
+    let init_res = publish_today_and_tomorrow(
+        &init_ctx,
+        &mut sub,
+        &sched_v1,
+        &root_v1,
+        &[today_ep],
+        KYIV_TZ,
+        PublishDayOptions {
+            current_group_key: Some("GPV1.1"),
+            ..PublishDayOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(init_res.success);
+    runtime.drain_commands();
+
+    let old_message_id = runtime.persistent.subscriptions["S_RACE_1"].day_messages
+        [&today_ep.to_string()]
+        .message_id;
+    assert!(old_message_id > 0);
+    let initial_telegram_calls = harness.telegram.recorded_calls().len();
+
+    // Prepare v2 schedule in collector (for both ScheduledSync and RegionalWatchCoordinator)
+    let snap_v2 = DtekRegionSnapshot::ok(sched_v2.clone(), HashMap::new(), None, None);
+    harness
+        .collector
+        .snapshots
+        .lock()
+        .insert("kyiv".into(), snap_v2.clone());
+
+    // Queue v2 regional pass in RegionalWatchCoordinator (mimicking RegionalScheduleWatch)
+    let t_update = now + Duration::minutes(10);
+    let mut regional = RegionalWatchCoordinator::new();
+    regional.refresh_probe_keys(&handle, &cfg, now);
+    regional.record_regular_confirmation(ConfirmedRegularPublication {
+        subscription_id: "S_RACE_1".into(),
+        target: interactive_sync_target(&sub),
+        owner_revision: 0,
+        group_key: "GPV1.1".into(),
+        use_api: false,
+        data_obtained_at_utc: now,
+        source_updated_at: None,
+    });
+    // Prime with v1 first so v2 triggers a pending regional pass
+    let snap_v1 = DtekRegionSnapshot::ok(sched_v1, HashMap::new(), None, None);
+    let key = RegionalWatchCoordinator::regional_key("kyiv", false);
+    let _ = regional
+        .observe_regional_probe_result(
+            &ports,
+            &handle,
+            &cfg,
+            &RegionalProbeObservation {
+                key: &key,
+                snapshot: &snap_v1,
+                now_utc: now,
+                reconcile_hint: false,
+            },
+        )
+        .await
+        .unwrap();
+    let _ = regional
+        .observe_regional_probe_result(
+            &ports,
+            &handle,
+            &cfg,
+            &RegionalProbeObservation {
+                key: &key,
+                snapshot: &snap_v2,
+                now_utc: t_update,
+                reconcile_hint: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(regional.pending_pass_count(), 1);
+
+    // Run ScheduledSync (sync_subscription_batch) AND RegionalScheduleWatch CONCURRENTLY
+    // without draining StateHandle commands in between!
+    let stale_batch = vec![runtime.persistent.subscriptions["S_RACE_1"].clone()];
+    let enabled_snapshot = handle.enabled_subscriptions_snapshot();
+    let sync_ctx =
+        PublishContext::new(&ports, &handle, &cfg, &cooldowns, SendLane::Background, t_update);
+
+    let (sync_res, regional_res) = tokio::join!(
+        sync_subscription_batch(&sync_ctx, &stale_batch, &enabled_snapshot, false, false),
+        regional.run_regional_publication_slice(&ports, &handle, &cfg, t_update),
+    );
+    sync_res.unwrap();
+    regional_res.unwrap();
+
+    // Verify Telegram calls made during the concurrent v2 update
+    let new_calls = &harness.telegram.recorded_calls()[initial_telegram_calls..];
+    let photo_sends = new_calls
+        .iter()
+        .filter(|c| {
+            matches!(c, RecordedTelegramCall::SendPhoto { chat_id, .. } if chat_id == "-318590452")
+        })
+        .count();
+    let old_deletes = new_calls
+        .iter()
+        .filter(|c| {
+            matches!(
+                c,
+                RecordedTelegramCall::DeleteMessage { chat_id, message_id }
+                if chat_id == "-318590452" && *message_id == old_message_id
+            )
+        })
+        .count();
+
+    assert_eq!(
+        photo_sends, 1,
+        "Concurrent ScheduledSync + RegionalWatch must send photo exactly once (got {photo_sends})"
+    );
+    assert_eq!(
+        old_deletes, 1,
+        "Old message must be deleted exactly once (got {old_deletes})"
+    );
+
+    runtime.drain_commands();
+    let history = &runtime.persistent.subscriptions["S_RACE_1"].change_history;
+    assert_eq!(
+        history.len(),
+        1,
+        "Concurrent publish must append exactly 1 change_history entry (got {})",
+        history.len()
+    );
+}

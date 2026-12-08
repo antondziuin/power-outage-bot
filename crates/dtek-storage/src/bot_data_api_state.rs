@@ -266,6 +266,49 @@ impl BotDataApiStateStore {
         self.put_bindings(database_path, vec![binding]).await
     }
 
+    /// Backfills a previously `NULL` `address_id` on an existing binding (and its matching
+    /// cutover row, if any) without rotating `mapping_generation` or invalidating an active
+    /// cutover.
+    pub async fn backfill_binding_address_id(
+        &self,
+        database_path: &Path,
+        bot_id: i64,
+        legacy_subscription_id: &str,
+        address_id: &str,
+    ) -> StorageResult<bool> {
+        validate_telegram_id(bot_id)?;
+        let legacy_id = legacy_subscription_id.trim().to_owned();
+        let addr_id = address_id.trim().to_owned();
+        if legacy_id.is_empty() || addr_id.is_empty() {
+            return Ok(false);
+        }
+        let path = normalize_db_path(database_path)?;
+        run_blocking(move || {
+            let mut conn = open_rw_create(&path, 10_000, false)?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            ensure_schema_in_tx(&tx)?;
+            let updated = tx.execute(
+                "UPDATE bot_data_api_bindings
+                 SET address_id = ?1
+                 WHERE bot_id = ?2 AND legacy_subscription_id = ?3
+                   AND (address_id IS NULL OR address_id = '');",
+                params![addr_id, bot_id, legacy_id],
+            )?;
+            if updated > 0 {
+                tx.execute(
+                    "UPDATE bot_data_api_binding_cutovers
+                     SET address_id = ?1
+                     WHERE bot_id = ?2 AND legacy_subscription_id = ?3
+                       AND (address_id IS NULL OR address_id = '');",
+                    params![addr_id, bot_id, legacy_id],
+                )?;
+            }
+            tx.commit()?;
+            Ok(updated > 0)
+        })
+        .await
+    }
+
     /// Enlists a binding upsert inside a caller's state transaction and returns the persisted `mapping_generation`.
     pub(crate) fn put_binding_in_tx(
         tx: &Transaction<'_>,
@@ -1755,6 +1798,9 @@ fn is_schema_complete(conn: &Connection) -> StorageResult<bool> {
                  'ix_bot_data_api_binding_owner','ix_bot_data_api_status_due','ix_bot_data_api_fallback_notice_due',
                  'bot_data_api_binding_generation_insert','bot_data_api_binding_cutover_delete',
                  'bot_data_api_binding_cutover_rebind')) = 14
+             AND EXISTS(SELECT 1 FROM sqlite_master WHERE type='trigger'
+                 AND name='bot_data_api_binding_cutover_rebind'
+                 AND sql LIKE '%OLD.address_id IS NOT NULL AND OLD.address_id IS NOT NEW.address_id%')
              AND EXISTS(SELECT 1 FROM pragma_table_info('bot_data_api_bindings') WHERE name='mapping_generation')
              AND EXISTS(SELECT 1 FROM pragma_table_info('bot_data_api_address_fallback_notices')
                  WHERE name='first_unconfirmed_at_utc');",
@@ -1892,10 +1938,11 @@ fn ensure_binding_cutover_schema(tx: &Transaction<'_>) -> StorageResult<()> {
          CREATE TRIGGER IF NOT EXISTS bot_data_api_binding_cutover_delete AFTER DELETE ON bot_data_api_bindings BEGIN
              DELETE FROM bot_data_api_binding_cutovers WHERE bot_id=OLD.bot_id AND legacy_subscription_id=OLD.legacy_subscription_id;
          END;
-         CREATE TRIGGER IF NOT EXISTS bot_data_api_binding_cutover_rebind AFTER UPDATE OF
+         DROP TRIGGER IF EXISTS bot_data_api_binding_cutover_rebind;
+         CREATE TRIGGER bot_data_api_binding_cutover_rebind AFTER UPDATE OF
              telegram_user_id,user_subscription_id,address_id,source_id,settlement,street,building ON bot_data_api_bindings
              WHEN OLD.telegram_user_id IS NOT NEW.telegram_user_id OR OLD.user_subscription_id IS NOT NEW.user_subscription_id
-                 OR OLD.address_id IS NOT NEW.address_id OR OLD.source_id IS NOT NEW.source_id OR OLD.settlement IS NOT NEW.settlement
+                 OR (OLD.address_id IS NOT NULL AND OLD.address_id IS NOT NEW.address_id) OR OLD.source_id IS NOT NEW.source_id OR OLD.settlement IS NOT NEW.settlement
                  OR OLD.street IS NOT NEW.street OR OLD.building IS NOT NEW.building BEGIN
              DELETE FROM bot_data_api_binding_cutovers WHERE bot_id=OLD.bot_id AND legacy_subscription_id=OLD.legacy_subscription_id;
              UPDATE bot_data_api_bindings SET mapping_generation=lower(hex(randomblob(16)))

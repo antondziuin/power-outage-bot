@@ -192,6 +192,12 @@ impl<'a> PublishContext<'a> {
     }
 
     #[must_use]
+    pub fn with_now_utc(mut self, now_utc: DateTime<Utc>) -> Self {
+        self.now_utc = now_utc;
+        self
+    }
+
+    #[must_use]
     pub fn with_regional_quota(mut self, hook: &'a dyn RegionalQuotaHook) -> Self {
         self.regional_quota = Some(hook);
         self
@@ -2423,11 +2429,11 @@ async fn handle_photo_publish_failure(
     }
     if !rollback.had_state {
         subscription.day_messages.remove(day_key);
-        let _ = ctx.state.post(StateCommand::RemoveDayMessages {
-            subscription_id: subscription.subscription_id.clone(),
-            day_keys: vec![day_key.to_string()],
-            updated_at_utc: ctx.now_utc,
-        });
+        let _ = ctx.state.record_day_messages_removed(
+            &subscription.subscription_id,
+            vec![day_key.to_string()],
+            ctx.now_utc,
+        );
     } else {
         pending.content_hash = rollback.content_hash.clone();
         pending.notification_hash = rollback.notification_hash.clone();
@@ -2497,12 +2503,9 @@ fn persist_day_state_to_actor(
         .day_messages
         .insert(day_key.to_string(), day_state.clone());
     subscription.updated_at_utc = ctx.now_utc;
-    let _ = ctx.state.post(StateCommand::UpdateDayMessage {
-        subscription_id: subscription.subscription_id.clone(),
-        day_key: day_key.to_string(),
-        day_state: Box::new(day_state),
-        reply: None,
-    });
+    let _ = ctx
+        .state
+        .record_day_message_update(&subscription.subscription_id, day_key, day_state);
 }
 
 fn prune_expired_day_messages(
@@ -2527,11 +2530,11 @@ fn prune_expired_day_messages(
         subscription.day_messages.remove(key);
     }
     subscription.updated_at_utc = ctx.now_utc;
-    let _ = ctx.state.post(StateCommand::RemoveDayMessages {
-        subscription_id: subscription.subscription_id.clone(),
-        day_keys: obsolete,
-        updated_at_utc: ctx.now_utc,
-    });
+    let _ = ctx.state.record_day_messages_removed(
+        &subscription.subscription_id,
+        obsolete,
+        ctx.now_utc,
+    );
 }
 
 async fn record_assistant_first_delivery(

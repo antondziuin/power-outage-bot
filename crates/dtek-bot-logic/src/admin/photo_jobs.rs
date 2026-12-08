@@ -35,7 +35,7 @@ use crate::parsing::build_png_file_name;
 use crate::ports::{
     BotPorts, BotRuntimeConfig, DayRendererPort, EditPhotoMediaRequest, SendLane, SendPhotoRequest,
 };
-use crate::state::{BotRuntimeState, StateCommand, StateHandle};
+use crate::state::{BotRuntimeState, StateHandle};
 
 /// Immutable snapshot of one published day message captured for bulk refresh.
 #[derive(Debug, Clone)]
@@ -188,9 +188,12 @@ pub fn is_admin_photo_current(
     day: Option<&AdminPhotoDay>,
     renderer: &dyn DayRendererPort,
 ) -> bool {
-    let Some(live) = live_state.subscriptions.get(&target.subscription_id) else {
+    let Some(mut live_owned) = live_state.subscriptions.get(&target.subscription_id).cloned()
+    else {
         return false;
     };
+    state_handle.apply_live_publication_overlay(&mut live_owned);
+    let live = &live_owned;
     if !live.enabled {
         return false;
     }
@@ -410,6 +413,9 @@ async fn regenerate_single_photo_day(
         schedule_doc,
     } = input;
     let row = &target.snapshot;
+    let _publish_guard = state_handle
+        .lock_subscription_publish(&row.subscription_id)
+        .await;
     let tz = config.time_zone();
     let label = resolve_publish_day_label(day.snapshot.day_epoch, tz, Utc::now());
     let lookup = snapshot.address_results.get(&row.subscription_id);
@@ -628,12 +634,7 @@ async fn regenerate_single_photo_day(
         )
         .await;
 
-    let _ = state_handle.post(StateCommand::UpdateDayMessage {
-        subscription_id: row.subscription_id.clone(),
-        day_key: day.key.clone(),
-        day_state: Box::new(next),
-        reply: None,
-    });
+    let _ = state_handle.record_day_message_update(&row.subscription_id, &day.key, next);
 
     Ok(DayRefreshOutcome::Updated)
 }

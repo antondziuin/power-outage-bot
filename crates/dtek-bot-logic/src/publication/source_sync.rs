@@ -471,6 +471,16 @@ pub async fn sync_subscription_batch(
             let err = snapshot
                 .error
                 .unwrap_or_else(|| format!("Failed to fetch region '{region_id}'."));
+            if is_data_api_rate_limited_snapshot_error(&err) {
+                tracing::warn!(
+                    region_id = %region_id,
+                    subscriptions = region_group.len(),
+                    "Skipping source-unavailable alert for Data API rate_limited error; will retry."
+                );
+                report.failed += region_group.len();
+                report.completed = false;
+                continue;
+            }
             for sub in &mut region_group {
                 report.failed += 1;
                 set_subscription_source_error(ctx, &region_id, sub, &err);
@@ -507,8 +517,14 @@ pub async fn sync_subscription_batch(
         clear_region_no_schedule_info(ctx, &region_id);
 
         let mut manual_relevant_json_by_group: HashMap<String, String> = HashMap::new();
+        let batch_started = std::time::Instant::now();
 
         for sub in &mut region_group {
+            let _publish_guard = ctx
+                .state
+                .lock_subscription_publish(&sub.subscription_id)
+                .await;
+
             let expected_target = requested_targets
                 .get(&sub.subscription_id)
                 .cloned()
@@ -524,6 +540,20 @@ pub async fn sync_subscription_batch(
             ) {
                 continue;
             }
+            if let Some(fresh) = ctx
+                .state
+                .latest_subscription_for_publish(&sub.subscription_id)
+            {
+                if !fresh.enabled {
+                    continue;
+                }
+                *sub = fresh;
+            }
+
+            let sub_now_utc = ctx.now_utc
+                + Duration::from_std(batch_started.elapsed()).unwrap_or_else(|_| Duration::zero());
+            let sub_ctx = ctx.with_now_utc(sub_now_utc);
+            let ctx = &sub_ctx;
 
             if prune_daily_change_history(sub, tz, ctx.now_utc) {
                 let _ = ctx.state.post(StateCommand::PruneChangeHistory {
@@ -710,8 +740,9 @@ pub async fn sync_subscription_batch(
             sub.updated_at_utc = ctx.now_utc;
 
             // Persist updated group/line/outage metadata without overwriting concurrent user settings
-            let _ = ctx.state.post(StateCommand::PatchSubscriptionSync(Box::new(
-                SubscriptionSyncPatch {
+            let _ = ctx
+                .state
+                .record_subscription_sync_patch(SubscriptionSyncPatch {
                     subscription_id: sub.subscription_id.clone(),
                     expected_target: expected_target.clone(),
                     expected_owner_revision: expected_rev,
@@ -724,8 +755,7 @@ pub async fn sync_subscription_batch(
                     last_outage_info_text: sub.last_outage_info_text.clone(),
                     last_outage_info_change_key: sub.last_outage_info_change_key.clone(),
                     updated_at_utc: ctx.now_utc,
-                },
-            )));
+                });
 
             // Manual-group resolved schedule audit entry
             if manual_group_key.is_some() {
@@ -977,6 +1007,24 @@ pub async fn sync_subscription_batch(
     Ok(report)
 }
 
+fn is_data_api_rate_limited_error(err: &crate::error::BotLogicError) -> bool {
+    matches!(
+        err,
+        crate::error::BotLogicError::DataApi {
+            status_code: Some(429),
+            ..
+        }
+    ) || matches!(
+        err,
+        crate::error::BotLogicError::DataApi { classification, .. }
+            if classification == "rate_limited"
+    )
+}
+
+fn is_data_api_rate_limited_snapshot_error(err: &str) -> bool {
+    err.contains("(rate_limited)")
+}
+
 struct RoutedRegionFetchRequest<'a> {
     region_id: &'a str,
     source_url: &'a str,
@@ -1064,6 +1112,29 @@ async fn fetch_routed_region_snapshot(
                                     .await
                                 {
                                     Ok(addr) => {
+                                        if binding
+                                            .address_id
+                                            .as_deref()
+                                            .is_none_or(|a| a.trim().is_empty())
+                                        {
+                                            if let Some(addr_id) = addr
+                                                .address_id
+                                                .as_deref()
+                                                .map(str::trim)
+                                                .filter(|a| !a.is_empty())
+                                            {
+                                                let _ = ctx
+                                                    .ports
+                                                    .data_api_store
+                                                    .backfill_binding_address_id(
+                                                        &db_path,
+                                                        bot_id,
+                                                        &sub.subscription_id,
+                                                        addr_id,
+                                                    )
+                                                    .await;
+                                            }
+                                        }
                                         let _ = crate::data_api::reference::observe_reference_address(
                                             &db_path,
                                             ctx.config,
@@ -1083,6 +1154,14 @@ async fn fetch_routed_region_snapshot(
                                         status_code: Some(404),
                                         ..
                                     }) => {}
+                                    Err(ref err) if is_data_api_rate_limited_error(err) => {
+                                        if region_group.len() == 1 {
+                                            return DtekRegionSnapshot::failed(format!(
+                                                "Data API error: {err}"
+                                            ));
+                                        }
+                                        break;
+                                    }
                                     Err(err) if region_group.len() == 1 => {
                                         return DtekRegionSnapshot::failed(format!(
                                             "Data API error: {err}"

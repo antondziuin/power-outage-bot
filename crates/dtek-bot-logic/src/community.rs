@@ -97,7 +97,7 @@ pub async fn try_handle_group_community_command(
    • <b>Керування темами (Manage Topics)</b>\n\
    • <b>Закріплення повідомлень (Pin Messages)</b>\n\
 3. Виконайте <code>/setup_community</code> у групі ще раз.";
-        let _ = send_group_reply(ports, bot_token, &chat_id_str, reply_thread_id, guide).await?;
+        send_group_reply(ports, bot_token, &chat_id_str, reply_thread_id, guide).await?;
         return Ok(true);
     }
 
@@ -113,7 +113,7 @@ pub async fn try_handle_group_community_command(
             .unwrap_or(0)
     };
     if effective_bot_id <= 0 {
-        let _ = send_group_reply(
+        send_group_reply(
             ports,
             bot_token,
             &chat_id_str,
@@ -146,7 +146,7 @@ pub async fn try_handle_group_community_command(
 • <b>Керування темами (Manage Topics)</b> — обов'язково для створення гілок та закриття гілки «📢 Оновлення»;\n\
 • <b>Закріплення повідомлень (Pin Messages)</b> — щоб закріпити правила в кожній гілці.\n\n\
 Після цього повторіть <code>/setup_community</code>.";
-        let _ = send_group_reply(ports, bot_token, &chat_id_str, reply_thread_id, msg).await?;
+        send_group_reply(ports, bot_token, &chat_id_str, reply_thread_id, msg).await?;
         return Ok(true);
     }
 
@@ -171,9 +171,8 @@ pub async fn try_handle_group_community_command(
                     existing.suggestions_thread_id,
                     existing.chat_thread_id
                 );
-                let _ =
-                    send_group_reply(ports, bot_token, &chat_id_str, reply_thread_id, &already_msg)
-                        .await?;
+                send_group_reply(ports, bot_token, &chat_id_str, reply_thread_id, &already_msg)
+                    .await?;
                 return Ok(true);
             }
         }
@@ -194,8 +193,7 @@ pub async fn try_handle_group_community_command(
     {
         Ok(id) => id,
         Err(err_text) => {
-            let _ =
-                send_group_reply(ports, bot_token, &chat_id_str, reply_thread_id, &err_text).await?;
+            send_group_reply(ports, bot_token, &chat_id_str, reply_thread_id, &err_text).await?;
             return Ok(true);
         }
     };
@@ -214,8 +212,7 @@ pub async fn try_handle_group_community_command(
     {
         Ok(id) => id,
         Err(err_text) => {
-            let _ =
-                send_group_reply(ports, bot_token, &chat_id_str, reply_thread_id, &err_text).await?;
+            send_group_reply(ports, bot_token, &chat_id_str, reply_thread_id, &err_text).await?;
             return Ok(true);
         }
     };
@@ -234,8 +231,7 @@ pub async fn try_handle_group_community_command(
     {
         Ok(id) => id,
         Err(err_text) => {
-            let _ =
-                send_group_reply(ports, bot_token, &chat_id_str, reply_thread_id, &err_text).await?;
+            send_group_reply(ports, bot_token, &chat_id_str, reply_thread_id, &err_text).await?;
             return Ok(true);
         }
     };
@@ -254,8 +250,7 @@ pub async fn try_handle_group_community_command(
     {
         Ok(id) => id,
         Err(err_text) => {
-            let _ =
-                send_group_reply(ports, bot_token, &chat_id_str, reply_thread_id, &err_text).await?;
+            send_group_reply(ports, bot_token, &chat_id_str, reply_thread_id, &err_text).await?;
             return Ok(true);
         }
     };
@@ -368,7 +363,7 @@ pub async fn try_handle_group_community_command(
         } else {
             reply_thread_id
         };
-        let _ = send_group_reply(ports, bot_token, &chat_id_str, fallback_thread, &done_msg).await?;
+        send_group_reply(ports, bot_token, &chat_id_str, fallback_thread, &done_msg).await?;
     }
     Ok(true)
 }

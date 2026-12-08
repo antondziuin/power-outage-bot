@@ -1035,8 +1035,6 @@ impl RegionalWatchCoordinator {
             )
             .with_regional_quota(&quota_hook);
 
-            let snap = state.snapshot();
-
             while remaining > 0
                 && published_in_slice < slice_limit
                 && started.elapsed() < slice_budget
@@ -1046,12 +1044,15 @@ impl RegionalWatchCoordinator {
                 };
                 remaining -= 1;
 
-                if item.not_before_utc > now_utc {
+                let item_now_utc = now_utc
+                    + Duration::from_std(started.elapsed()).unwrap_or_else(|_| Duration::zero());
+                if item.not_before_utc > item_now_utc {
                     pass.queue.push_back(item);
                     continue;
                 }
 
-                let Some(mut sub) = snap.subscriptions.get(&item.subscription_id).cloned() else {
+                let Some(mut sub) = state.latest_subscription_for_publish(&item.subscription_id)
+                else {
                     pass.record_skip("gone");
                     pass.superseded += 1;
                     did_work = true;
@@ -1059,7 +1060,7 @@ impl RegionalWatchCoordinator {
                 };
 
                 if let Some(not_before) =
-                    self.try_get_regional_chat_delay(&sub.channel_chat_id, now_utc)
+                    self.try_get_regional_chat_delay(&sub.channel_chat_id, item_now_utc)
                 {
                     pass.throttled += 1;
                     pass.queue.push_back(RegionalPassItem {
@@ -1131,8 +1132,9 @@ impl RegionalWatchCoordinator {
                     continue;
                 }
 
+                let item_ctx = ctx.with_now_utc(item_now_utc);
                 let outcome = publish_regional_candidate(
-                    &ctx,
+                    &item_ctx,
                     &pass,
                     &mut sub,
                     &RegionalCandidateContext {
@@ -1580,6 +1582,19 @@ pub async fn publish_address_house_change_hint_unlocked(
                 status_code: Some(404),
                 ..
             }) => {}
+            Err(crate::error::BotLogicError::DataApi {
+                status_code: Some(429),
+                ..
+            }) => {
+                completed = false;
+                break;
+            }
+            Err(crate::error::BotLogicError::DataApi {
+                ref classification, ..
+            }) if classification == "rate_limited" => {
+                completed = false;
+                break;
+            }
             Err(_) => {
                 completed = false;
             }
@@ -1657,11 +1672,9 @@ async fn find_address_hint_candidates(
         if !binding_matches_addr {
             continue;
         }
-        if binding
-            .address_id
-            .as_deref()
-            .is_none_or(|aid| aid == address_id)
-        {
+        // Require an exact canonical address_id match so legacy NULL-address_id bindings
+        // cannot fan out every incoming address event across unrelated subscriptions.
+        if binding.address_id.as_deref() == Some(address_id) {
             out.push((sub, binding.user_subscription_id));
         }
     }
@@ -1943,6 +1956,24 @@ async fn evaluate_regional_house(
         Ok(r) => r,
         Err(_) => return Some("house-unreadable"),
     };
+    if binding
+        .address_id
+        .as_deref()
+        .is_none_or(|a| a.trim().is_empty())
+    {
+        if let Some(addr_id) = row
+            .address_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+        {
+            let _ = ctx
+                .ports
+                .data_api_store
+                .backfill_binding_address_id(&db_path, bot_id, &sub.subscription_id, addr_id)
+                .await;
+        }
+    }
     if !row.enabled || !row.monitoring_active || !data_api_address_matches(sub, &row) {
         return Some("house-inactive");
     }
@@ -2010,10 +2041,24 @@ async fn publish_regional_candidate(
         active_count_by_chat,
         enabled_subscriptions,
     } = *candidate_ctx;
+    let _publish_guard = ctx
+        .state
+        .lock_subscription_publish(&sub.subscription_id)
+        .await;
+
     let target = interactive_sync_target(sub);
     let user_revision = ctx.state.data_api_user_revision(sub.owner_user_id);
     if !ctx.is_requested_publication_current(&sub.subscription_id, &target, user_revision) {
         return Ok(RegionalCandidateOutcome::Superseded);
+    }
+    if let Some(fresh) = ctx
+        .state
+        .latest_subscription_for_publish(&sub.subscription_id)
+    {
+        if !fresh.enabled {
+            return Ok(RegionalCandidateOutcome::Superseded);
+        }
+        *sub = fresh;
     }
 
     let message_ids_before: HashMap<String, i32> = sub

@@ -437,6 +437,73 @@ async fn bot_data_api_triggers_bootstrap_cutover_changefeed_notices_and_approval
     assert_eq!(cutovers.len(), 1);
     assert_eq!(cutovers[0].configuration_fingerprint, new_fp);
 
+    // Backfilling a previously NULL address_id MUST preserve active cutover & mapping_generation!
+    let mut null_addr_binding = sample_binding(111, "sub-backfill", None);
+    store.put_binding(&db, null_addr_binding.clone()).await.unwrap();
+    let saved_null = store
+        .get_bindings(&db, 111)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|b| b.legacy_subscription_id == "sub-backfill")
+        .unwrap();
+    let bf_fp = "b".repeat(64);
+    assert!(store
+        .save_binding_readiness(
+            &db,
+            SaveBindingReadinessRequest {
+                api_base_url: api.to_owned(),
+                expected_binding: saved_null.clone(),
+                configuration_fingerprint: bf_fp.clone(),
+                ready: true,
+                reason: "parity_verified".to_owned(),
+                checked_at_utc: now,
+                parity: Some(BotDataApiBindingParity::default()),
+            },
+        )
+        .await
+        .unwrap());
+    let bf_activated = store
+        .activate_binding(&db, cp.clone(), saved_null.clone(), bf_fp.clone(), now)
+        .await
+        .unwrap();
+    assert!(bf_activated.is_some());
+    assert!(store
+        .backfill_binding_address_id(&db, 111, "sub-backfill", "addr-backfilled-1")
+        .await
+        .unwrap());
+    let after_backfill = store
+        .get_bindings(&db, 111)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|b| b.legacy_subscription_id == "sub-backfill")
+        .unwrap();
+    assert_eq!(after_backfill.address_id.as_deref(), Some("addr-backfilled-1"));
+    assert_eq!(after_backfill.mapping_generation, saved_null.mapping_generation);
+    let bf_cutovers: Vec<_> = store
+        .get_binding_cutovers(&db, api, 111)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|c| c.binding.legacy_subscription_id == "sub-backfill")
+        .collect();
+    assert_eq!(bf_cutovers.len(), 1);
+    assert_eq!(
+        bf_cutovers[0].binding.address_id.as_deref(),
+        Some("addr-backfilled-1")
+    );
+    assert!(bf_cutovers[0].activated_at_utc.is_some());
+    // Changing a non-null address_id to a different value MUST still invalidate cutovers!
+    null_addr_binding.address_id = Some("addr-different-2".to_owned());
+    store.put_binding(&db, null_addr_binding).await.unwrap();
+    assert!(!store
+        .get_binding_cutovers(&db, api, 111)
+        .await
+        .unwrap()
+        .iter()
+        .any(|c| c.binding.legacy_subscription_id == "sub-backfill"));
+
     // Trigger check: rebinding building MUST rotate mapping_generation and delete cutover row!
     let mut rebound = saved_binding.clone();
     rebound.building = "2".to_owned();

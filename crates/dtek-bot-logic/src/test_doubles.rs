@@ -654,6 +654,15 @@ impl TelegramPort for MockTelegramPort {
     }
 }
 
+/// Synthetic Data API error returned by [`MockDataApiPort`] when configured.
+#[derive(Debug, Clone)]
+pub struct MockDataApiError {
+    pub classification: String,
+    pub status_code: Option<u16>,
+    pub retry_after_secs: Option<u64>,
+    pub message: String,
+}
+
 /// Configurable in-memory `DataApiPort`.
 #[derive(Default)]
 pub struct MockDataApiPort {
@@ -667,6 +676,7 @@ pub struct MockDataApiPort {
     pub buildings: Mutex<HashMap<(String, String, String), Vec<String>>>,
     pub change_pages: Mutex<VecDeque<DataApiChangePage>>,
     pub reported_statuses: Mutex<Vec<(i64, bool)>>,
+    pub region_error: Mutex<Option<MockDataApiError>>,
 }
 
 #[async_trait]
@@ -876,6 +886,14 @@ impl DataApiPort for MockDataApiPort {
     }
 
     async fn get_region(&self, source_id: &str) -> BotResult<DtekDataApiRegionSchedule> {
+        if let Some(err) = self.region_error.lock().clone() {
+            return Err(BotLogicError::DataApi {
+                classification: err.classification,
+                status_code: err.status_code,
+                retry_after_secs: err.retry_after_secs,
+                message: err.message,
+            });
+        }
         self.regions
             .lock()
             .get(source_id)
@@ -1358,6 +1376,41 @@ impl DataApiStateStorePort for MockDataApiStateStorePort {
             map.insert(b.legacy_subscription_id.clone(), b.clone());
         }
         Ok(())
+    }
+
+    async fn backfill_binding_address_id(
+        &self,
+        _db_path: &Path,
+        bot_id: i64,
+        legacy_subscription_id: &str,
+        address_id: &str,
+    ) -> BotResult<bool> {
+        let mut map = self.bindings.lock();
+        let Some(binding) = map.get_mut(legacy_subscription_id) else {
+            return Ok(false);
+        };
+        if binding.bot_id != bot_id
+            || binding
+                .address_id
+                .as_deref()
+                .is_some_and(|a| !a.trim().is_empty())
+        {
+            return Ok(false);
+        }
+        binding.address_id = Some(address_id.to_owned());
+        let mut cutovers = self.cutovers.lock();
+        for c in cutovers.iter_mut() {
+            if c.binding.bot_id == bot_id
+                && c.binding.legacy_subscription_id == legacy_subscription_id
+                && c.binding
+                    .address_id
+                    .as_deref()
+                    .is_none_or(|a| a.trim().is_empty())
+            {
+                c.binding.address_id = Some(address_id.to_owned());
+            }
+        }
+        Ok(true)
     }
 
     async fn get_binding_cutovers(

@@ -159,6 +159,14 @@ pub async fn run_interactive_sync_tick(
     if job.kind == TEMPLATE_EDITOR_QUIET_REFRESH_KIND {
         let mut should_retry = false;
         if let Some(mut sub) = current_interactive_target(&ctx, &job) {
+            let _publish_guard = state
+                .lock_subscription_publish(&sub.subscription_id)
+                .await;
+            if let Some(fresh) = state.latest_subscription_for_publish(&sub.subscription_id) {
+                if fresh.enabled {
+                    sub = fresh;
+                }
+            }
             let tz = config.time_zone();
             match regenerate_subscription_day_photos(&ctx, &mut sub, None, None, None, tz, true)
                 .await

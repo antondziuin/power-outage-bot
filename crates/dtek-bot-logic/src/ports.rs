@@ -674,6 +674,16 @@ pub trait DataApiStateStorePort: Send + Sync {
 
     async fn save_bindings(&self, db_path: &Path, bindings: &[BotDataApiBinding]) -> BotResult<()>;
 
+    async fn backfill_binding_address_id(
+        &self,
+        _db_path: &Path,
+        _bot_id: i64,
+        _legacy_subscription_id: &str,
+        _address_id: &str,
+    ) -> BotResult<bool> {
+        Ok(false)
+    }
+
     async fn get_binding_cutovers(
         &self,
         db_path: &Path,

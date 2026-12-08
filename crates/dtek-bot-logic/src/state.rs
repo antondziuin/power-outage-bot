@@ -173,6 +173,32 @@ pub enum StateCommand {
     RequestStateSave { reply: Option<oneshot::Sender<()>> },
 }
 
+/// Synchronous in-memory overlay of recent publication mutations (`day_messages` and sync
+/// patches) applied before the single-owner loop drains `cmd_rx`.
+///
+/// Guarantees that a second publisher acquiring the per-subscription publication lock immediately
+/// sees the `message_id`, `content_hash`, `notification_hash`, and metadata written by the
+/// previous publisher, eliminating cross-loop race duplicates without blocking on the main loop.
+#[derive(Default)]
+struct LivePublicationOverlay {
+    next_seq: u64,
+    day_messages: HashMap<String, HashMap<String, (u64, Option<DayMessageState>)>>,
+    sync_patches: HashMap<String, (u64, SubscriptionSyncPatch)>,
+}
+
+impl LivePublicationOverlay {
+    fn prune_through(&mut self, watermark: u64) {
+        if watermark == 0 {
+            return;
+        }
+        self.day_messages.retain(|_, days| {
+            days.retain(|_, (seq, _)| *seq > watermark);
+            !days.is_empty()
+        });
+        self.sync_patches.retain(|_, (seq, _)| *seq > watermark);
+    }
+}
+
 /// Cloneable handle given to background loops for lock-free snapshot reads and state mutation posts.
 #[derive(Clone)]
 pub struct StateHandle {
@@ -183,6 +209,8 @@ pub struct StateHandle {
     quiet_hours: Arc<QuietHoursCache>,
     data_api_revisions: Arc<RwLock<HashMap<i64, i64>>>,
     bot_user_id: Arc<RwLock<Option<i64>>>,
+    publish_locks: Arc<RwLock<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    live_overlay: Arc<RwLock<LivePublicationOverlay>>,
 }
 
 impl StateHandle {
@@ -234,6 +262,158 @@ impl StateHandle {
             .map_err(|_| BotLogicError::ActorClosed("state command receiver dropped".into()))?;
         self.wake.notify_one();
         Ok(())
+    }
+
+    /// Acquires the exclusive per-subscription publication lock shared across `ScheduledSync`,
+    /// `RegionalScheduleWatch`, `InteractiveSync`, `DataApiChangeFeed`, and `AdminPhotoJobs`.
+    pub async fn lock_subscription_publish(
+        &self,
+        subscription_id: &str,
+    ) -> tokio::sync::OwnedMutexGuard<()> {
+        let existing = self.publish_locks.read().get(subscription_id).cloned();
+        let mutex = match existing {
+            Some(m) => m,
+            None => {
+                let mut map = self.publish_locks.write();
+                Arc::clone(
+                    map.entry(subscription_id.to_owned())
+                        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+                )
+            }
+        };
+        mutex.lock_owned().await
+    }
+
+    /// Records a `day_messages` update synchronously in the in-memory publication overlay and
+    /// enqueues `StateCommand::UpdateDayMessage` for durable persistence on the main loop.
+    pub fn record_day_message_update(
+        &self,
+        subscription_id: &str,
+        day_key: &str,
+        day_state: DayMessageState,
+    ) -> BotResult<()> {
+        {
+            let mut overlay = self.live_overlay.write();
+            overlay.next_seq = overlay.next_seq.saturating_add(1);
+            let seq = overlay.next_seq;
+            overlay
+                .day_messages
+                .entry(subscription_id.to_owned())
+                .or_default()
+                .insert(day_key.to_owned(), (seq, Some(day_state.clone())));
+            self.tx
+                .send(StateCommand::UpdateDayMessage {
+                    subscription_id: subscription_id.to_owned(),
+                    day_key: day_key.to_owned(),
+                    day_state: Box::new(day_state),
+                    reply: None,
+                })
+                .map_err(|_| BotLogicError::ActorClosed("state command receiver dropped".into()))?;
+        }
+        self.wake.notify_one();
+        Ok(())
+    }
+
+    /// Records `day_messages` removals synchronously in the in-memory publication overlay and
+    /// enqueues `StateCommand::RemoveDayMessages` for durable persistence on the main loop.
+    pub fn record_day_messages_removed(
+        &self,
+        subscription_id: &str,
+        day_keys: Vec<String>,
+        updated_at_utc: DateTime<Utc>,
+    ) -> BotResult<()> {
+        if day_keys.is_empty() {
+            return Ok(());
+        }
+        {
+            let mut overlay = self.live_overlay.write();
+            overlay.next_seq = overlay.next_seq.saturating_add(1);
+            let seq = overlay.next_seq;
+            let entry = overlay
+                .day_messages
+                .entry(subscription_id.to_owned())
+                .or_default();
+            for key in &day_keys {
+                entry.insert(key.clone(), (seq, None));
+            }
+            self.tx
+                .send(StateCommand::RemoveDayMessages {
+                    subscription_id: subscription_id.to_owned(),
+                    day_keys,
+                    updated_at_utc,
+                })
+                .map_err(|_| BotLogicError::ActorClosed("state command receiver dropped".into()))?;
+        }
+        self.wake.notify_one();
+        Ok(())
+    }
+
+    /// Records a `SubscriptionSyncPatch` synchronously in the in-memory publication overlay and
+    /// enqueues `StateCommand::PatchSubscriptionSync` for durable persistence on the main loop.
+    pub fn record_subscription_sync_patch(&self, patch: SubscriptionSyncPatch) -> BotResult<()> {
+        {
+            let mut overlay = self.live_overlay.write();
+            overlay.next_seq = overlay.next_seq.saturating_add(1);
+            let seq = overlay.next_seq;
+            overlay
+                .sync_patches
+                .insert(patch.subscription_id.clone(), (seq, patch.clone()));
+            self.tx
+                .send(StateCommand::PatchSubscriptionSync(Box::new(patch)))
+                .map_err(|_| BotLogicError::ActorClosed("state command receiver dropped".into()))?;
+        }
+        self.wake.notify_one();
+        Ok(())
+    }
+
+    /// Applies any not-yet-drained publication overlay mutations (`day_messages` and sync patches)
+    /// onto `sub` in place.
+    pub fn apply_live_publication_overlay(&self, sub: &mut ChannelSubscriptionState) {
+        let owner_rev = self.data_api_user_revision(sub.owner_user_id);
+        let overlay = self.live_overlay.read();
+        if let Some((_, patch)) = overlay.sync_patches.get(&sub.subscription_id) {
+            if crate::publication::flow::interactive_sync_target(sub) == patch.expected_target
+                && owner_rev == patch.expected_owner_revision
+            {
+                sub.group_key = patch.group_key.clone();
+                sub.group_label = patch.group_label.clone();
+                sub.last_confirmed_group_key = patch.last_confirmed_group_key.clone();
+                sub.last_confirmed_line_count = patch.last_confirmed_line_count;
+                sub.line_selection_needs_confirmation = patch.line_selection_needs_confirmation;
+                sub.selected_line_id = patch.selected_line_id.clone();
+                sub.last_outage_info_text = patch.last_outage_info_text.clone();
+                sub.last_outage_info_change_key = patch.last_outage_info_change_key.clone();
+                sub.updated_at_utc = patch.updated_at_utc;
+            }
+        }
+        if let Some(days) = overlay.day_messages.get(&sub.subscription_id) {
+            for (day_key, (_, state_opt)) in days {
+                match state_opt {
+                    Some(ds) => {
+                        sub.day_messages.insert(day_key.clone(), ds.clone());
+                    }
+                    None => {
+                        sub.day_messages.remove(day_key);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Returns the latest `ChannelSubscriptionState` for `subscription_id` with any not-yet-drained
+    /// publication overlay mutations (`day_messages` and sync patches) merged on top.
+    #[must_use]
+    pub fn latest_subscription_for_publish(
+        &self,
+        subscription_id: &str,
+    ) -> Option<ChannelSubscriptionState> {
+        let mut sub = self
+            .snapshot()
+            .subscriptions
+            .get(subscription_id)?
+            .clone();
+        self.apply_live_publication_overlay(&mut sub);
+        Some(sub)
     }
 
     /// Sends a command and awaits acknowledgment from the single-owner loop.
@@ -413,6 +593,7 @@ pub struct BotRuntimeState {
     quiet_hours: Arc<QuietHoursCache>,
     data_api_revisions: Arc<RwLock<HashMap<i64, i64>>>,
     bot_user_id: Arc<RwLock<Option<i64>>>,
+    live_overlay: Arc<RwLock<LivePublicationOverlay>>,
 }
 
 impl BotRuntimeState {
@@ -427,6 +608,8 @@ impl BotRuntimeState {
         let quiet_hours = Arc::new(QuietHoursCache::default());
         let data_api_revisions = Arc::new(RwLock::new(HashMap::new()));
         let bot_user_id = Arc::new(RwLock::new(None));
+        let publish_locks = Arc::new(RwLock::new(HashMap::new()));
+        let live_overlay = Arc::new(RwLock::new(LivePublicationOverlay::default()));
 
         let handle = StateHandle {
             tx: cmd_tx,
@@ -436,6 +619,8 @@ impl BotRuntimeState {
             quiet_hours: Arc::clone(&quiet_hours),
             data_api_revisions: Arc::clone(&data_api_revisions),
             bot_user_id: Arc::clone(&bot_user_id),
+            publish_locks,
+            live_overlay: Arc::clone(&live_overlay),
         };
 
         let runtime = Self {
@@ -467,6 +652,7 @@ impl BotRuntimeState {
             quiet_hours,
             data_api_revisions,
             bot_user_id,
+            live_overlay,
         };
 
         (runtime, handle)
@@ -542,6 +728,7 @@ impl BotRuntimeState {
         let mut save_requested = false;
         let mut mutated = false;
         let mut routing_mutated = false;
+        let overlay_watermark = self.live_overlay.read().next_seq;
 
         while let Ok(cmd) = self.cmd_rx.try_recv() {
             match cmd {
@@ -809,6 +996,9 @@ impl BotRuntimeState {
             self.publish_snapshot();
         } else if routing_mutated {
             self.publish_routing_snapshot();
+        }
+        if overlay_watermark > 0 {
+            self.live_overlay.write().prune_through(overlay_watermark);
         }
         save_requested
     }
