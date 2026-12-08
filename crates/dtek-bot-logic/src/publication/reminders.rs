@@ -32,7 +32,7 @@ struct CachedReminderEntry {
     target: String,
     reminder_minutes: i32,
     user_revision: i64,
-    schedule_change_epoch: u64,
+    scoped_epoch: (u64, u64, u64),
     fetched_at: std::time::Instant,
     occurrences: Vec<ScheduleReminderOccurrence>,
 }
@@ -175,7 +175,6 @@ pub async fn run_schedule_reminder_tick_with_cache(
     );
     let tick_started = std::time::Instant::now();
     let tz = config.time_zone();
-    let current_epoch = state.schedule_change_epoch();
     let max_lateness = Duration::seconds(ScheduleReminderPlanner::MAXIMUM_LATENESS_SECS);
     let approach_window = Duration::seconds(REMINDER_LIVE_APPROACH_WINDOW_SECS);
 
@@ -192,6 +191,25 @@ pub async fn run_schedule_reminder_tick_with_cache(
         let item_now_utc = now_utc
             + Duration::from_std(tick_started.elapsed()).unwrap_or_else(|_| Duration::zero());
 
+        let is_house = is_data_api_personal_address(local)
+            && local
+                .manual_group_key
+                .as_deref()
+                .is_none_or(|m| m.trim().is_empty());
+        let Some(source_id) = source_id_for_region(&local.region_id) else {
+            continue;
+        };
+        let binding_opt = if is_house {
+            bindings.get(&local.subscription_id)
+        } else {
+            None
+        };
+        let scoped_epoch = state.scoped_reminder_epoch(
+            source_id,
+            is_house,
+            binding_opt.and_then(|b| b.address_id.as_deref()),
+        );
+
         let mut approaching_due_window = false;
         let mut prev_occurrences_match: Option<bool> = None;
         if let Some(cached) = cache.entries.get(&local.subscription_id) {
@@ -204,7 +222,7 @@ pub async fn run_schedule_reminder_tick_with_cache(
                 && cached.target == target_fp
                 && cached.reminder_minutes == local.reminder_minutes
                 && cached.user_revision == user_revision
-                && cached.schedule_change_epoch == current_epoch
+                && cached.scoped_epoch == scoped_epoch
                 && cached.fetched_at.elapsed().as_secs() < REMINDER_CACHE_BACKSTOP_SECS
             {
                 continue;
@@ -214,17 +232,11 @@ pub async fn run_schedule_reminder_tick_with_cache(
             }
         }
 
-        let is_house = is_data_api_personal_address(local)
-            && local
-                .manual_group_key
-                .as_deref()
-                .is_none_or(|m| m.trim().is_empty());
-
         let mut house_key: Option<(i64, i64)> = None;
         let mut region_key: Option<&'static str> = None;
 
         if is_house {
-            let Some(binding) = bindings.get(&local.subscription_id) else {
+            let Some(binding) = binding_opt else {
                 continue;
             };
             if binding.bot_id != bot_id || binding.telegram_user_id != local.owner_user_id {
@@ -333,7 +345,7 @@ pub async fn run_schedule_reminder_tick_with_cache(
                 target: target_fp,
                 reminder_minutes: local.reminder_minutes,
                 user_revision,
-                schedule_change_epoch: current_epoch,
+                scoped_epoch,
                 fetched_at: std::time::Instant::now(),
                 occurrences: occurrences.clone(),
             },

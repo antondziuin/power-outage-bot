@@ -143,13 +143,24 @@ impl BotStateSqliteStore {
         }
         let init_set = Arc::clone(&self.initialized_databases);
         let path_for_load = path.clone();
-        let (loaded, migrated_from_legacy) = run_blocking(move || {
+        let (loaded, migrated_from_legacy, seeded_saved) = run_blocking(move || {
             ensure_database_ready_sync(&path_for_load, &init_set)?;
             let conn = open_rw_create(&path_for_load, 30_000, true)?;
             configure_standard_connection(&conn)?;
-            load_state_from_conn(&conn)
+            let (loaded, migrated) = load_state_from_conn(&conn)?;
+            let seeded = if let (Some(ref state), false) = (&loaded, migrated) {
+                snapshot_changes_for_save(state, None).ok().map(|p| p.next)
+            } else {
+                None
+            };
+            Ok((loaded, migrated, seeded))
         })
         .await?;
+
+        if let Some(saved) = seeded_saved {
+            let _save_guard = self.save_lock.lock().await;
+            self.saved_states.lock().insert(path.clone(), saved);
+        }
 
         if let (Some(state), true) = (&loaded, migrated_from_legacy) {
             self.save_state(&path, state, None).await?;
@@ -528,15 +539,15 @@ impl BotStateSqliteStore {
 
         let saved_opt = self.saved_states.lock().get(&path).cloned();
         let was_full = saved_opt.is_none();
-        let pending = snapshot_changes_for_save(state, saved_opt.as_ref())?;
-        let total_subs = pending.next.subscriptions.len();
-        let written_subs = pending.subscriptions.len();
-        let next_saved = pending.next.clone();
+        let state_owned = state.clone();
 
         let init_set = Arc::clone(&self.initialized_databases);
         let path_clone = path.clone();
 
         let result = run_blocking(move || {
+            let pending = snapshot_changes_for_save(&state_owned, saved_opt.as_ref())?;
+            let total_subs = pending.next.subscriptions.len();
+            let written_subs = pending.subscriptions.len();
             ensure_database_ready_sync(&path_clone, &init_set)?;
             let mut conn = open_rw_create(&path_clone, 30_000, true)?;
             configure_standard_connection(&conn)?;
@@ -603,12 +614,12 @@ impl BotStateSqliteStore {
             write_webapp_receipts(&tx, &pending.receipts)?;
 
             tx.commit()?;
-            Ok(saved_binding)
+            Ok((saved_binding, pending.next, total_subs, written_subs))
         })
         .await;
 
         match result {
-            Ok(saved_binding) => {
+            Ok((saved_binding, next_saved, total_subs, written_subs)) => {
                 self.saved_states.lock().insert(path, next_saved);
                 *self.last_stats.lock() = Some(BotStateSaveStatistics {
                     full: was_full,

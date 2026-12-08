@@ -34,7 +34,8 @@ pub fn normalize_db_path(database_path: &Path) -> StorageResult<PathBuf> {
 }
 
 /// Opens a SQLite connection with private cache (`SQLITE_OPEN_NO_MUTEX`, never `SHARED_CACHE`)
-/// for read/write+create operations.
+/// for read/write+create operations, applying WAL-safe per-connection performance pragmas
+/// (`synchronous=NORMAL`, `temp_store=MEMORY`, 16 MiB page cache, 64 MiB mmap).
 pub fn open_rw_create(
     path: &Path,
     busy_timeout_ms: u64,
@@ -45,9 +46,20 @@ pub fn open_rw_create(
         | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let conn = Connection::open_with_flags(path, flags)?;
     conn.busy_timeout(Duration::from_millis(busy_timeout_ms))?;
-    if foreign_keys {
-        conn.execute_batch("PRAGMA foreign_keys=ON;")?;
-    }
+    conn.set_prepared_statement_cache_capacity(128);
+    let pragmas = if foreign_keys {
+        "PRAGMA foreign_keys=ON;
+         PRAGMA synchronous=NORMAL;
+         PRAGMA temp_store=MEMORY;
+         PRAGMA cache_size=-16000;
+         PRAGMA mmap_size=67108864;"
+    } else {
+        "PRAGMA synchronous=NORMAL;
+         PRAGMA temp_store=MEMORY;
+         PRAGMA cache_size=-16000;
+         PRAGMA mmap_size=67108864;"
+    };
+    conn.execute_batch(pragmas)?;
     Ok(conn)
 }
 
@@ -60,9 +72,20 @@ pub fn open_rw_existing(
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let conn = Connection::open_with_flags(path, flags)?;
     conn.busy_timeout(Duration::from_millis(busy_timeout_ms))?;
-    if foreign_keys {
-        conn.execute_batch("PRAGMA foreign_keys=ON;")?;
-    }
+    conn.set_prepared_statement_cache_capacity(128);
+    let pragmas = if foreign_keys {
+        "PRAGMA foreign_keys=ON;
+         PRAGMA synchronous=NORMAL;
+         PRAGMA temp_store=MEMORY;
+         PRAGMA cache_size=-16000;
+         PRAGMA mmap_size=67108864;"
+    } else {
+        "PRAGMA synchronous=NORMAL;
+         PRAGMA temp_store=MEMORY;
+         PRAGMA cache_size=-16000;
+         PRAGMA mmap_size=67108864;"
+    };
+    conn.execute_batch(pragmas)?;
     Ok(conn)
 }
 
@@ -71,6 +94,12 @@ pub fn open_read_only(path: &Path, busy_timeout_ms: u64) -> StorageResult<Connec
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let conn = Connection::open_with_flags(path, flags)?;
     conn.busy_timeout(Duration::from_millis(busy_timeout_ms))?;
+    conn.set_prepared_statement_cache_capacity(128);
+    conn.execute_batch(
+        "PRAGMA temp_store=MEMORY;
+         PRAGMA cache_size=-16000;
+         PRAGMA mmap_size=67108864;",
+    )?;
     Ok(conn)
 }
 

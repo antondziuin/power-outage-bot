@@ -719,7 +719,7 @@ impl ScheduleDeliveryMetricsStore {
         let path = normalize_db_path(database_path)?;
         let key_ci = subscription_id.to_lowercase();
 
-        let Some((prev_sub_id, prev_recipient, prev_metric, update_clone, new_recipient)) = ({
+        let Some((prev_sub_id, prev_recipient, prev_metric, metric_snapshot, new_recipient)) = ({
             let mut mem = self.memory.lock();
             let Some(update) = mem.updates.get_mut(&obs.update_id) else {
                 return Ok(());
@@ -737,7 +737,13 @@ impl ScheduleDeliveryMetricsStore {
                 .get(&key_ci)
                 .map(|(_, r)| r.clone())
                 .unwrap_or_else(|| previous.clone());
-            Some((stored_id, previous, prev_metric, update.clone(), new_rec))
+            Some((
+                stored_id,
+                previous,
+                prev_metric,
+                build_metric_snapshot(update),
+                new_rec,
+            ))
         }) else {
             return Ok(());
         };
@@ -748,7 +754,7 @@ impl ScheduleDeliveryMetricsStore {
             let mut conn = open_rw_create(&path, 30_000, true)?;
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             save_recipient(&tx, &update_id, &sub_for_db, &new_recipient)?;
-            save_metric(&tx, &update_clone)?;
+            save_metric_snapshot(&tx, &metric_snapshot)?;
             tx.commit()?;
             Ok(())
         })
@@ -780,60 +786,65 @@ impl ScheduleDeliveryMetricsStore {
         let path = normalize_db_path(database_path)?;
         let key_ci = outcome.subscription_id.to_lowercase();
 
-        let (stored_id, prev_recipient, prev_metric, update_clone, new_recipient) =
-            {
-                let mut mem = self.memory.lock();
-                let Some(update) = mem.updates.get_mut(&obs.update_id) else {
-                    return Ok(());
-                };
-                let Some((stored_id, previous)) = update.recipients.get(&key_ci).cloned() else {
-                    return Ok(());
-                };
-                if is_final_recipient_status(&previous.status) {
-                    return Ok(());
-                }
-                let prev_metric = update.metric.clone();
-                let status = if outcome.superseded {
-                    "superseded"
-                } else if outcome.success {
-                    if outcome.published || previous.accepted_at_utc.is_some() {
-                        "delivered"
-                    } else {
-                        "unchanged"
-                    }
-                } else {
-                    "failed"
-                };
-
-                let mut progress = previous.progress.clone().unwrap_or_else(|| {
-                    ScheduleDeliveryRecipientProgress {
-                        has_complete_attempt_history: false,
-                        ..ScheduleDeliveryRecipientProgress::default()
-                    }
-                });
-                progress.reason_code = if matches!(status, "delivered" | "unchanged") {
-                    status.to_owned()
-                } else if !matches!(progress.reason_code.as_str(), "queued" | "publishing") {
-                    progress.reason_code
-                } else {
-                    status.to_owned()
-                };
-                if status != "failed" {
-                    progress.retry_not_before_utc = None;
-                }
-                progress.last_decision_at_utc = Some(outcome.completed_at_utc);
-
-                let new_rec = Recipient {
-                    status: status.to_owned(),
-                    progress: Some(progress),
-                    ..previous.clone()
-                };
-                update
-                    .recipients
-                    .insert(key_ci.clone(), (stored_id.clone(), new_rec.clone()));
-                recalculate(update, outcome.completed_at_utc);
-                (stored_id, previous, prev_metric, update.clone(), new_rec)
+        let (stored_id, prev_recipient, prev_metric, metric_snapshot, new_recipient) = {
+            let mut mem = self.memory.lock();
+            let Some(update) = mem.updates.get_mut(&obs.update_id) else {
+                return Ok(());
             };
+            let Some((stored_id, previous)) = update.recipients.get(&key_ci).cloned() else {
+                return Ok(());
+            };
+            if is_final_recipient_status(&previous.status) {
+                return Ok(());
+            }
+            let prev_metric = update.metric.clone();
+            let status = if outcome.superseded {
+                "superseded"
+            } else if outcome.success {
+                if outcome.published || previous.accepted_at_utc.is_some() {
+                    "delivered"
+                } else {
+                    "unchanged"
+                }
+            } else {
+                "failed"
+            };
+
+            let mut progress = previous.progress.clone().unwrap_or_else(|| {
+                ScheduleDeliveryRecipientProgress {
+                    has_complete_attempt_history: false,
+                    ..ScheduleDeliveryRecipientProgress::default()
+                }
+            });
+            progress.reason_code = if matches!(status, "delivered" | "unchanged") {
+                status.to_owned()
+            } else if !matches!(progress.reason_code.as_str(), "queued" | "publishing") {
+                progress.reason_code
+            } else {
+                status.to_owned()
+            };
+            if status != "failed" {
+                progress.retry_not_before_utc = None;
+            }
+            progress.last_decision_at_utc = Some(outcome.completed_at_utc);
+
+            let new_rec = Recipient {
+                status: status.to_owned(),
+                progress: Some(progress),
+                ..previous.clone()
+            };
+            update
+                .recipients
+                .insert(key_ci.clone(), (stored_id.clone(), new_rec.clone()));
+            recalculate(update, outcome.completed_at_utc);
+            (
+                stored_id,
+                previous,
+                prev_metric,
+                build_metric_snapshot(update),
+                new_rec,
+            )
+        };
 
         let update_id = obs.update_id.clone();
         let sub_for_db = stored_id.clone();
@@ -841,7 +852,7 @@ impl ScheduleDeliveryMetricsStore {
             let mut conn = open_rw_create(&path, 30_000, true)?;
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             save_recipient(&tx, &update_id, &sub_for_db, &new_recipient)?;
-            save_metric(&tx, &update_clone)?;
+            save_metric_snapshot(&tx, &metric_snapshot)?;
             tx.commit()?;
             Ok(())
         })
@@ -1212,7 +1223,7 @@ impl ScheduleDeliveryMetricsStore {
         let path = normalize_db_path(database_path)?;
         let key_ci = subscription_id.to_lowercase();
 
-        let (stored_id, prev_rec, prev_metric, update_clone, new_rec) = {
+        let (stored_id, prev_rec, prev_metric, metric_snapshot, new_rec) = {
             let mut mem = self.memory.lock();
             let Some(update) = mem.updates.get_mut(&obs.update_id) else {
                 return Ok(());
@@ -1273,7 +1284,13 @@ impl ScheduleDeliveryMetricsStore {
             update
                 .recipients
                 .insert(key_ci.clone(), (stored_id.clone(), next_rec.clone()));
-            (stored_id, previous, prev_metric, update.clone(), next_rec)
+            (
+                stored_id,
+                previous,
+                prev_metric,
+                build_metric_snapshot(update),
+                next_rec,
+            )
         };
 
         let update_id = obs.update_id.clone();
@@ -1282,7 +1299,7 @@ impl ScheduleDeliveryMetricsStore {
             let mut conn = open_rw_create(&path, 30_000, true)?;
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             save_recipient(&tx, &update_id, &sub_for_db, &new_rec)?;
-            save_metric(&tx, &update_clone)?;
+            save_metric_snapshot(&tx, &metric_snapshot)?;
             tx.commit()?;
             Ok(())
         })
@@ -1771,11 +1788,23 @@ fn save_baseline(tx: &Transaction<'_>, source_key: &str, value: &Baseline) -> St
     Ok(())
 }
 
-fn save_metric(tx: &Transaction<'_>, update: &UpdateEntry) -> StorageResult<()> {
+fn build_metric_snapshot(update: &UpdateEntry) -> ScheduleDeliveryMetric {
     let mut snapshot = update.metric.clone();
     snapshot.stage_milliseconds = update.stages.clone();
     snapshot.worst_queue_wait_milliseconds = worst_queue_wait(update);
-    let json = serde_json::to_string(&ScheduleDeliveryMetricWire::from(&snapshot))?;
+    snapshot
+}
+
+fn save_metric(tx: &Transaction<'_>, update: &UpdateEntry) -> StorageResult<()> {
+    let snapshot = build_metric_snapshot(update);
+    save_metric_snapshot(tx, &snapshot)
+}
+
+fn save_metric_snapshot(
+    tx: &Transaction<'_>,
+    snapshot: &ScheduleDeliveryMetric,
+) -> StorageResult<()> {
+    let json = serde_json::to_string(&ScheduleDeliveryMetricWire::from(snapshot))?;
     let detected_str = format_dotnet_offset_o(snapshot.detected_at_utc);
     tx.execute(
         "INSERT INTO schedule_delivery_updates VALUES(?1,?2,?3,?4)

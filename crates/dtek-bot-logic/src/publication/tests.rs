@@ -3037,8 +3037,27 @@ async fn reminder_loop_cache_skips_idle_polls_and_refreshes_on_epoch_and_due_win
         "idle reminder tick far from due window must not hit Data API"
     );
 
-    // 3. ChangeFeed bumps schedule_change_epoch: next tick MUST re-fetch immediately!
-    handle.bump_schedule_change_epoch();
+    // 2b. Unrelated region/address bumps MUST NOT invalidate dtek-kyiv's reminder cache!
+    handle.bump_region_change_epoch("dtek-dnipro");
+    handle.bump_address_change_epoch("addr-unrelated");
+    let _ = run_schedule_reminder_tick_with_cache(
+        &ports,
+        &handle,
+        &cfg,
+        &cooldowns,
+        &mut cache,
+        t_early + Duration::seconds(20),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        harness.data_api.get_region_calls.lock().len(),
+        calls_after_1,
+        "unrelated region/address change events must not invalidate other reminder caches"
+    );
+
+    // 3. ChangeFeed bumps dtek-kyiv region epoch: next tick MUST re-fetch immediately!
+    handle.bump_region_change_epoch("dtek-kyiv");
     let _ = run_schedule_reminder_tick_with_cache(
         &ports,
         &handle,
@@ -3053,7 +3072,7 @@ async fn reminder_loop_cache_skips_idle_polls_and_refreshes_on_epoch_and_due_win
     assert_eq!(
         calls_after_epoch,
         calls_after_1 + 1,
-        "bumping schedule_change_epoch must immediately trigger a fresh reminder fetch"
+        "bumping matching region epoch must immediately trigger a fresh reminder fetch"
     );
 
     // 4. At due_at_utc (10:45:05 UTC) without any epoch bump: MUST bypass cache, fetch fresh

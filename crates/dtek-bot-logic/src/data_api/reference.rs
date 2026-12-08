@@ -473,12 +473,16 @@ async fn observe_reference_address_inner(
     let confirmed_key = (owner_user_id, binding.user_subscription_id);
 
     // Skip redundant SQLite clear writes when this address was already confirmed healthy
-    // during this process lifetime and remains healthy.
+    // during this process lifetime (either via the owner sweep or via ScheduledSync) and remains healthy.
     if !recorded_unconfirmed {
-        if let Some(cache) = known_confirmed.as_deref() {
-            if cache.contains(&confirmed_key) {
-                return Ok(ReferenceNoticeObservationOutcome::Cleared);
-            }
+        let already_confirmed = known_confirmed
+            .as_deref()
+            .is_some_and(|cache| cache.contains(&confirmed_key))
+            || state.is_some_and(|handle| {
+                handle.is_reference_address_confirmed(confirmed_key.0, confirmed_key.1)
+            });
+        if already_confirmed {
+            return Ok(ReferenceNoticeObservationOutcome::Cleared);
         }
     }
 
@@ -514,6 +518,13 @@ async fn observe_reference_address_inner(
         } else {
             cache.insert(confirmed_key);
         }
+    }
+    if let Some(handle) = state {
+        handle.set_reference_address_confirmed(
+            confirmed_key.0,
+            confirmed_key.1,
+            !recorded_unconfirmed,
+        );
     }
 
     Ok(if recorded_unconfirmed {

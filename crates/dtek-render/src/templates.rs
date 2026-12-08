@@ -15,6 +15,33 @@ pub struct ScheduleImageTemplatePreset {
     pub html: String,
 }
 
+static PRESET_IDENTITIES: LazyLock<std::collections::HashMap<&'static str, String>> =
+    LazyLock::new(|| {
+        ALL_PRESETS
+            .iter()
+            .map(|preset| {
+                let content = format!("{}:{}", preset.id, preset.html);
+                (
+                    preset.id.as_str(),
+                    hex::encode(Sha256::digest(content.as_bytes())),
+                )
+            })
+            .collect()
+    });
+
+static PRESET_LAYOUTS: LazyLock<std::collections::HashMap<&'static str, &'static str>> =
+    LazyLock::new(|| {
+        ALL_PRESETS
+            .iter()
+            .map(|preset| {
+                (
+                    preset.id.as_str(),
+                    ScheduleHtmlTemplateValidator::get_layout(&preset.html),
+                )
+            })
+            .collect()
+    });
+
 /// Identities and structural validation for user-supplied and built-in HTML image templates.
 /// Mirrors `Shared/ScheduleImageTemplate.cs`.
 pub struct ScheduleImageTemplates;
@@ -55,11 +82,10 @@ impl ScheduleImageTemplates {
 
     pub fn get_identity(id: Option<&str>, html: Option<&str>) -> Result<String> {
         let normalized = Self::normalize_id(id);
-        let content = if let Some(preset_html) =
-            ScheduleImageTemplatePresets::try_get_html(Some(normalized))
-        {
-            format!("{normalized}:{preset_html}")
-        } else if normalized == "custom" {
+        if let Some(cached) = PRESET_IDENTITIES.get(normalized) {
+            return Ok(cached.clone());
+        }
+        let content = if normalized == "custom" {
             let valid = Self::validate_and_normalize_custom_html(html.unwrap_or(""))?;
             format!("{normalized}:{valid}")
         } else {
@@ -70,8 +96,8 @@ impl ScheduleImageTemplates {
 
     pub fn resolve_layout(id: Option<&str>, html: Option<&str>) -> Result<&'static str> {
         let normalized = Self::normalize_id(id);
-        if let Some(preset_html) = ScheduleImageTemplatePresets::try_get_html(Some(normalized)) {
-            return Ok(ScheduleHtmlTemplateValidator::get_layout(preset_html));
+        if let Some(&layout) = PRESET_LAYOUTS.get(normalized) {
+            return Ok(layout);
         }
         if normalized == "custom" {
             let _ = Self::validate_and_normalize_custom_html(html.unwrap_or(""))?;

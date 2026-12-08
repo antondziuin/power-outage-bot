@@ -214,6 +214,13 @@ impl LivePublicationOverlay {
     }
 }
 
+#[derive(Default)]
+struct ScopedChangeEpochs {
+    by_region: HashMap<String, u64>,
+    by_address: HashMap<String, u64>,
+    any_address: u64,
+}
+
 /// Cloneable handle given to background loops for lock-free snapshot reads and state mutation posts.
 #[derive(Clone)]
 pub struct StateHandle {
@@ -227,6 +234,8 @@ pub struct StateHandle {
     publish_locks: Arc<RwLock<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     live_overlay: Arc<RwLock<LivePublicationOverlay>>,
     schedule_change_epoch: Arc<AtomicU64>,
+    scoped_change_epochs: Arc<RwLock<ScopedChangeEpochs>>,
+    confirmed_reference_addresses: Arc<parking_lot::Mutex<HashSet<(i64, i64)>>>,
 }
 
 impl StateHandle {
@@ -242,16 +251,92 @@ impl StateHandle {
         Arc::clone(&self.routing_snapshots.borrow())
     }
 
-    /// Returns the monotonic epoch incremented whenever a regional or personal schedule change
-    /// hint arrives from Data API `ChangeFeed` or regular sync updates a subscription.
+    /// Returns the monotonic global epoch incremented on full change-feed resets or explicit
+    /// global invalidations.
     #[must_use]
     pub fn schedule_change_epoch(&self) -> u64 {
         self.schedule_change_epoch.load(Ordering::Acquire)
     }
 
-    /// Signals background caches (such as reminder planners) that upstream schedule data changed.
+    /// Signals background caches globally that upstream schedule data changed.
     pub fn bump_schedule_change_epoch(&self) -> u64 {
         self.schedule_change_epoch.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// Signals that a specific region (`source_id`) changed without invalidating other regions.
+    pub fn bump_region_change_epoch(&self, source_id: &str) -> u64 {
+        let key = source_id.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return self.bump_schedule_change_epoch();
+        }
+        let mut guard = self.scoped_change_epochs.write();
+        let entry = guard.by_region.entry(key).or_insert(0);
+        *entry = entry.saturating_add(1);
+        *entry
+    }
+
+    /// Signals that a specific house (`address_id`) changed without invalidating unrelated houses.
+    pub fn bump_address_change_epoch(&self, address_id: &str) -> u64 {
+        let key = address_id.trim().to_string();
+        if key.is_empty() {
+            return self.bump_schedule_change_epoch();
+        }
+        let mut guard = self.scoped_change_epochs.write();
+        guard.any_address = guard.any_address.saturating_add(1);
+        let entry = guard.by_address.entry(key).or_insert(0);
+        *entry = entry.saturating_add(1);
+        *entry
+    }
+
+    /// Returns the composite change epoch `(global, region_epoch, address_epoch)` for a reminder
+    /// subscription so unrelated address/region events never invalidate its cache.
+    #[must_use]
+    pub fn scoped_reminder_epoch(
+        &self,
+        source_id: &str,
+        is_house: bool,
+        address_id: Option<&str>,
+    ) -> (u64, u64, u64) {
+        let global = self.schedule_change_epoch();
+        let region_key = source_id.trim().to_ascii_lowercase();
+        let guard = self.scoped_change_epochs.read();
+        let region_epoch = guard.by_region.get(&region_key).copied().unwrap_or(0);
+        let address_epoch = if !is_house {
+            0
+        } else if let Some(aid) = address_id.map(str::trim).filter(|s| !s.is_empty()) {
+            guard.by_address.get(aid).copied().unwrap_or(0)
+        } else {
+            guard.any_address
+        };
+        (global, region_epoch, address_epoch)
+    }
+
+    /// Returns `true` if `(owner_user_id, user_subscription_id)` was already observed as healthy
+    /// and cleared in SQLite during this process lifetime.
+    #[must_use]
+    pub fn is_reference_address_confirmed(
+        &self,
+        owner_user_id: i64,
+        user_subscription_id: i64,
+    ) -> bool {
+        self.confirmed_reference_addresses
+            .lock()
+            .contains(&(owner_user_id, user_subscription_id))
+    }
+
+    /// Updates the in-memory confirmed-healthy cache for `(owner_user_id, user_subscription_id)`.
+    pub fn set_reference_address_confirmed(
+        &self,
+        owner_user_id: i64,
+        user_subscription_id: i64,
+        confirmed: bool,
+    ) {
+        let mut guard = self.confirmed_reference_addresses.lock();
+        if confirmed {
+            guard.insert((owner_user_id, user_subscription_id));
+        } else {
+            guard.remove(&(owner_user_id, user_subscription_id));
+        }
     }
 
     /// Returns a lock-free snapshot of local Data API routing metadata (checkpoint, bindings,
@@ -653,6 +738,8 @@ impl BotRuntimeState {
             publish_locks,
             live_overlay: Arc::clone(&live_overlay),
             schedule_change_epoch: Arc::new(AtomicU64::new(1)),
+            scoped_change_epochs: Arc::new(RwLock::new(ScopedChangeEpochs::default())),
+            confirmed_reference_addresses: Arc::new(parking_lot::Mutex::new(HashSet::new())),
         };
 
         let runtime = Self {

@@ -797,7 +797,7 @@ impl BotEngine {
                                 if let Some(api) = ports.data_api.as_deref() {
                                     api.invalidate_region_cache(&source_id);
                                 }
-                                state.bump_schedule_change_epoch();
+                                state.bump_region_change_epoch(&source_id);
                                 let now_utc = Utc::now();
                                 let prep = regional.lock().await.prepare_regional_change_hint(
                                     &state,
@@ -845,7 +845,7 @@ impl BotEngine {
                                 if let Some(api) = ports.data_api.as_deref() {
                                     api.invalidate_subscription_cache_by_address(&address_id);
                                 }
-                                state.bump_schedule_change_epoch();
+                                state.bump_address_change_epoch(&address_id);
                                 publication::publish_address_house_change_hint_unlocked(
                                     &house,
                                     &cooldowns,
@@ -878,7 +878,7 @@ impl BotEngine {
                                 if let Some(api) = ports.data_api.as_deref() {
                                     api.invalidate_subscription_cache_by_address(&address_id);
                                 }
-                                state.bump_schedule_change_epoch();
+                                state.bump_address_change_epoch(&address_id);
                                 let (completed, confirmed) =
                                     publication::collect_address_change_hint_report(
                                         &cooldowns,

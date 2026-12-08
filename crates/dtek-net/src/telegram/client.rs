@@ -1600,23 +1600,54 @@ impl TelegramApiClient {
         lane: SendLane,
         cancel: CancellationToken,
     ) -> Result<TelegramApiResult, TelegramCanceled> {
-        let initial_bytes = if request.caption.is_empty() {
-            Vec::new()
-        } else {
-            request.image_bytes.clone()
-        };
-        let (first_bytes, retry_bytes) = if request.caption.is_empty() {
-            (request.image_bytes, Vec::new())
-        } else {
-            (initial_bytes, request.image_bytes)
-        };
+        let cache_key = PhotoFileIdCache::cache_key(bot_token, &request.image_bytes);
+        let cached_id = self.photo_cache.get(&cache_key);
 
+        let mut result = self
+            .edit_photo_core(
+                bot_token,
+                &request,
+                cached_id.as_deref(),
+                lane,
+                cancel.clone(),
+            )
+            .await?;
+
+        if let Some(ref file_id) = cached_id {
+            if PhotoFileIdCache::is_invalid_photo_file_id(&result) {
+                self.photo_cache.remove_if_matches(&cache_key, file_id);
+                result = self
+                    .edit_photo_core(bot_token, &request, None, lane, cancel)
+                    .await?;
+            }
+        }
+
+        if result.success && result.message_id.is_some_and(|id| id > 0) {
+            self.photo_cache
+                .cache_from_response(&cache_key, result.response_body.as_deref());
+        }
+        Ok(result)
+    }
+
+    async fn edit_photo_core(
+        &self,
+        bot_token: &str,
+        request: &EditPhotoRequest<'_>,
+        file_id: Option<&str>,
+        lane: SendLane,
+        cancel: CancellationToken,
+    ) -> Result<TelegramApiResult, TelegramCanceled> {
         let form = match build_edit_photo_form(
             request.chat_id,
             request.message_id,
             request.caption,
             request.file_name,
-            first_bytes,
+            if file_id.is_some() {
+                None
+            } else {
+                Some(request.image_bytes.as_slice())
+            },
+            file_id,
             false,
         ) {
             Ok(f) => f,
@@ -1658,7 +1689,12 @@ impl TelegramApiClient {
                 request.message_id,
                 request.caption,
                 request.file_name,
-                retry_bytes,
+                if file_id.is_some() {
+                    None
+                } else {
+                    Some(request.image_bytes.as_slice())
+                },
+                file_id,
                 true,
             ) {
                 Ok(f) => f,
@@ -2856,20 +2892,22 @@ fn build_edit_photo_form(
     message_id: i32,
     caption: &str,
     file_name: &str,
-    image_bytes: Vec<u8>,
+    image_bytes: Option<&[u8]>,
+    file_id: Option<&str>,
     plain_fallback: bool,
 ) -> Result<Form, String> {
+    let media_ref = file_id.unwrap_or("attach://photo");
     let media = if plain_fallback {
         json!({
             "type": "photo",
-            "media": "attach://photo",
+            "media": media_ref,
             "caption": html_to_plain_text(caption)
         })
         .to_string()
     } else {
         json!({
             "type": "photo",
-            "media": "attach://photo",
+            "media": media_ref,
             "caption": caption,
             "parse_mode": "HTML"
         })
@@ -2878,15 +2916,19 @@ fn build_edit_photo_form(
     let media_part = Part::text(media)
         .mime_str("application/json")
         .map_err(|err| err.to_string())?;
-    let photo_part = Part::bytes(image_bytes)
-        .file_name(file_name.to_owned())
-        .mime_str("image/png")
-        .map_err(|err| err.to_string())?;
-    Ok(Form::new()
+    let mut form = Form::new()
         .text("chat_id", chat_id.to_owned())
         .text("message_id", message_id.to_string())
-        .part("media", media_part)
-        .part("photo", photo_part))
+        .part("media", media_part);
+    if file_id.is_none() {
+        let bytes = image_bytes.unwrap_or_default().to_vec();
+        let photo_part = Part::bytes(bytes)
+            .file_name(file_name.to_owned())
+            .mime_str("image/png")
+            .map_err(|err| err.to_string())?;
+        form = form.part("photo", photo_part);
+    }
+    Ok(form)
 }
 
 fn is_telegram_ok(body: &str) -> bool {
