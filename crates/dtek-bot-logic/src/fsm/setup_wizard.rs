@@ -3395,6 +3395,19 @@ pub async fn finalize_subscription(
         return Ok(false);
     }
 
+    if is_community_forum_chat(ports, config, &channel_chat_id).await? {
+        let _ = send_private_text_safe(
+            state,
+            ports,
+            config,
+            session.chat_id,
+            "Група спільноти бота призначена лише для обговорень та оновлень — підключати сюди публікацію графіків заборонено.",
+            false,
+        )
+        .await?;
+        return Ok(false);
+    }
+
     // Channels and groups alike: only an admin may bind a chat; private chat must match session owner.
     let chat_kind = validation
         .chat_type
@@ -4103,6 +4116,26 @@ fn reset_group_only_setup_region(state: &Rc<RefCell<BotRuntimeState>>, user_id: 
 
 /// Handles a `/link <code>` or bare 6–10 digit code posted inside a channel or group
 /// (`HostedService.cs:5698-5796`).
+async fn is_community_forum_chat(
+    ports: &BotPorts,
+    config: &BotRuntimeConfig,
+    chat_id: &str,
+) -> BotResult<bool> {
+    let target = chat_id.trim();
+    if target.is_empty() {
+        return Ok(false);
+    }
+    let db_path = config.state_db_path();
+    let Some(forum) = ports
+        .ops_store
+        .load_community_forum_config(&db_path)
+        .await?
+    else {
+        return Ok(false);
+    };
+    Ok(forum.chat_id.trim().eq_ignore_ascii_case(target))
+}
+
 pub async fn handle_channel_link_code(
     state: &Rc<RefCell<BotRuntimeState>>,
     ports: &BotPorts,
@@ -4127,6 +4160,10 @@ pub async fn handle_channel_link_code(
     let Some(posted_code) = try_extract_channel_link_code(message.text.as_deref()) else {
         return Ok(false);
     };
+
+    if is_community_forum_chat(ports, config, &chat.id.to_string()).await? {
+        return Ok(true);
+    }
 
     let matched_session = {
         let s = state.borrow();

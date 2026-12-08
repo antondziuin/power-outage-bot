@@ -2841,3 +2841,160 @@ fn is_setup_street_missing_allows_group_only_finalization_with_data_api_enabled(
         &no_street_from_catalog
     ));
 }
+
+#[tokio::test]
+async fn community_forum_group_cannot_be_bound_via_link_or_forward() -> TestResult {
+    use crate::fsm::setup_wizard::{finalize_subscription, handle_channel_link_code};
+    use crate::ports::CommunityForumConfig;
+
+    let (state, harness, ports, config) = make_harness();
+    let community_chat_id = -100_999_888_777_i64;
+    let uid = 5050_i64;
+
+    *harness.ops_store.community_forum_config.lock() = Some(CommunityForumConfig {
+        chat_id: community_chat_id.to_string(),
+        chat_title: Some("DTEK Community".to_string()),
+        updates_thread_id: 3,
+        problems_thread_id: 4,
+        suggestions_thread_id: 5,
+        chat_thread_id: 6,
+        configured_by_user_id: uid,
+        updated_at_utc: Utc::now(),
+    });
+
+    // Even if the user is a supergroup administrator, binding the community forum group must be blocked.
+    let community_chat_info = TelegramChatInfo {
+        success: true,
+        chat_id: Some(community_chat_id.to_string()),
+        title: Some("DTEK Community".to_string()),
+        chat_type: Some("supergroup".to_string()),
+        username: Some("dtek_community_test".to_string()),
+        is_forum: Some(true),
+        error_text: None,
+        status_code: Some(200),
+    };
+    harness
+        .telegram
+        .chats
+        .lock()
+        .insert(community_chat_id.to_string(), community_chat_info.clone());
+    harness
+        .telegram
+        .chats
+        .lock()
+        .insert("@dtek_community_test".to_string(), community_chat_info);
+    harness.telegram.chat_members.lock().insert(
+        (community_chat_id.to_string(), uid),
+        TelegramChatMemberInfo {
+            success: true,
+            status: Some("administrator".to_string()),
+            can_manage_topics: Some(true),
+            can_pin_messages: Some(true),
+            error_text: None,
+            status_code: Some(200),
+        },
+    );
+    harness.telegram.chat_members.lock().insert(
+        (
+            community_chat_id.to_string(),
+            harness
+                .telegram
+                .bot_user_id
+                .load(std::sync::atomic::Ordering::SeqCst),
+        ),
+        TelegramChatMemberInfo {
+            success: true,
+            status: Some("administrator".to_string()),
+            can_manage_topics: Some(true),
+            can_pin_messages: Some(true),
+            error_text: None,
+            status_code: Some(200),
+        },
+    );
+
+    state.borrow_mut().persistent.setup_sessions.insert(
+        uid.to_string(),
+        SetupSessionState {
+            user_id: uid,
+            chat_id: uid,
+            step: SetupStep::AwaitChannel,
+            region_id: Some("kyiv".to_string()),
+            group_only_setup: true,
+            setup_manual_group_key: "GPV1.1".to_string(),
+            channel_link_code: "987654".to_string(),
+            updated_at_utc: Utc::now(),
+            ..SetupSessionState::default()
+        },
+    );
+
+    // 1. Posting `/link 987654` in a topic of the community forum group is silently ignored.
+    let link_msg = TelegramMessageDto {
+        message_id: 77,
+        message_thread_id: Some(6),
+        from: Some(TelegramUserDto {
+            id: uid,
+            ..TelegramUserDto::default()
+        }),
+        chat: Some(TelegramChatDto {
+            id: community_chat_id,
+            chat_type: Some("supergroup".to_string()),
+            title: Some("DTEK Community".to_string()),
+            is_forum: Some(true),
+            ..TelegramChatDto::default()
+        }),
+        text: Some("/link 987654".to_string()),
+        ..TelegramMessageDto::default()
+    };
+    let handled = handle_channel_link_code(&state, &ports, &config, &link_msg).await?;
+    assert!(handled);
+    assert!(state.borrow().persistent.subscriptions.is_empty());
+    assert!(
+        harness.telegram.recorded_calls().is_empty(),
+        "community group /link must not send any confirmation or binding message"
+    );
+
+    // 2. Direct finalization against the community forum group is also rejected even for a group admin.
+    let direct_msg = TelegramMessageDto {
+        message_id: 78,
+        from: Some(TelegramUserDto {
+            id: uid,
+            ..TelegramUserDto::default()
+        }),
+        chat: Some(TelegramChatDto {
+            id: uid,
+            chat_type: Some("private".to_string()),
+            ..TelegramChatDto::default()
+        }),
+        forward_from_chat: Some(TelegramChatDto {
+            id: community_chat_id,
+            chat_type: Some("supergroup".to_string()),
+            title: Some("DTEK Community".to_string()),
+            is_forum: Some(true),
+            ..TelegramChatDto::default()
+        }),
+        ..TelegramMessageDto::default()
+    };
+    let saved = finalize_subscription(
+        &state,
+        &ports,
+        &config,
+        uid,
+        &direct_msg,
+        true,
+        false,
+        None,
+    )
+    .await?;
+    assert!(!saved);
+    assert!(state.borrow().persistent.subscriptions.is_empty());
+    let calls = harness.telegram.recorded_calls();
+    assert!(
+        calls.iter().any(|c| matches!(
+            c,
+            RecordedTelegramCall::SendText { text, .. }
+                if text.contains("Група спільноти бота призначена лише для обговорень та оновлень")
+        )),
+        "expected community forum refusal message, got: {calls:?}"
+    );
+    Ok(())
+}
