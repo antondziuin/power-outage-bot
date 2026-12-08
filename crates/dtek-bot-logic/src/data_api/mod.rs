@@ -44,8 +44,9 @@ pub use readiness::{
 pub use reference::{
     build_reference_schedule_notice_text, deliver_reference_schedule_notices,
     has_reference_group_schedule, line_selection_became_ambiguous, observe_reference_address,
-    refresh_reference_schedule_notices, selected_line_missing, usable_reference_schedule,
-    ReferenceNoticeDeliverySummary, ReferenceNoticeObservationOutcome,
+    refresh_reference_schedule_notices, refresh_reference_schedule_notices_with_cache,
+    selected_line_missing, usable_reference_schedule, ReferenceNoticeDeliverySummary,
+    ReferenceNoticeObservationOutcome, ReferenceNoticeScanCache,
 };
 pub use routing::{
     canonical_bootstrap_api_url, canonical_data_api_url, data_api_address_matches,

@@ -42,6 +42,16 @@ pub enum ReferenceNoticeObservationOutcome {
     RecordedUnconfirmed,
 }
 
+/// Cross-sweep in-memory cache for [`refresh_reference_schedule_notices_with_cache`] that avoids
+/// redundant `get_bootstrap()` HTTP fetches and redundant SQLite clear writes for addresses that
+/// were already confirmed healthy during this process lifetime.
+#[derive(Debug, Default)]
+pub struct ReferenceNoticeScanCache {
+    bootstrap_owners_bot_id: Option<i64>,
+    bootstrap_owners: Vec<i64>,
+    known_confirmed: HashSet<(i64, i64)>,
+}
+
 /// Summary counters for one [`deliver_reference_schedule_notices`] pass.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ReferenceNoticeDeliverySummary {
@@ -290,6 +300,38 @@ pub async fn observe_reference_address(
     state: Option<&StateHandle>,
     now_utc: DateTime<Utc>,
 ) -> BotResult<ReferenceNoticeObservationOutcome> {
+    observe_reference_address_inner(
+        db_path,
+        config,
+        bot_id,
+        owner_user_id,
+        personal,
+        local,
+        region,
+        ports,
+        state,
+        None,
+        None,
+        now_utc,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn observe_reference_address_inner(
+    db_path: &Path,
+    config: &BotRuntimeConfig,
+    bot_id: i64,
+    owner_user_id: i64,
+    personal: &DtekDataApiSubscription,
+    local: Option<&ChannelSubscriptionState>,
+    region: Option<&DtekDataApiRegionSchedule>,
+    ports: &BotPorts,
+    state: Option<&StateHandle>,
+    owner_subs: Option<&[&ChannelSubscriptionState]>,
+    known_confirmed: Option<&mut HashSet<(i64, i64)>>,
+    now_utc: DateTime<Utc>,
+) -> BotResult<ReferenceNoticeObservationOutcome> {
     if !config.bot.enabled
         || !config.data_api.enabled
         || config.data_api.base_url.trim().is_empty()
@@ -302,9 +344,37 @@ pub async fn observe_reference_address(
 
     // One owner's address may have several publications with different selected lines.
     // A healthy sibling must not cancel a missing-line notice for another selection.
-    let snapshot_guard = state.map(StateHandle::snapshot);
+    let snapshot_guard = if owner_subs.is_none() {
+        state.map(StateHandle::snapshot)
+    } else {
+        None
+    };
+
     let mut newly_ambiguous: Vec<ChannelSubscriptionState> = Vec::new();
-    if let (Some(snap), Some(handle)) = (snapshot_guard.as_ref(), state) {
+    let mut sibling_missing_line: Option<&ChannelSubscriptionState> = None;
+
+    if let Some(subs) = owner_subs {
+        for &candidate in subs {
+            if !candidate.is_all_groups_subscription
+                && candidate
+                    .manual_group_key
+                    .as_deref()
+                    .is_none_or(|m| m.trim().is_empty())
+                && data_api_address_matches(candidate, personal)
+            {
+                if !candidate.line_selection_needs_confirmation
+                    && line_selection_became_ambiguous(personal, candidate, now_utc)
+                {
+                    newly_ambiguous.push(candidate.clone());
+                }
+                if sibling_missing_line.is_none()
+                    && selected_line_missing(personal, Some(&candidate.selected_line_id))
+                {
+                    sibling_missing_line = Some(candidate);
+                }
+            }
+        }
+    } else if let Some(snap) = snapshot_guard.as_ref() {
         for candidate in snap.subscriptions.values() {
             if candidate.owner_user_id == owner_user_id
                 && !candidate.is_all_groups_subscription
@@ -313,43 +383,43 @@ pub async fn observe_reference_address(
                     .as_deref()
                     .is_none_or(|m| m.trim().is_empty())
                 && data_api_address_matches(candidate, personal)
-                && !candidate.line_selection_needs_confirmation
-                && line_selection_became_ambiguous(personal, candidate, now_utc)
             {
-                newly_ambiguous.push(candidate.clone());
+                if !candidate.line_selection_needs_confirmation
+                    && line_selection_became_ambiguous(personal, candidate, now_utc)
+                {
+                    newly_ambiguous.push(candidate.clone());
+                }
+                if sibling_missing_line.is_none()
+                    && selected_line_missing(personal, Some(&candidate.selected_line_id))
+                {
+                    sibling_missing_line = Some(candidate);
+                }
             }
         }
-        let owner_rev = handle.data_api_user_revision(owner_user_id);
-        for candidate in &newly_ambiguous {
-            let patch = crate::state::SubscriptionSyncPatch {
-                subscription_id: candidate.subscription_id.clone(),
-                expected_target: crate::publication::interactive_sync_target(candidate),
-                expected_owner_revision: owner_rev,
-                group_key: candidate.group_key.clone(),
-                group_label: candidate.group_label.clone(),
-                last_confirmed_group_key: candidate.last_confirmed_group_key.clone(),
-                last_confirmed_line_count: candidate.last_confirmed_line_count,
-                line_selection_needs_confirmation: true,
-                selected_line_id: candidate.selected_line_id.clone(),
-                last_outage_info_text: candidate.last_outage_info_text.clone(),
-                last_outage_info_change_key: candidate.last_outage_info_change_key.clone(),
-                updated_at_utc: now_utc,
-            };
-            let _ = handle.record_subscription_sync_patch(patch);
+    }
+
+    if let Some(handle) = state {
+        if !newly_ambiguous.is_empty() {
+            let owner_rev = handle.data_api_user_revision(owner_user_id);
+            for candidate in &newly_ambiguous {
+                let patch = crate::state::SubscriptionSyncPatch {
+                    subscription_id: candidate.subscription_id.clone(),
+                    expected_target: crate::publication::interactive_sync_target(candidate),
+                    expected_owner_revision: owner_rev,
+                    group_key: candidate.group_key.clone(),
+                    group_label: candidate.group_label.clone(),
+                    last_confirmed_group_key: candidate.last_confirmed_group_key.clone(),
+                    last_confirmed_line_count: candidate.last_confirmed_line_count,
+                    line_selection_needs_confirmation: true,
+                    selected_line_id: candidate.selected_line_id.clone(),
+                    last_outage_info_text: candidate.last_outage_info_text.clone(),
+                    last_outage_info_change_key: candidate.last_outage_info_change_key.clone(),
+                    updated_at_utc: now_utc,
+                };
+                let _ = handle.record_subscription_sync_patch(patch);
+            }
         }
     }
-    let sibling_missing_line = snapshot_guard.as_ref().and_then(|snap| {
-        snap.subscriptions.values().find(|candidate| {
-            candidate.owner_user_id == owner_user_id
-                && !candidate.is_all_groups_subscription
-                && candidate
-                    .manual_group_key
-                    .as_deref()
-                    .is_none_or(|m| m.trim().is_empty())
-                && data_api_address_matches(candidate, personal)
-                && selected_line_missing(personal, Some(&candidate.selected_line_id))
-        })
-    });
     let effective_local = sibling_missing_line.or(local);
 
     let selected_line_id = effective_local
@@ -396,6 +466,22 @@ pub async fn observe_reference_address(
         None
     };
 
+    let recorded_unconfirmed = line_missing
+        || reference_group
+            .as_deref()
+            .is_some_and(|g| !g.trim().is_empty());
+    let confirmed_key = (owner_user_id, binding.user_subscription_id);
+
+    // Skip redundant SQLite clear writes when this address was already confirmed healthy
+    // during this process lifetime and remains healthy.
+    if !recorded_unconfirmed {
+        if let Some(cache) = known_confirmed.as_deref() {
+            if cache.contains(&confirmed_key) {
+                return Ok(ReferenceNoticeObservationOutcome::Cleared);
+            }
+        }
+    }
+
     let cooldown = Duration::hours(i64::from(
         config
             .data_api
@@ -422,10 +508,14 @@ pub async fn observe_reference_address(
         )
         .await?;
 
-    let recorded_unconfirmed = line_missing
-        || reference_group
-            .as_deref()
-            .is_some_and(|g| !g.trim().is_empty());
+    if let Some(cache) = known_confirmed {
+        if recorded_unconfirmed {
+            cache.remove(&confirmed_key);
+        } else {
+            cache.insert(confirmed_key);
+        }
+    }
+
     Ok(if recorded_unconfirmed {
         ReferenceNoticeObservationOutcome::RecordedUnconfirmed
     } else {
@@ -444,6 +534,30 @@ pub async fn refresh_reference_schedule_notices(
     state: &StateHandle,
     now_utc: DateTime<Utc>,
 ) -> BotResult<usize> {
+    let mut cache = ReferenceNoticeScanCache::default();
+    refresh_reference_schedule_notices_with_cache(
+        db_path,
+        config,
+        bot_id,
+        ports,
+        state,
+        &mut cache,
+        now_utc,
+    )
+    .await
+}
+
+/// Stateful variant of [`refresh_reference_schedule_notices`] reusing [`ReferenceNoticeScanCache`]
+/// across sweeps to avoid redundant `get_bootstrap()` calls and redundant SQLite clear writes.
+pub async fn refresh_reference_schedule_notices_with_cache(
+    db_path: &Path,
+    config: &BotRuntimeConfig,
+    bot_id: i64,
+    ports: &BotPorts,
+    state: &StateHandle,
+    cache: &mut ReferenceNoticeScanCache,
+    now_utc: DateTime<Utc>,
+) -> BotResult<usize> {
     if !config.bot.enabled || !config.data_api_configured() || bot_id <= 0 {
         return Ok(0);
     }
@@ -453,25 +567,36 @@ pub async fn refresh_reference_schedule_notices(
 
     let snap = state.snapshot();
     let routing = state.data_api_routing(config);
-    let mut owners: HashSet<i64> = snap
-        .subscriptions
-        .values()
-        .filter(|sub| is_data_api_personal_address(config, &routing, sub) && sub.owner_user_id > 0)
-        .map(|sub| sub.owner_user_id)
-        .collect();
+    let mut owners: HashSet<i64> = HashSet::new();
+    let mut subs_by_owner: HashMap<i64, Vec<&ChannelSubscriptionState>> = HashMap::new();
+    for sub in snap.subscriptions.values() {
+        if sub.owner_user_id > 0 {
+            subs_by_owner.entry(sub.owner_user_id).or_default().push(sub);
+            if is_data_api_personal_address(config, &routing, sub) {
+                owners.insert(sub.owner_user_id);
+            }
+        }
+    }
 
     if let Some(checkpoint) = routing.checkpoint.as_ref() {
         if checkpoint.phase != BotDataApiBootstrapPhase::Pending {
-            if let Ok(bootstrap) = api.get_bootstrap().await {
-                if bootstrap.completed && bootstrap.bot_id == Some(checkpoint.bot_id) {
-                    if let Some(result) = bootstrap.result {
-                        for owner in result.owners {
-                            if owner.telegram_id > 0 {
-                                owners.insert(owner.telegram_id);
-                            }
+            if cache.bootstrap_owners_bot_id != Some(checkpoint.bot_id) {
+                if let Ok(bootstrap) = api.get_bootstrap().await {
+                    if bootstrap.completed && bootstrap.bot_id == Some(checkpoint.bot_id) {
+                        if let Some(result) = bootstrap.result {
+                            cache.bootstrap_owners = result
+                                .owners
+                                .into_iter()
+                                .filter(|o| o.telegram_id > 0)
+                                .map(|o| o.telegram_id)
+                                .collect();
+                            cache.bootstrap_owners_bot_id = Some(checkpoint.bot_id);
                         }
                     }
                 }
+            }
+            for &owner_id in &cache.bootstrap_owners {
+                owners.insert(owner_id);
             }
         }
     }
@@ -526,6 +651,11 @@ pub async fn refresh_reference_schedule_notices(
             continue;
         }
 
+        let owner_subs: &[&ChannelSubscriptionState] = subs_by_owner
+            .get(&owner)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+
         let mut region_rate_limited = false;
         for row in &rows {
             if !regions.contains_key(&row.source_id) {
@@ -555,10 +685,10 @@ pub async fn refresh_reference_schedule_notices(
                     }
                 }
             }
-            let publication = snap
-                .subscriptions
-                .values()
-                .filter(|c| c.owner_user_id == owner && data_api_address_matches(c, row))
+            let publication = owner_subs
+                .iter()
+                .copied()
+                .filter(|c| data_api_address_matches(c, row))
                 .min_by_key(|c| {
                     let is_manual = c
                         .manual_group_key
@@ -568,7 +698,7 @@ pub async fn refresh_reference_schedule_notices(
                     (!c.enabled, is_manual, c.subscription_id.as_str())
                 });
             let region_ref = regions.get(&row.source_id).and_then(Option::as_ref);
-            let _ = observe_reference_address(
+            let _ = observe_reference_address_inner(
                 db_path,
                 config,
                 bot_id,
@@ -578,6 +708,8 @@ pub async fn refresh_reference_schedule_notices(
                 region_ref,
                 ports,
                 Some(state),
+                Some(owner_subs),
+                Some(&mut cache.known_confirmed),
                 now_utc,
             )
             .await?;

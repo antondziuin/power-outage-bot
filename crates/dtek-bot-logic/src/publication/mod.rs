@@ -64,7 +64,8 @@ pub use regional::{
     REGIONAL_CHAT_SEND_SPACING,
 };
 pub use reminders::{
-    reminder_target_fingerprint, run_schedule_reminder_tick, ScheduleReminderTickOutcome,
+    reminder_target_fingerprint, run_schedule_reminder_tick, run_schedule_reminder_tick_with_cache,
+    ReminderLoopCache, ScheduleReminderTickOutcome,
 };
 pub use retention::{
     run_resolved_schedule_retention_tick, ResolvedScheduleRetentionState, RetentionTickOutcome,

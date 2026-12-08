@@ -88,10 +88,10 @@ impl AddressSyncScheduler {
             }
         }
 
-        let mut grouped: BTreeMap<String, Vec<ChannelSubscriptionState>> = BTreeMap::new();
+        let mut grouped: BTreeMap<String, Vec<&ChannelSubscriptionState>> = BTreeMap::new();
         for sub in subscriptions.iter().filter(|s| s.enabled) {
             let key = build_batch_key(sub, options);
-            grouped.entry(key).or_default().push(sub.clone());
+            grouped.entry(key).or_default().push(sub);
         }
         if grouped.is_empty() {
             return None;
@@ -107,7 +107,12 @@ impl AddressSyncScheduler {
             None => grouped.keys().next()?.clone(),
         };
 
-        let subs = grouped.remove(&selected_key).unwrap_or_default();
+        let subs = grouped
+            .remove(&selected_key)
+            .unwrap_or_default()
+            .into_iter()
+            .cloned()
+            .collect();
         let interval_secs = f64::from(options.sync_interval_minutes.max(1)) * 60.0;
         let spacing_secs = (interval_secs / group_count as f64).max(1.0);
         let spacing = Duration::milliseconds((spacing_secs * 1000.0).round() as i64);
@@ -147,8 +152,7 @@ fn build_batch_key(
             .as_deref()
             .is_some_and(|m| !m.trim().is_empty())
     {
-        return serde_json::to_string(&[region.as_str(), "groups"])
-            .unwrap_or_else(|_| format!("{region}|groups"));
+        return format!("{region}\x1fgroups");
     }
 
     let requires_city = !options
@@ -174,14 +178,7 @@ fn build_batch_key(
     };
 
     let street = normalize_lookup_part(&sub.street);
-    serde_json::to_string(&[
-        region.as_str(),
-        "address",
-        city.as_str(),
-        street.as_str(),
-        house.as_str(),
-    ])
-    .unwrap_or_else(|_| format!("{region}|address|{city}|{street}|{house}"))
+    format!("{region}\x1faddress\x1f{city}\x1f{street}\x1f{house}")
 }
 
 fn normalize_lookup_part(value: &str) -> String {
@@ -763,20 +760,24 @@ pub async fn sync_subscription_batch(
                 );
 
             let pre_patch_fp = publication_snapshot_fingerprint(sub);
-            sub.group_key = Some(effective_group_key.clone());
+            let new_group_key = Some(effective_group_key.clone());
+            let mut new_last_confirmed_group_key = sub.last_confirmed_group_key.clone();
+            let mut new_last_confirmed_line_count = sub.last_confirmed_line_count;
+            let mut new_line_selection_needs_confirmation = sub.line_selection_needs_confirmation;
+            let mut new_selected_line_id = sub.selected_line_id.clone();
             if use_api && manual_group_key.is_none() {
                 if let Some(l) = lookup
                     .filter(|l| l.success && l.disposition == DtekAddressLookupDisposition::Normal)
                 {
-                    sub.last_confirmed_group_key = l.group_key.clone();
-                    sub.last_confirmed_line_count = l.line_count;
-                    sub.line_selection_needs_confirmation = false;
+                    new_last_confirmed_group_key = l.group_key.clone();
+                    new_last_confirmed_line_count = l.line_count;
+                    new_line_selection_needs_confirmation = false;
                     if let Some(lid) = l.line_id.as_deref().filter(|s| !s.trim().is_empty()) {
-                        sub.selected_line_id = lid.to_string();
+                        new_selected_line_id = lid.to_string();
                     }
                 }
             }
-            sub.group_label = Some(if let Some(ref manual) = manual_group_key {
+            let new_group_label = Some(if let Some(ref manual) = manual_group_key {
                 build_manual_group_label(manual)
             } else {
                 lookup
@@ -784,27 +785,43 @@ pub async fn sync_subscription_batch(
                     .or_else(|| sub.group_label.clone())
                     .unwrap_or_else(|| effective_group_key.clone())
             });
-            sub.last_outage_info_text = resolved_outage_info.clone();
-            sub.last_outage_info_change_key = resolved_outage_change_key.clone();
-            sub.updated_at_utc = ctx.now_utc;
+            let metadata_changed = sub.group_key != new_group_key
+                || sub.group_label != new_group_label
+                || sub.last_confirmed_group_key != new_last_confirmed_group_key
+                || sub.last_confirmed_line_count != new_last_confirmed_line_count
+                || sub.line_selection_needs_confirmation != new_line_selection_needs_confirmation
+                || sub.selected_line_id != new_selected_line_id
+                || sub.last_outage_info_text != resolved_outage_info
+                || sub.last_outage_info_change_key != resolved_outage_change_key;
+            if metadata_changed {
+                sub.group_key = new_group_key;
+                sub.last_confirmed_group_key = new_last_confirmed_group_key;
+                sub.last_confirmed_line_count = new_last_confirmed_line_count;
+                sub.line_selection_needs_confirmation = new_line_selection_needs_confirmation;
+                sub.selected_line_id = new_selected_line_id;
+                sub.group_label = new_group_label;
+                sub.last_outage_info_text = resolved_outage_info.clone();
+                sub.last_outage_info_change_key = resolved_outage_change_key.clone();
+                sub.updated_at_utc = ctx.now_utc;
 
-            // Persist updated group/line/outage metadata without overwriting concurrent user settings
-            let _ = ctx
-                .state
-                .record_subscription_sync_patch(SubscriptionSyncPatch {
-                    subscription_id: sub.subscription_id.clone(),
-                    expected_target: expected_target.clone(),
-                    expected_owner_revision: expected_rev,
-                    group_key: sub.group_key.clone(),
-                    group_label: sub.group_label.clone(),
-                    last_confirmed_group_key: sub.last_confirmed_group_key.clone(),
-                    last_confirmed_line_count: sub.last_confirmed_line_count,
-                    line_selection_needs_confirmation: sub.line_selection_needs_confirmation,
-                    selected_line_id: sub.selected_line_id.clone(),
-                    last_outage_info_text: sub.last_outage_info_text.clone(),
-                    last_outage_info_change_key: sub.last_outage_info_change_key.clone(),
-                    updated_at_utc: ctx.now_utc,
-                });
+                // Persist updated group/line/outage metadata without overwriting concurrent user settings
+                let _ = ctx
+                    .state
+                    .record_subscription_sync_patch(SubscriptionSyncPatch {
+                        subscription_id: sub.subscription_id.clone(),
+                        expected_target: expected_target.clone(),
+                        expected_owner_revision: expected_rev,
+                        group_key: sub.group_key.clone(),
+                        group_label: sub.group_label.clone(),
+                        last_confirmed_group_key: sub.last_confirmed_group_key.clone(),
+                        last_confirmed_line_count: sub.last_confirmed_line_count,
+                        line_selection_needs_confirmation: sub.line_selection_needs_confirmation,
+                        selected_line_id: sub.selected_line_id.clone(),
+                        last_outage_info_text: sub.last_outage_info_text.clone(),
+                        last_outage_info_change_key: sub.last_outage_info_change_key.clone(),
+                        updated_at_utc: ctx.now_utc,
+                    });
+            }
 
             // Manual-group resolved schedule audit entry
             if manual_group_key.is_some() {
@@ -1113,15 +1130,20 @@ async fn fetch_routed_region_snapshot(
                     let mut line_confirmations: HashMap<String, bool> = HashMap::new();
                     let db_path = ctx.config.state_db_path();
                     let bot_id = routing.bot_id;
-                    let mut bindings = ctx
-                        .ports
-                        .data_api_store
-                        .get_bindings(&db_path, bot_id)
-                        .await
-                        .unwrap_or_default();
-                    for (k, v) in &routing.saved_bindings {
-                        bindings.entry(k.clone()).or_insert_with(|| v.clone());
-                    }
+                    let fallback_bindings = if routing.saved_bindings.is_empty() {
+                        Some(
+                            ctx.ports
+                                .data_api_store
+                                .get_bindings(&db_path, bot_id)
+                                .await
+                                .unwrap_or_default(),
+                        )
+                    } else {
+                        None
+                    };
+                    let bindings = fallback_bindings
+                        .as_ref()
+                        .unwrap_or(&routing.saved_bindings);
 
                     for sub in region_group {
                         preferred_groups.insert(
@@ -1172,7 +1194,7 @@ async fn fetch_routed_region_snapshot(
                                                 .map(str::trim)
                                                 .filter(|a| !a.is_empty())
                                             {
-                                                let _ = ctx
+                                                if ctx
                                                     .ports
                                                     .data_api_store
                                                     .backfill_binding_address_id(
@@ -1181,7 +1203,20 @@ async fn fetch_routed_region_snapshot(
                                                         &sub.subscription_id,
                                                         addr_id,
                                                     )
-                                                    .await;
+                                                    .await
+                                                    .is_ok()
+                                                {
+                                                    let mut updated = binding.clone();
+                                                    updated.address_id = Some(addr_id.to_string());
+                                                    let _ = ctx.state.post(
+                                                        StateCommand::UpdateDataApiCache(Box::new(
+                                                            crate::state::DataApiCacheUpdate {
+                                                                saved_binding_upsert: Some(updated),
+                                                                ..Default::default()
+                                                            },
+                                                        )),
+                                                    );
+                                                }
                                             }
                                         }
                                         let _ = crate::data_api::reference::observe_reference_address(
@@ -1615,6 +1650,10 @@ async fn clear_subscription_sync_error(
     let prev_err = sub.last_sync_error.clone();
     let prev_owner_err = sub.last_owner_notified_sync_error.clone();
     record_subscription_source_recovery(ctx, region_id, sub, prev_err.as_deref());
+
+    if prev_err.is_none() && prev_owner_err.is_none() {
+        return Ok(());
+    }
 
     sub.last_sync_error = None;
     sub.last_owner_notified_sync_error = None;

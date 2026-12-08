@@ -2000,6 +2000,7 @@ pub async fn save_publication_state_atomic(
                 }
                 if let Some(ref b) = saved_binding {
                     s.data_api_saved_bindings.insert(sub_id, b.clone());
+                    s.publish_routing_snapshot();
                 }
                 s.check_schedule.mark_state_saved(std::time::Instant::now());
                 s.publish_snapshot();

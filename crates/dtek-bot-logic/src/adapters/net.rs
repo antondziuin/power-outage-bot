@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -609,10 +609,23 @@ fn map_data_api_err(err: DataApiClientError) -> BotLogicError {
     }
 }
 
+const REGION_CACHE_TTL: Duration = Duration::from_secs(30);
+const SUBSCRIPTION_CACHE_TTL: Duration = Duration::from_secs(15);
+const SUBSCRIPTION_CACHE_MAX_ENTRIES: usize = 2048;
+
+type RegionCacheMap = Arc<Mutex<HashMap<String, (Instant, DtekDataApiRegionSchedule)>>>;
+type SubscriptionCacheMap = Arc<Mutex<HashMap<(i64, i64), (Instant, DtekDataApiSubscription)>>>;
+
 /// Concrete [`DataApiPort`] backed by `dtek-net::DtekDataApiClient` (routed through `ProviderProxy`).
+///
+/// Maintains short-TTL in-memory read caches for region schedules (30s) and personal subscriptions
+/// (15s), invalidated immediately on mutations, regional probes, and `/telegram/changes` hints so
+/// freshness is preserved while eliminating duplicate cross-task HTTP GET bursts.
 #[derive(Clone)]
 pub struct DataApiClientAdapter {
     client: Arc<DtekDataApiClient>,
+    region_cache: RegionCacheMap,
+    subscription_cache: SubscriptionCacheMap,
 }
 
 impl std::fmt::Debug for DataApiClientAdapter {
@@ -631,18 +644,46 @@ impl DataApiClientAdapter {
             Some(Duration::from_secs(30)),
         )
         .map_err(|err| BotLogicError::Configuration(err.to_string()))?;
-        Ok(Self {
-            client: Arc::new(client),
-        })
+        Ok(Self::from_client(Arc::new(client)))
     }
 
     pub fn from_client(client: Arc<DtekDataApiClient>) -> Self {
-        Self { client }
+        Self {
+            client,
+            region_cache: Arc::new(Mutex::new(HashMap::new())),
+            subscription_cache: Arc::new(Mutex::new(HashMap::new())),
+        }
     }
 
     #[must_use]
     pub fn inner(&self) -> &DtekDataApiClient {
         &self.client
+    }
+
+    fn normalize_source_key(source_id: &str) -> String {
+        source_id.trim().to_ascii_lowercase()
+    }
+
+    fn cache_subscription(&self, telegram_id: i64, sub: &DtekDataApiSubscription) {
+        let sub_id = if sub.user_subscription_id > 0 {
+            sub.user_subscription_id
+        } else {
+            sub.id
+        };
+        if sub_id <= 0 {
+            return;
+        }
+        let now = Instant::now();
+        let mut guard = self.subscription_cache.lock();
+        if guard.len() >= SUBSCRIPTION_CACHE_MAX_ENTRIES
+            && !guard.contains_key(&(telegram_id, sub_id))
+        {
+            guard.retain(|_, (ts, _)| now.saturating_duration_since(*ts) < SUBSCRIPTION_CACHE_TTL);
+            if guard.len() >= SUBSCRIPTION_CACHE_MAX_ENTRIES {
+                guard.clear();
+            }
+        }
+        guard.insert((telegram_id, sub_id), (now, sub.clone()));
     }
 }
 
@@ -707,10 +748,15 @@ impl DataApiPort for DataApiClientAdapter {
         limit: i32,
     ) -> BotResult<DtekDataApiSubscriptionsPage> {
         let cancel = CancelOnDrop::new();
-        self.client
+        let page = self
+            .client
             .get_subscriptions(telegram_id, limit, offset, cancel.token())
             .await
-            .map_err(map_data_api_err)
+            .map_err(map_data_api_err)?;
+        for sub in &page.subscriptions {
+            self.cache_subscription(telegram_id, sub);
+        }
+        Ok(page)
     }
 
     async fn get_subscription(
@@ -718,11 +764,22 @@ impl DataApiPort for DataApiClientAdapter {
         telegram_id: i64,
         subscription_id: i64,
     ) -> BotResult<DtekDataApiSubscription> {
+        {
+            let guard = self.subscription_cache.lock();
+            if let Some((ts, cached)) = guard.get(&(telegram_id, subscription_id)) {
+                if ts.elapsed() < SUBSCRIPTION_CACHE_TTL {
+                    return Ok(cached.clone());
+                }
+            }
+        }
         let cancel = CancelOnDrop::new();
-        self.client
+        let sub = self
+            .client
             .get_subscription(telegram_id, subscription_id, cancel.token())
             .await
-            .map_err(map_data_api_err)
+            .map_err(map_data_api_err)?;
+        self.cache_subscription(telegram_id, &sub);
+        Ok(sub)
     }
 
     async fn create_subscription(
@@ -731,10 +788,15 @@ impl DataApiPort for DataApiClientAdapter {
         request: &DtekDataApiSubscriptionCreate,
     ) -> BotResult<DtekDataApiSubscriptionCreateResult> {
         let cancel = CancelOnDrop::new();
-        self.client
+        let res = self
+            .client
             .add_subscription(telegram_id, request, cancel.token())
             .await
-            .map_err(map_data_api_err)
+            .map_err(map_data_api_err)?;
+        if let Some(sub) = res.subscription.as_ref() {
+            self.cache_subscription(telegram_id, sub);
+        }
+        Ok(res)
     }
 
     async fn update_subscription(
@@ -744,10 +806,13 @@ impl DataApiPort for DataApiClientAdapter {
         request: &DtekDataApiSubscriptionUpdate,
     ) -> BotResult<DtekDataApiSubscription> {
         let cancel = CancelOnDrop::new();
-        self.client
+        let sub = self
+            .client
             .update_subscription(telegram_id, subscription_id, request, cancel.token())
             .await
-            .map_err(map_data_api_err)
+            .map_err(map_data_api_err)?;
+        self.cache_subscription(telegram_id, &sub);
+        Ok(sub)
     }
 
     async fn delete_subscription(&self, telegram_id: i64, subscription_id: i64) -> BotResult<()> {
@@ -755,7 +820,11 @@ impl DataApiPort for DataApiClientAdapter {
         self.client
             .delete_subscription(telegram_id, subscription_id, cancel.token())
             .await
-            .map_err(map_data_api_err)
+            .map_err(map_data_api_err)?;
+        self.subscription_cache
+            .lock()
+            .remove(&(telegram_id, subscription_id));
+        Ok(())
     }
 
     async fn import_subscriptions(
@@ -764,10 +833,13 @@ impl DataApiPort for DataApiClientAdapter {
         request: &DtekDataApiImportRequest,
     ) -> BotResult<DtekDataApiImportResult> {
         let cancel = CancelOnDrop::new();
-        self.client
+        let res = self
+            .client
             .import_subscriptions(telegram_id, request, cancel.token())
             .await
-            .map_err(map_data_api_err)
+            .map_err(map_data_api_err)?;
+        self.invalidate_subscription_cache(telegram_id, None);
+        Ok(res)
     }
 
     async fn report_telegram_status(
@@ -776,18 +848,35 @@ impl DataApiPort for DataApiClientAdapter {
         blocked: bool,
     ) -> BotResult<DtekDataApiTelegramStatusResult> {
         let cancel = CancelOnDrop::new();
-        self.client
+        let res = self
+            .client
             .report_telegram_status(telegram_id, blocked, cancel.token())
             .await
-            .map_err(map_data_api_err)
+            .map_err(map_data_api_err)?;
+        self.invalidate_subscription_cache(telegram_id, None);
+        Ok(res)
     }
 
     async fn get_region(&self, source_id: &str) -> BotResult<DtekDataApiRegionSchedule> {
+        let key = Self::normalize_source_key(source_id);
+        {
+            let guard = self.region_cache.lock();
+            if let Some((ts, cached)) = guard.get(&key) {
+                if ts.elapsed() < REGION_CACHE_TTL {
+                    return Ok(cached.clone());
+                }
+            }
+        }
         let cancel = CancelOnDrop::new();
-        self.client
+        let region = self
+            .client
             .get_region(source_id, cancel.token())
             .await
-            .map_err(map_data_api_err)
+            .map_err(map_data_api_err)?;
+        self.region_cache
+            .lock()
+            .insert(key, (Instant::now(), region.clone()));
+        Ok(region)
     }
 
     async fn get_settlements(
@@ -909,6 +998,47 @@ impl DataApiPort for DataApiClientAdapter {
                 })
                 .collect(),
         })
+    }
+
+    fn invalidate_region_cache(&self, source_id: &str) {
+        let key = Self::normalize_source_key(source_id);
+        if key.is_empty() {
+            self.region_cache.lock().clear();
+        } else {
+            self.region_cache.lock().remove(&key);
+        }
+    }
+
+    fn invalidate_subscription_cache(&self, telegram_id: i64, subscription_id: Option<i64>) {
+        let mut guard = self.subscription_cache.lock();
+        match subscription_id {
+            Some(sid) => {
+                guard.remove(&(telegram_id, sid));
+            }
+            None => {
+                guard.retain(|(tid, _), _| *tid != telegram_id);
+            }
+        }
+    }
+
+    fn invalidate_subscription_cache_by_address(&self, address_id: &str) {
+        let trimmed = address_id.trim();
+        let mut guard = self.subscription_cache.lock();
+        if trimmed.is_empty() {
+            guard.clear();
+        } else {
+            guard.retain(|_, (_, sub)| {
+                sub.address_id
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|aid| !aid.is_empty() && aid != trimmed)
+            });
+        }
+    }
+
+    fn invalidate_all_caches(&self) {
+        self.region_cache.lock().clear();
+        self.subscription_cache.lock().clear();
     }
 }
 

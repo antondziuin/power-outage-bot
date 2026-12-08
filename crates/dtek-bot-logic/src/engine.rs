@@ -43,7 +43,7 @@ use crate::polling::{
 use crate::ports::{BotPorts, BotRuntimeConfig, SendLane, SendTextRequest};
 use crate::publication::{
     self, AddressHouseChangeHint, AddressSyncScheduler, ChatCooldownTracker,
-    HouseOutageCoordinator, PublishContext, RegionalWatchCoordinator,
+    HouseOutageCoordinator, RegionalWatchCoordinator,
     ResolvedScheduleRetentionState,
 };
 use crate::state::{normalize_bot_state, BotRuntimeState, StateHandle};
@@ -413,17 +413,6 @@ impl BotEngine {
                                         .await
                                         .record_regular_confirmations(report.confirmed);
                                 }
-                                let ctx = PublishContext::new(
-                                    &ports,
-                                    &state,
-                                    &config,
-                                    &cooldowns,
-                                    SendLane::Background,
-                                    Utc::now(),
-                                );
-                                let _ =
-                                    publication::reconcile_missing_subscription_chats(&ctx).await;
-                                let _ = publication::flush_source_sync_alerts(&ctx).await;
                             }
                             Err(err) if err.is_cancelled() => break,
                             Err(err) => {
@@ -460,7 +449,7 @@ impl BotEngine {
             });
         }
 
-        // 2. DataApiStatus + ReferenceScheduleNotice loop (mirrors RunDataApiStatusLoopAsync)
+        // 2a. DataApiStatus + ReferenceScheduleNotice delivery loop (unblocked by full owner sweeps)
         {
             let ports = self.ports.clone();
             let state = self.state_handle.clone();
@@ -470,40 +459,12 @@ impl BotEngine {
                 let worker = BotDataApiStatusWorker::new();
                 let db_path = config.state_db_path();
                 let mut canonical_bot_id: Option<i64> = None;
-                let reference_scan_interval = Duration::from_secs(
-                    u64::try_from(config.bot.sync_interval_minutes.clamp(1, 15)).unwrap_or(5) * 60,
-                );
                 let reference_delivery_interval = Duration::from_secs(15);
-                // Delay the first full owner sweep so startup sync & change feed don't share a burst.
-                let mut next_reference_scan = Instant::now() + reference_scan_interval;
                 let mut next_reference_delivery = Instant::now() + Duration::from_secs(15);
                 while !token.is_cancelled() {
                     if let Some(api) = ports.data_api.as_deref() {
                         if config.bot.enabled && config.data_api_configured() && bot_id > 0 {
                             let now_instant = Instant::now();
-                            if now_instant >= next_reference_scan {
-                                next_reference_scan = now_instant + reference_scan_interval;
-                                let scan_res = tokio::select! {
-                                    () = token.cancelled() => break,
-                                    res = data_api::refresh_reference_schedule_notices(
-                                        &db_path,
-                                        &config,
-                                        bot_id,
-                                        &ports,
-                                        &state,
-                                        Utc::now(),
-                                    ) => res,
-                                };
-                                if let Err(err) = scan_res {
-                                    if err.is_cancelled() {
-                                        break;
-                                    }
-                                    warn!(
-                                        error = %err,
-                                        "Reference schedule notice refresh failed."
-                                    );
-                                }
-                            }
                             if now_instant >= next_reference_delivery {
                                 next_reference_delivery =
                                     now_instant + reference_delivery_interval;
@@ -567,6 +528,60 @@ impl BotEngine {
             });
         }
 
+        // 2b. ReferenceScheduleNotice owner sweep loop (isolated so it never blocks status worker)
+        {
+            let ports = self.ports.clone();
+            let state = self.state_handle.clone();
+            let config = self.config.clone();
+            let token = cancel.clone();
+            tasks.spawn(async move {
+                let db_path = config.state_db_path();
+                let mut scan_cache = data_api::ReferenceNoticeScanCache::default();
+                let reference_scan_interval = Duration::from_secs(
+                    u64::try_from(config.bot.sync_interval_minutes.clamp(1, 15)).unwrap_or(5) * 60,
+                );
+                // Delay the first full owner sweep so startup sync & change feed don't share a burst.
+                tokio::select! {
+                    () = token.cancelled() => return,
+                    () = tokio::time::sleep(reference_scan_interval) => {}
+                }
+                while !token.is_cancelled() {
+                    if ports.data_api.is_some()
+                        && config.bot.enabled
+                        && config.data_api_configured()
+                        && bot_id > 0
+                    {
+                        let scan_res = tokio::select! {
+                            () = token.cancelled() => break,
+                            res = data_api::refresh_reference_schedule_notices_with_cache(
+                                &db_path,
+                                &config,
+                                bot_id,
+                                &ports,
+                                &state,
+                                &mut scan_cache,
+                                Utc::now(),
+                            ) => res,
+                        };
+                        if let Err(err) = scan_res {
+                            if err.is_cancelled() {
+                                break;
+                            }
+                            warn!(
+                                error = %err,
+                                "Reference schedule notice refresh failed."
+                            );
+                        }
+                    }
+                    // Schedule the next sweep AFTER completion so long owner sweeps never spin back-to-back.
+                    tokio::select! {
+                        () = token.cancelled() => break,
+                        () = tokio::time::sleep(reference_scan_interval) => {}
+                    }
+                }
+            });
+        }
+
         // 3. DataApiReadiness loop
         {
             let ports = self.ports.clone();
@@ -585,32 +600,48 @@ impl BotEngine {
                         && config.data_api.automatic_bootstrap
                         && bot_id > 0
                     {
-                        if let Ok(restored) = data_api::restore_local_connection_state(
-                            &db_path,
-                            &config,
-                            bot_id,
-                            ports.data_api_store.as_ref(),
-                            None,
-                        )
-                        .await
-                        {
-                            routing = restored;
-                        }
-                        if let Err(err) = data_api::run_readiness_loop_tick(
-                            &db_path,
-                            &config,
-                            &mut routing,
-                            &mut loop_state,
-                            &ports,
-                            &state,
-                            Utc::now(),
-                        )
-                        .await
-                        {
-                            if err.is_cancelled() {
-                                break;
+                        let now_utc = Utc::now();
+                        let in_mem = state.data_api_routing(&config);
+                        let skip_readiness = in_mem.is_schedules_active(&config) && {
+                            let snap = state.snapshot();
+                            !snap.subscriptions.values().any(|local| {
+                                local.enabled
+                                    && data_api::is_data_api_personal_address(
+                                        &config, &in_mem, local,
+                                    )
+                                    && !data_api::is_data_api_publication_active(
+                                        &config, &in_mem, local, now_utc,
+                                    )
+                            })
+                        };
+                        if !skip_readiness {
+                            if let Ok(restored) = data_api::restore_local_connection_state(
+                                &db_path,
+                                &config,
+                                bot_id,
+                                ports.data_api_store.as_ref(),
+                                None,
+                            )
+                            .await
+                            {
+                                routing = restored;
                             }
-                            warn!(error = %err, "DataApiReadiness tick failed.");
+                            if let Err(err) = data_api::run_readiness_loop_tick(
+                                &db_path,
+                                &config,
+                                &mut routing,
+                                &mut loop_state,
+                                &ports,
+                                &state,
+                                Utc::now(),
+                            )
+                            .await
+                            {
+                                if err.is_cancelled() {
+                                    break;
+                                }
+                                warn!(error = %err, "DataApiReadiness tick failed.");
+                            }
                         }
                     }
                     tokio::select! {
@@ -662,12 +693,14 @@ impl BotEngine {
             let cooldowns = Arc::clone(&shared_cooldowns);
             let token = cancel.clone();
             tasks.spawn(async move {
+                let mut reminder_cache = publication::ReminderLoopCache::default();
                 while !token.is_cancelled() {
-                    if let Err(err) = publication::run_schedule_reminder_tick(
+                    if let Err(err) = publication::run_schedule_reminder_tick_with_cache(
                         &ports,
                         &state,
                         &config,
                         &cooldowns,
+                        &mut reminder_cache,
                         Utc::now(),
                     )
                     .await
@@ -700,7 +733,6 @@ impl BotEngine {
                 while !token.is_cancelled() {
                     if config.bot.fast_regional_publication_enabled {
                         let now_utc = Utc::now();
-                        let enabled = state.enabled_subscriptions_snapshot();
                         let mut guard = regional.lock().await;
                         guard.refresh_probe_keys(&state, &config, now_utc);
                         if let Err(err) = guard
@@ -715,7 +747,6 @@ impl BotEngine {
                         let _ = guard
                             .run_regional_publication_slice(&ports, &state, &config, Utc::now())
                             .await;
-                        guard.prune_memory(&enabled, Utc::now());
                     }
                     tokio::select! {
                         () = token.cancelled() => break,
@@ -763,6 +794,10 @@ impl BotEngine {
                             let state = state.clone();
                             let config = config.clone();
                             async move {
+                                if let Some(api) = ports.data_api.as_deref() {
+                                    api.invalidate_region_cache(&source_id);
+                                }
+                                state.bump_schedule_change_epoch();
                                 let now_utc = Utc::now();
                                 let prep = regional.lock().await.prepare_regional_change_hint(
                                     &state,
@@ -807,6 +842,10 @@ impl BotEngine {
                             let state = state.clone();
                             let config = config.clone();
                             async move {
+                                if let Some(api) = ports.data_api.as_deref() {
+                                    api.invalidate_subscription_cache_by_address(&address_id);
+                                }
+                                state.bump_schedule_change_epoch();
                                 publication::publish_address_house_change_hint_unlocked(
                                     &house,
                                     &cooldowns,
@@ -836,6 +875,10 @@ impl BotEngine {
                             let state = state.clone();
                             let config = config.clone();
                             async move {
+                                if let Some(api) = ports.data_api.as_deref() {
+                                    api.invalidate_subscription_cache_by_address(&address_id);
+                                }
+                                state.bump_schedule_change_epoch();
                                 let (completed, confirmed) =
                                     publication::collect_address_change_hint_report(
                                         &cooldowns,
@@ -859,9 +902,17 @@ impl BotEngine {
                     },
                     {
                         let regional = Arc::clone(&regional);
+                        let ports = ports.clone();
+                        let state = state.clone();
                         move || {
                             let regional = Arc::clone(&regional);
+                            let ports = ports.clone();
+                            let state = state.clone();
                             async move {
+                                if let Some(api) = ports.data_api.as_deref() {
+                                    api.invalidate_all_caches();
+                                }
+                                state.bump_schedule_change_epoch();
                                 regional.lock().await.reset_change_feed_publication_state();
                                 Ok(())
                             }
@@ -943,6 +994,7 @@ impl BotEngine {
     async fn run_main_poll_loop(&self, bot_id: i64, shutdown: &CancellationToken) -> BotResult<()> {
         let mut backoff = TelegramPollingBackoff::new();
         let mut commands_registered = false;
+        let mut bootstrap_verified = false;
         let mut next_commands_attempt = Instant::now();
         let mut next_bootstrap_attempt = Instant::now();
         let wake = self.runtime_state.borrow().wake_notifier();
@@ -987,7 +1039,8 @@ impl BotEngine {
                 }
             }
 
-            if self.config.data_api_configured()
+            if !bootstrap_verified
+                && self.config.data_api_configured()
                 && self.config.data_api.automatic_bootstrap
                 && bot_id > 0
                 && now_inst >= next_bootstrap_attempt
@@ -1005,9 +1058,18 @@ impl BotEngine {
                     )
                     .await
                     {
-                        Ok(_) => {
+                        Ok(outcome) => {
                             let _ = self.runtime_state.borrow_mut().drain_commands();
-                            next_bootstrap_attempt = now_inst + DATA_API_BOOTSTRAP_RETRY_INTERVAL;
+                            if matches!(
+                                outcome,
+                                data_api::BootstrapOutcome::Ready { .. }
+                                    | data_api::BootstrapOutcome::NotNeeded
+                            ) {
+                                bootstrap_verified = true;
+                            } else {
+                                next_bootstrap_attempt =
+                                    now_inst + DATA_API_BOOTSTRAP_RETRY_INTERVAL;
+                            }
                         }
                         Err(err) if !err.is_cancelled() => {
                             warn!(error = %err, "Data API automatic bootstrap attempt failed.");
@@ -1161,16 +1223,25 @@ impl BotEngine {
             return;
         }
         let db_path = self.config.state_db_path();
-        for (user_id, occurred_at_utc) in drained {
-            if user_id <= 0 {
-                continue;
-            }
-            {
-                let mut rt = self.runtime_state.borrow_mut();
+        let mut any_applied = false;
+        {
+            let mut rt = self.runtime_state.borrow_mut();
+            for &(user_id, occurred_at_utc) in &drained {
+                if user_id <= 0 {
+                    continue;
+                }
                 rt.apply_blocked_user_transition(user_id, true, occurred_at_utc, false);
+                any_applied = true;
+            }
+            if any_applied {
                 rt.publish_snapshot();
             }
-            if self.config.data_api.enabled && bot_id > 0 {
+        }
+        if self.config.data_api.enabled && bot_id > 0 {
+            for (user_id, occurred_at_utc) in drained {
+                if user_id <= 0 {
+                    continue;
+                }
                 let transition = BotDataApiTelegramTransition {
                     bot_id,
                     telegram_user_id: user_id,
@@ -1387,7 +1458,9 @@ impl BotEngine {
             rt.advance_update_cursor_over_finished(&all_ids);
             let last_id = rt.persistent.last_update_id;
             rt.failure_tracker.prune_up_to(last_id);
-            rt.publish_snapshot();
+            if rt.state_dirty {
+                rt.publish_snapshot();
+            }
         }
     }
 

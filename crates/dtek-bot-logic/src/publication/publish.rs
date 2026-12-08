@@ -320,15 +320,20 @@ async fn check_data_api_publication_access(
     let db_path = ctx.config.state_db_path();
     let bot_id = routing.bot_id;
     if is_data_api_personal_address(sub) {
-        let mut bindings = ctx
-            .ports
-            .data_api_store
-            .get_bindings(&db_path, bot_id)
-            .await
-            .unwrap_or_default();
-        for (k, v) in &routing.saved_bindings {
-            bindings.entry(k.clone()).or_insert_with(|| v.clone());
-        }
+        let fallback_bindings = if routing.saved_bindings.is_empty() {
+            Some(
+                ctx.ports
+                    .data_api_store
+                    .get_bindings(&db_path, bot_id)
+                    .await
+                    .unwrap_or_default(),
+            )
+        } else {
+            None
+        };
+        let bindings = fallback_bindings
+            .as_ref()
+            .unwrap_or(&routing.saved_bindings);
         let Some(binding) = bindings.get(&sub.subscription_id) else {
             return false;
         };

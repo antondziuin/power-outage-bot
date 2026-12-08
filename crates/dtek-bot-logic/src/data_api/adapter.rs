@@ -3,6 +3,7 @@
 //! Ported from `DtekDataApiScheduleAdapter.cs`, `DtekDataApiScheduleAdapter.AddressSchedule.cs`,
 //! `TelegramChannelOutageBotHostedService.cs` (`ResolveTargetDayEpochs`, `ReadSetupAddressLines`).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use chrono::{DateTime, NaiveDate, Timelike, Utc};
@@ -578,6 +579,18 @@ pub fn with_address_schedule(
     lookup: &DtekAddressLookupResult,
     now_utc: DateTime<Utc>,
 ) -> DtekDataApiRegionSchedule {
+    with_address_schedule_cow(region, personal, lookup, now_utc).into_owned()
+}
+
+/// Zero-copy variant of [`with_address_schedule`] returning `Cow::Borrowed(region)` when no
+/// per-address day patch is needed (the common case).
+#[must_use]
+pub fn with_address_schedule_cow<'a>(
+    region: &'a DtekDataApiRegionSchedule,
+    personal: &DtekDataApiSubscription,
+    lookup: &DtekAddressLookupResult,
+    now_utc: DateTime<Utc>,
+) -> Cow<'a, DtekDataApiRegionSchedule> {
     if region.is_stale
         || personal.is_stale
         || !personal.enabled
@@ -587,16 +600,16 @@ pub fn with_address_schedule(
         || !lookup.success
         || lookup.disposition != DtekAddressLookupDisposition::Normal
     {
-        return region.clone();
+        return Cow::Borrowed(region);
     }
     let Some(group_key) = lookup.group_key.as_deref().filter(|s| !s.trim().is_empty()) else {
-        return region.clone();
+        return Cow::Borrowed(region);
     };
     let Some(state) = personal.state.as_ref().and_then(Value::as_object) else {
-        return region.clone();
+        return Cow::Borrowed(region);
     };
     let Some(address) = state.get("address").and_then(Value::as_object) else {
-        return region.clone();
+        return Cow::Borrowed(region);
     };
     if (
         json_text_obj(address, "source_id").as_deref(),
@@ -609,13 +622,16 @@ pub fn with_address_schedule(
         Some(personal.street.as_str()),
         Some(personal.building.as_str()),
     ) {
-        return region.clone();
+        return Cow::Borrowed(region);
     }
     let Some(lines) = state.get("lines").and_then(Value::as_array) else {
-        return region.clone();
+        return Cow::Borrowed(region);
     };
-    if !region.fact.is_object() || !region.preset.is_object() {
-        return region.clone();
+    let Some(region_fact_obj) = region.fact.as_object() else {
+        return Cow::Borrowed(region);
+    };
+    if !region.preset.is_object() {
+        return Cow::Borrowed(region);
     }
 
     let lookup_line_id = lookup
@@ -631,35 +647,28 @@ pub fn with_address_schedule(
         })
         .collect();
     let [selected_line] = selected.as_slice() else {
-        return region.clone();
+        return Cow::Borrowed(region);
     };
     let Some(schedule) = selected_line.get("schedule").and_then(Value::as_object) else {
-        return region.clone();
+        return Cow::Borrowed(region);
     };
     if schedule
         .get("context_only")
         .and_then(Value::as_bool)
         .unwrap_or(false)
     {
-        return region.clone();
+        return Cow::Borrowed(region);
     }
     let Some(days) = schedule.get("days").and_then(Value::as_object) else {
-        return region.clone();
+        return Cow::Borrowed(region);
     };
 
     let today: NaiveDate = now_utc.with_timezone(&KYIV_TZ).date_naive();
     let tomorrow = today.succ_opt();
+    let existing_data = region_fact_obj.get("data").and_then(Value::as_object);
 
-    let Some(mut fact_obj) = region.fact.as_object().cloned() else {
-        return region.clone();
-    };
-    let mut data_obj = fact_obj
-        .get("data")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    let mut changed = false;
-
+    // Collect only the days that actually need patching before cloning `fact`/`preset`.
+    let mut patches: Vec<(&str, &Map<String, Value>)> = Vec::new();
     for (day_name, day_val) in days {
         let Ok(epoch) = day_name.parse::<i64>() else {
             continue;
@@ -685,8 +694,8 @@ pub fn with_address_schedule(
             continue;
         }
 
-        let already_present = data_obj
-            .get(day_name)
+        let already_present = existing_data
+            .and_then(|data| data.get(day_name))
             .and_then(Value::as_object)
             .and_then(|groups| groups.get(group_key))
             .and_then(Value::as_object)
@@ -695,18 +704,23 @@ pub fn with_address_schedule(
             continue;
         }
 
+        patches.push((day_name.as_str(), hours));
+    }
+
+    if patches.is_empty() {
+        return Cow::Borrowed(region);
+    }
+
+    let mut fact_obj = region_fact_obj.clone();
+    let mut data_obj = existing_data.cloned().unwrap_or_default();
+    for (day_name, hours) in patches {
         let mut day_groups = data_obj
             .get(day_name)
             .and_then(Value::as_object)
             .cloned()
             .unwrap_or_default();
         day_groups.insert(group_key.to_string(), Value::Object(hours.clone()));
-        data_obj.insert(day_name.clone(), Value::Object(day_groups));
-        changed = true;
-    }
-
-    if !changed {
-        return region.clone();
+        data_obj.insert(day_name.to_string(), Value::Object(day_groups));
     }
 
     fact_obj.insert("data".to_string(), Value::Object(data_obj));
@@ -719,7 +733,7 @@ pub fn with_address_schedule(
         }
     }
 
-    DtekDataApiRegionSchedule {
+    Cow::Owned(DtekDataApiRegionSchedule {
         source_id: region.source_id.clone(),
         region: region.region.clone(),
         affiliation: region.affiliation.clone(),
@@ -732,7 +746,7 @@ pub fn with_address_schedule(
         fact: Value::Object(fact_obj),
         preset: Value::Object(preset_obj),
         messages: region.messages.clone(),
-    }
+    })
 }
 
 /// Optional per-subscription lookup hints passed to [`to_legacy_region_snapshot`].
@@ -865,32 +879,45 @@ pub fn to_legacy_region_snapshot(
         results.insert(request.subscription_key.clone(), lookup);
     }
 
+    #[derive(serde::Serialize)]
+    struct LegacySchedulePayload<'a> {
+        #[serde(rename = "regionId")]
+        region_id: &'a str,
+        #[serde(rename = "regionAffiliation")]
+        region_affiliation: &'a str,
+        fact: &'a Value,
+        preset: &'a Value,
+    }
+
     let effective = if let [only_request] = requests {
         let key = &only_request.subscription_key;
         if let (Some(addr), Some(sel)) = (subscriptions_by_legacy_key.get(key), results.get(key)) {
-            with_address_schedule(region, addr, sel, now_utc)
+            with_address_schedule_cow(region, addr, sel, now_utc)
         } else {
-            region.clone()
+            Cow::Borrowed(region)
         }
     } else {
-        region.clone()
+        Cow::Borrowed(region)
     };
 
     let affiliation = hints.region_affiliation.unwrap_or(&region.affiliation);
-    let schedule_json = serde_json::json!({
-        "regionId": region_id,
-        "regionAffiliation": affiliation,
-        "fact": effective.fact,
-        "preset": effective.preset,
+    let schedule_json = serde_json::to_string(&LegacySchedulePayload {
+        region_id,
+        region_affiliation: affiliation,
+        fact: &effective.fact,
+        preset: &effective.preset,
     })
-    .to_string();
-    let source_schedule_json = serde_json::json!({
-        "regionId": region_id,
-        "regionAffiliation": affiliation,
-        "fact": region.fact,
-        "preset": region.preset,
-    })
-    .to_string();
+    .unwrap_or_default();
+    let source_schedule_json = match &effective {
+        Cow::Borrowed(_) => schedule_json.clone(),
+        Cow::Owned(_) => serde_json::to_string(&LegacySchedulePayload {
+            region_id,
+            region_affiliation: affiliation,
+            fact: &region.fact,
+            preset: &region.preset,
+        })
+        .unwrap_or_default(),
+    };
 
     DtekRegionSnapshot::ok(
         schedule_json,

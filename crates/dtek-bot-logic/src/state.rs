@@ -10,10 +10,11 @@
 //!   `getUpdates` long poll via `Arc<Notify>` so mutations apply promptly without races.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Timelike, Utc};
 use parking_lot::RwLock;
 use rand::Rng;
 use tokio::sync::{mpsc, oneshot, watch, Notify};
@@ -64,7 +65,9 @@ pub struct DataApiCacheUpdate {
     pub checkpoint: Option<BotDataApiBootstrapCheckpoint>,
     pub saved_bindings: Option<HashMap<String, BotDataApiBinding>>,
     pub saved_binding_upsert: Option<BotDataApiBinding>,
+    pub binding_cutovers: Option<HashMap<String, BotDataApiBindingCutoverState>>,
     pub cutover_upsert: Option<BotDataApiBindingCutoverState>,
+    pub regional_activations: Option<HashMap<String, String>>,
     pub regional_activation: Option<(String, String)>,
     pub operator_approvals: Option<HashMap<String, String>>,
 }
@@ -223,6 +226,7 @@ pub struct StateHandle {
     bot_user_id: Arc<RwLock<Option<i64>>>,
     publish_locks: Arc<RwLock<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     live_overlay: Arc<RwLock<LivePublicationOverlay>>,
+    schedule_change_epoch: Arc<AtomicU64>,
 }
 
 impl StateHandle {
@@ -230,6 +234,24 @@ impl StateHandle {
     #[must_use]
     pub fn snapshot(&self) -> Arc<BotPersistentState> {
         Arc::clone(&self.snapshots.borrow())
+    }
+
+    /// Returns the latest immutable snapshot of Data API routing metadata without cloning maps.
+    #[must_use]
+    pub fn data_api_routing_snapshot(&self) -> Arc<DataApiRoutingSnapshot> {
+        Arc::clone(&self.routing_snapshots.borrow())
+    }
+
+    /// Returns the monotonic epoch incremented whenever a regional or personal schedule change
+    /// hint arrives from Data API `ChangeFeed` or regular sync updates a subscription.
+    #[must_use]
+    pub fn schedule_change_epoch(&self) -> u64 {
+        self.schedule_change_epoch.load(Ordering::Acquire)
+    }
+
+    /// Signals background caches (such as reminder planners) that upstream schedule data changed.
+    pub fn bump_schedule_change_epoch(&self) -> u64 {
+        self.schedule_change_epoch.fetch_add(1, Ordering::AcqRel) + 1
     }
 
     /// Returns a lock-free snapshot of local Data API routing metadata (checkpoint, bindings,
@@ -552,12 +574,7 @@ impl QuietHoursCache {
         let Some(chat_windows) = snap.windows.get(chat_id.trim()) else {
             return false;
         };
-        let hour = now_utc
-            .with_timezone(&dtek_core::time::KYIV_TZ)
-            .format("%H")
-            .to_string()
-            .parse::<u32>()
-            .unwrap_or(0);
+        let hour = now_utc.with_timezone(&dtek_core::time::KYIV_TZ).hour();
         chat_windows
             .iter()
             .any(|&(start, end)| is_within_quiet_hours(hour, start, end))
@@ -635,6 +652,7 @@ impl BotRuntimeState {
             bot_user_id: Arc::clone(&bot_user_id),
             publish_locks,
             live_overlay: Arc::clone(&live_overlay),
+            schedule_change_epoch: Arc::new(AtomicU64::new(1)),
         };
 
         let runtime = Self {
@@ -740,7 +758,6 @@ impl BotRuntimeState {
     /// Publishes an immutable snapshot to all background loops.
     pub fn publish_snapshot(&self) {
         let _ = self.snapshot_tx.send(Arc::new(self.persistent.clone()));
-        self.publish_routing_snapshot();
     }
 
     /// Publishes an immutable Data API routing snapshot to all background loops.
@@ -797,18 +814,30 @@ impl BotRuntimeState {
                             == patch.expected_target
                             && owner_rev == patch.expected_owner_revision
                         {
-                            sub.group_key = patch.group_key;
-                            sub.group_label = patch.group_label;
-                            sub.last_confirmed_group_key = patch.last_confirmed_group_key;
-                            sub.last_confirmed_line_count = patch.last_confirmed_line_count;
-                            sub.line_selection_needs_confirmation =
-                                patch.line_selection_needs_confirmation;
-                            sub.selected_line_id = patch.selected_line_id;
-                            sub.last_outage_info_text = patch.last_outage_info_text;
-                            sub.last_outage_info_change_key = patch.last_outage_info_change_key;
-                            sub.updated_at_utc = patch.updated_at_utc;
-                            self.state_dirty = true;
-                            mutated = true;
+                            let changed = sub.group_key != patch.group_key
+                                || sub.group_label != patch.group_label
+                                || sub.last_confirmed_group_key != patch.last_confirmed_group_key
+                                || sub.last_confirmed_line_count != patch.last_confirmed_line_count
+                                || sub.line_selection_needs_confirmation
+                                    != patch.line_selection_needs_confirmation
+                                || sub.selected_line_id != patch.selected_line_id
+                                || sub.last_outage_info_text != patch.last_outage_info_text
+                                || sub.last_outage_info_change_key
+                                    != patch.last_outage_info_change_key;
+                            if changed {
+                                sub.group_key = patch.group_key;
+                                sub.group_label = patch.group_label;
+                                sub.last_confirmed_group_key = patch.last_confirmed_group_key;
+                                sub.last_confirmed_line_count = patch.last_confirmed_line_count;
+                                sub.line_selection_needs_confirmation =
+                                    patch.line_selection_needs_confirmation;
+                                sub.selected_line_id = patch.selected_line_id;
+                                sub.last_outage_info_text = patch.last_outage_info_text;
+                                sub.last_outage_info_change_key = patch.last_outage_info_change_key;
+                                sub.updated_at_utc = patch.updated_at_utc;
+                                self.state_dirty = true;
+                                mutated = true;
+                            }
                         }
                     }
                 }
@@ -895,15 +924,22 @@ impl BotRuntimeState {
                     clear_owner_notified,
                 } => {
                     if let Some(sub) = self.persistent.subscriptions.get_mut(&subscription_id) {
-                        sub.last_sync_error = last_sync_error;
-                        if clear_owner_notified {
-                            sub.last_owner_notified_sync_error = None;
+                        let next_owner_notified = if clear_owner_notified {
+                            None
                         } else if let Some(notified) = last_owner_notified_sync_error {
-                            sub.last_owner_notified_sync_error = Some(notified);
+                            Some(notified)
+                        } else {
+                            sub.last_owner_notified_sync_error.clone()
+                        };
+                        if sub.last_sync_error != last_sync_error
+                            || sub.last_owner_notified_sync_error != next_owner_notified
+                        {
+                            sub.last_sync_error = last_sync_error;
+                            sub.last_owner_notified_sync_error = next_owner_notified;
+                            sub.updated_at_utc = Utc::now();
+                            self.state_dirty = true;
+                            mutated = true;
                         }
-                        sub.updated_at_utc = Utc::now();
-                        self.state_dirty = true;
-                        mutated = true;
                     }
                 }
                 StateCommand::ClearObsoleteManualGroup {
@@ -1028,7 +1064,9 @@ impl BotRuntimeState {
                         checkpoint,
                         saved_bindings,
                         saved_binding_upsert,
+                        binding_cutovers,
                         cutover_upsert,
+                        regional_activations,
                         regional_activation,
                         operator_approvals,
                     } = *update;
@@ -1042,11 +1080,20 @@ impl BotRuntimeState {
                         self.data_api_saved_bindings
                             .insert(binding.legacy_subscription_id.clone(), binding);
                     }
+                    if let Some(cutovers) = binding_cutovers {
+                        self.data_api_binding_cutovers = cutovers
+                            .into_iter()
+                            .filter(|(_, c)| c.activated_at_utc.is_some())
+                            .collect();
+                    }
                     if let Some(cutover) = cutover_upsert {
                         if cutover.activated_at_utc.is_some() {
                             self.data_api_binding_cutovers
                                 .insert(cutover.binding.legacy_subscription_id.clone(), cutover);
                         }
+                    }
+                    if let Some(activations) = regional_activations {
+                        self.data_api_regional_activations = activations;
                     }
                     if let Some((sub_id, fp)) = regional_activation {
                         self.data_api_regional_activations.insert(sub_id, fp);
@@ -1072,7 +1119,8 @@ impl BotRuntimeState {
 
         if mutated {
             self.publish_snapshot();
-        } else if routing_mutated {
+        }
+        if routing_mutated {
             self.publish_routing_snapshot();
         }
         if overlay_watermark > 0 {
@@ -1996,5 +2044,99 @@ mod tests {
             .is_ok());
         runtime.drain_commands();
         assert!(!runtime.persistent.subscriptions.contains_key("S_RACE"));
+    }
+
+    #[test]
+    fn noop_sync_patch_and_set_sync_error_do_not_dirty_state() {
+        let (mut runtime, handle) = BotRuntimeState::new();
+        let t0 = Utc.with_ymd_and_hms(2026, 6, 1, 10, 0, 0).unwrap();
+        let t1 = Utc.with_ymd_and_hms(2026, 6, 1, 10, 5, 0).unwrap();
+
+        let mut sub = ChannelSubscriptionState {
+            subscription_id: "S_NOOP".into(),
+            owner_user_id: 42,
+            region_id: "kyiv".into(),
+            street: "Хрещатик".into(),
+            house: "1".into(),
+            group_key: Some("GPV1.1".into()),
+            group_label: Some("Група 1.1".into()),
+            last_confirmed_group_key: Some("GPV1.1".into()),
+            last_confirmed_line_count: 1,
+            selected_line_id: "1".into(),
+            enabled: true,
+            updated_at_utc: t0,
+            ..ChannelSubscriptionState::default()
+        };
+        let target = crate::publication::interactive_sync_target(&sub);
+        sub.last_sync_error = None;
+        sub.last_owner_notified_sync_error = None;
+        runtime.persistent.subscriptions.insert("S_NOOP".into(), sub);
+        runtime.publish_snapshot();
+        runtime.state_dirty = false;
+
+        // Identical sync patch and clearing an already-empty error must be complete no-ops.
+        handle
+            .record_subscription_sync_patch(SubscriptionSyncPatch {
+                subscription_id: "S_NOOP".into(),
+                expected_target: target.clone(),
+                expected_owner_revision: 0,
+                group_key: Some("GPV1.1".into()),
+                group_label: Some("Група 1.1".into()),
+                last_confirmed_group_key: Some("GPV1.1".into()),
+                last_confirmed_line_count: 1,
+                line_selection_needs_confirmation: false,
+                selected_line_id: "1".into(),
+                last_outage_info_text: None,
+                last_outage_info_change_key: None,
+                updated_at_utc: t1,
+            })
+            .unwrap();
+        handle
+            .post(StateCommand::SetSyncError {
+                subscription_id: "S_NOOP".into(),
+                last_sync_error: None,
+                last_owner_notified_sync_error: None,
+                clear_owner_notified: true,
+            })
+            .unwrap();
+        runtime.drain_commands();
+
+        assert!(
+            !runtime.state_dirty,
+            "no-op patch and clear must not mark state dirty"
+        );
+        assert_eq!(runtime.persistent.subscriptions["S_NOOP"].updated_at_utc, t0);
+
+        // Actual field change MUST mark state dirty and update `updated_at_utc`.
+        handle
+            .record_subscription_sync_patch(SubscriptionSyncPatch {
+                subscription_id: "S_NOOP".into(),
+                expected_target: target,
+                expected_owner_revision: 0,
+                group_key: Some("GPV2.1".into()),
+                group_label: Some("Група 2.1".into()),
+                last_confirmed_group_key: Some("GPV2.1".into()),
+                last_confirmed_line_count: 1,
+                line_selection_needs_confirmation: false,
+                selected_line_id: "1".into(),
+                last_outage_info_text: None,
+                last_outage_info_change_key: None,
+                updated_at_utc: t1,
+            })
+            .unwrap();
+        runtime.drain_commands();
+        assert!(runtime.state_dirty);
+        assert_eq!(runtime.persistent.subscriptions["S_NOOP"].updated_at_utc, t1);
+        assert_eq!(
+            runtime.persistent.subscriptions["S_NOOP"]
+                .group_key
+                .as_deref(),
+            Some("GPV2.1")
+        );
+
+        let e0 = handle.schedule_change_epoch();
+        let e1 = handle.bump_schedule_change_epoch();
+        assert_eq!(e1, e0 + 1);
+        assert_eq!(handle.schedule_change_epoch(), e1);
     }
 }

@@ -2956,3 +2956,121 @@ async fn obsolete_manual_group_migrates_address_sub_and_notifies_group_only_once
         "second sync tick must not re-notify owner for already-notified obsolete group"
     );
 }
+
+#[tokio::test]
+async fn reminder_loop_cache_skips_idle_polls_and_refreshes_on_epoch_and_due_window() {
+    let harness = MockBotHarness::new();
+    let ports = harness.ports();
+    let mut cfg = sample_config();
+    enable_data_api(&mut cfg);
+    let (mut runtime, handle) = BotRuntimeState::new();
+    handle.set_bot_user_id(999_001);
+    let cooldowns = ChatCooldownTracker::new();
+
+    // Outage starts at 14:00 Kyiv = 11:00 UTC on 2026-06-01 (hour slot 15 in 1-based Kyiv schedule).
+    // With reminder_minutes = 15, due_at_utc = 10:45:00 UTC.
+    let t_early = Utc.with_ymd_and_hms(2026, 6, 1, 7, 0, 0).unwrap();
+    let today_ep = local_day_epoch(t_early.with_timezone(&KYIV_TZ).date_naive(), KYIV_TZ);
+    let (_, sched_root) = build_schedule_json(
+        today_ep,
+        None,
+        &[15, 16],
+        &[],
+        None,
+        None,
+        "01.06.2026 09:00",
+    );
+    harness.data_api.regions.lock().insert(
+        "dtek-kyiv".into(),
+        DtekDataApiRegionSchedule {
+            source_id: "dtek-kyiv".into(),
+            region: "kyiv".into(),
+            affiliation: "м. Київ".into(),
+            source_url: "https://www.dtek-kem.com.ua/ua/shutdowns".into(),
+            snapshot_id: 100,
+            observed_at: t_early.to_rfc3339(),
+            last_checked_at: Some(t_early.to_rfc3339()),
+            schedule_source: None,
+            is_stale: false,
+            fact: sched_root["fact"].clone(),
+            preset: sched_root["preset"].clone(),
+            messages: Value::Null,
+        },
+    );
+
+    let mut sub = make_subscription("S_REM_CACHE", 701, "701");
+    sub.manual_group_key = Some("GPV1.1".into());
+    sub.group_key = Some("GPV1.1".into());
+    sub.reminder_minutes = 15;
+    sub.reminder_configured_at_utc = Some(t_early - Duration::hours(1));
+    register_sub(&mut runtime, &sub);
+
+    let mut cache = ReminderLoopCache::default();
+
+    // 1. Cold tick: observes & caches occurrence, does not send yet.
+    let out1 = run_schedule_reminder_tick_with_cache(
+        &ports, &handle, &cfg, &cooldowns, &mut cache, t_early,
+    )
+    .await
+    .unwrap();
+    assert_eq!(out1.checked, 1);
+    assert_eq!(out1.sent, 0);
+    assert_eq!(cache.len(), 1);
+    let calls_after_1 = harness.data_api.get_region_calls.lock().len();
+    assert_eq!(calls_after_1, 1);
+
+    // 2. Idle tick 15s later (outage still ~3h45m away): MUST hit cache with ZERO Data API calls!
+    let out2 = run_schedule_reminder_tick_with_cache(
+        &ports,
+        &handle,
+        &cfg,
+        &cooldowns,
+        &mut cache,
+        t_early + Duration::seconds(15),
+    )
+    .await
+    .unwrap();
+    assert_eq!(out2.sent, 0);
+    assert_eq!(
+        harness.data_api.get_region_calls.lock().len(),
+        calls_after_1,
+        "idle reminder tick far from due window must not hit Data API"
+    );
+
+    // 3. ChangeFeed bumps schedule_change_epoch: next tick MUST re-fetch immediately!
+    handle.bump_schedule_change_epoch();
+    let _ = run_schedule_reminder_tick_with_cache(
+        &ports,
+        &handle,
+        &cfg,
+        &cooldowns,
+        &mut cache,
+        t_early + Duration::seconds(30),
+    )
+    .await
+    .unwrap();
+    let calls_after_epoch = harness.data_api.get_region_calls.lock().len();
+    assert_eq!(
+        calls_after_epoch,
+        calls_after_1 + 1,
+        "bumping schedule_change_epoch must immediately trigger a fresh reminder fetch"
+    );
+
+    // 4. At due_at_utc (10:45:05 UTC) without any epoch bump: MUST bypass cache, fetch fresh
+    // region schedule, and deliver the reminder on time!
+    let t_due = Utc.with_ymd_and_hms(2026, 6, 1, 10, 45, 5).unwrap();
+    if let Some(region) = harness.data_api.regions.lock().get_mut("dtek-kyiv") {
+        region.last_checked_at = Some(t_due.to_rfc3339());
+    }
+    let out_due = run_schedule_reminder_tick_with_cache(
+        &ports, &handle, &cfg, &cooldowns, &mut cache, t_due,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        harness.data_api.get_region_calls.lock().len(),
+        calls_after_epoch + 1,
+        "approaching due window must bypass cache and fetch live schedule"
+    );
+    assert_eq!(out_due.sent, 1, "due reminder must be delivered on time");
+}

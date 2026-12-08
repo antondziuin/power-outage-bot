@@ -1679,7 +1679,15 @@ async fn find_address_hint_candidates(
     let db_path = config.state_db_path();
     let bot_id =
         crate::data_api::resolve_data_api_bot_id(state.bot_user_id(), &config.bot.bot_token);
-    let bindings = ports.data_api_store.get_bindings(&db_path, bot_id).await?;
+    let routing_snap = state.data_api_routing_snapshot();
+    let fallback_bindings = if routing_snap.saved_bindings.is_empty() {
+        Some(ports.data_api_store.get_bindings(&db_path, bot_id).await?)
+    } else {
+        None
+    };
+    let bindings = fallback_bindings
+        .as_ref()
+        .unwrap_or(&routing_snap.saved_bindings);
     let enabled = state.enabled_subscriptions_snapshot();
 
     let mut out = Vec::new();
@@ -1724,6 +1732,8 @@ async fn fetch_raw_regional_probe(
         if let (Some(api), Some(source_id)) =
             (&ports.data_api, source_id_for_region(&state.region_id))
         {
+            // Probes are the authoritative freshness check — always bypass the short-TTL region cache.
+            api.invalidate_region_cache(source_id);
             return match api.get_region(source_id).await {
                 Ok(region) => data_api_region_to_legacy_snapshot(
                     &state.region_id,
@@ -1970,15 +1980,23 @@ async fn evaluate_regional_house(
         ctx.state.bot_user_id(),
         &ctx.config.bot.bot_token,
     );
-    let bindings = match ctx
-        .ports
-        .data_api_store
-        .get_bindings(&db_path, bot_id)
-        .await
-    {
-        Ok(b) => b,
-        Err(_) => return Some("house-unreadable"),
+    let routing_snap = ctx.state.data_api_routing_snapshot();
+    let fallback_bindings = if routing_snap.saved_bindings.is_empty() {
+        match ctx
+            .ports
+            .data_api_store
+            .get_bindings(&db_path, bot_id)
+            .await
+        {
+            Ok(b) => Some(b),
+            Err(_) => return Some("house-unreadable"),
+        }
+    } else {
+        None
     };
+    let bindings = fallback_bindings
+        .as_ref()
+        .unwrap_or(&routing_snap.saved_bindings);
     let Some(binding) = bindings.get(&sub.subscription_id) else {
         return Some("house-inactive");
     };
@@ -2000,11 +2018,22 @@ async fn evaluate_regional_house(
             .map(str::trim)
             .filter(|a| !a.is_empty())
         {
-            let _ = ctx
+            if ctx
                 .ports
                 .data_api_store
                 .backfill_binding_address_id(&db_path, bot_id, &sub.subscription_id, addr_id)
-                .await;
+                .await
+                .is_ok()
+            {
+                let mut updated = binding.clone();
+                updated.address_id = Some(addr_id.to_string());
+                let _ = ctx.state.post(StateCommand::UpdateDataApiCache(Box::new(
+                    crate::state::DataApiCacheUpdate {
+                        saved_binding_upsert: Some(updated),
+                        ..Default::default()
+                    },
+                )));
+            }
         }
     }
     if !row.enabled || !row.monitoring_active || !data_api_address_matches(sub, &row) {

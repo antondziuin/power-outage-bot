@@ -442,6 +442,21 @@ pub trait DataApiPort: Send + Sync {
         &self,
         cursor: Option<&DataApiChangeCursor>,
     ) -> BotResult<DataApiChangePage>;
+
+    /// Drops any short-TTL in-memory cached region schedule for `source_id`
+    /// (called on change-feed hints and explicit regional probes).
+    fn invalidate_region_cache(&self, _source_id: &str) {}
+
+    /// Drops cached per-user subscription entries for `telegram_id` (or a single
+    /// `subscription_id` when specified).
+    fn invalidate_subscription_cache(&self, _telegram_id: i64, _subscription_id: Option<i64>) {}
+
+    /// Drops cached per-user subscription entries matching `address_id` (and any
+    /// entry without an `address_id`) on address-level change-feed hints.
+    fn invalidate_subscription_cache_by_address(&self, _address_id: &str) {}
+
+    /// Clears all short-TTL in-memory Data API read caches (e.g. on change-feed reset).
+    fn invalidate_all_caches(&self) {}
 }
 
 /// Pluggable schedule & address collector port (Mykolaiv REST API + future direct hook, ADR-002).

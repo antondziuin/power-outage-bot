@@ -519,37 +519,27 @@ pub async fn restore_local_connection_state(
     Ok(routing)
 }
 
-/// Pushes the restored `DataApiRoutingState` into `BotRuntimeState` via `StateCommand::UpdateDataApiCache`.
+/// Pushes the restored `DataApiRoutingState` into `BotRuntimeState` in a single batched `StateCommand::UpdateDataApiCache`.
 pub fn sync_routing_state_to_handle(
     routing: &DataApiRoutingState,
     state_handle: &StateHandle,
 ) -> BotResult<()> {
+    let activated_cutovers = routing
+        .binding_cutovers
+        .iter()
+        .filter(|(_, c)| c.activated_at_utc.is_some())
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
     state_handle.post(StateCommand::UpdateDataApiCache(Box::new(
         DataApiCacheUpdate {
             checkpoint: routing.checkpoint.clone(),
             saved_bindings: Some(routing.saved_bindings.clone()),
+            binding_cutovers: Some(activated_cutovers),
+            regional_activations: Some(routing.regional_activations.clone()),
             operator_approvals: Some(routing.operator_approvals.clone()),
             ..DataApiCacheUpdate::default()
         },
     )))?;
-    for cutover in routing.binding_cutovers.values() {
-        if cutover.activated_at_utc.is_some() {
-            state_handle.post(StateCommand::UpdateDataApiCache(Box::new(
-                DataApiCacheUpdate {
-                    cutover_upsert: Some(cutover.clone()),
-                    ..DataApiCacheUpdate::default()
-                },
-            )))?;
-        }
-    }
-    for (sub_id, fp) in &routing.regional_activations {
-        state_handle.post(StateCommand::UpdateDataApiCache(Box::new(
-            DataApiCacheUpdate {
-                regional_activation: Some((sub_id.clone(), fp.clone())),
-                ..DataApiCacheUpdate::default()
-            },
-        )))?;
-    }
     Ok(())
 }
 

@@ -690,6 +690,7 @@ pub struct MockDataApiPort {
     pub change_pages: Mutex<VecDeque<DataApiChangePage>>,
     pub reported_statuses: Mutex<Vec<(i64, bool)>>,
     pub region_error: Mutex<Option<MockDataApiError>>,
+    pub get_region_calls: Mutex<Vec<String>>,
 }
 
 #[async_trait]
@@ -899,6 +900,7 @@ impl DataApiPort for MockDataApiPort {
     }
 
     async fn get_region(&self, source_id: &str) -> BotResult<DtekDataApiRegionSchedule> {
+        self.get_region_calls.lock().push(source_id.to_string());
         if let Some(err) = self.region_error.lock().clone() {
             return Err(BotLogicError::DataApi {
                 classification: err.classification,
