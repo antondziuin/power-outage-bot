@@ -15,7 +15,9 @@ use uuid::Uuid;
 
 use crate::dotnet_compat::{format_dotnet_offset_o, parse_dotnet_datetime_utc};
 use crate::error::{StorageError, StorageResult};
-use crate::sqlite::{ensure_column_exists, normalize_db_path, open_rw_create, run_blocking};
+use crate::sqlite::{
+    ensure_column_exists, normalize_db_path, open_read_only, open_rw_create, run_blocking,
+};
 
 #[derive(Debug, Clone)]
 struct Baseline {
@@ -335,6 +337,54 @@ impl ScheduleDeliveryMetricsStore {
     pub async fn initialize(&self, database_path: &Path) -> StorageResult<()> {
         let _gate = self.gate.lock().await;
         self.initialize_locked(database_path).await
+    }
+
+    /// Lightweight read-only query for the most recent `limit` delivery update summaries.
+    ///
+    /// Unlike `initialize()`, this reads ONLY `schedule_delivery_updates` without loading
+    /// tens of thousands of `schedule_delivery_recipients` rows or taking DDL write locks.
+    pub async fn load_recent_metrics_from_disk(
+        database_path: &Path,
+        limit: usize,
+    ) -> StorageResult<Vec<ScheduleDeliveryMetric>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let path = normalize_db_path(database_path)?;
+        if !path.exists() {
+            return Ok(Vec::new());
+        }
+        run_blocking(move || load_recent_updates_read_only(&path, limit)).await
+    }
+
+    /// Lightweight read-only query for recipient diagnostics of a single `update_id`.
+    ///
+    /// Unlike `initialize()`, this queries ONLY rows matching `update_id` via its primary key
+    /// instead of deserializing the entire `schedule_delivery_recipients` table.
+    pub async fn load_recipients_from_disk(
+        database_path: &Path,
+        update_id: &str,
+    ) -> StorageResult<Vec<ScheduleDeliveryRecipientSnapshot>> {
+        let trimmed = update_id.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let path = normalize_db_path(database_path)?;
+        if !path.exists() {
+            return Ok(Vec::new());
+        }
+        let uid = trimmed.to_owned();
+        let fallback_path = path.clone();
+        match run_blocking(move || load_update_recipients_read_only(&path, &uid)).await {
+            Ok(Some(rows)) => Ok(rows),
+            Ok(None) => {
+                // Legacy schema missing newer recipient columns; fall back to full migration path.
+                let fresh = Self::new();
+                fresh.initialize(&fallback_path).await?;
+                Ok(fresh.recipient_snapshot(trimmed))
+            }
+            Err(err) => Err(err),
+        }
     }
 
     async fn initialize_locked(&self, database_path: &Path) -> StorageResult<()> {
@@ -1608,6 +1658,97 @@ fn load_all_from_disk(path: &Path) -> StorageResult<LoadedMetricsState> {
     }
 
     Ok((baselines, updates, max_seq))
+}
+
+fn sqlite_table_exists(conn: &rusqlite::Connection, table_name: &str) -> StorageResult<bool> {
+    let exists: Option<i32> = conn
+        .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1;")?
+        .query_row(params![table_name], |row| row.get(0))
+        .ok();
+    Ok(exists.is_some())
+}
+
+fn load_recent_updates_read_only(
+    path: &Path,
+    limit: usize,
+) -> StorageResult<Vec<ScheduleDeliveryMetric>> {
+    let conn = open_read_only(path, 5_000)?;
+    if !sqlite_table_exists(&conn, "schedule_delivery_updates")? {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare("SELECT rowid, metric_json FROM schedule_delivery_updates;")?;
+    let mut rows = stmt.query([])?;
+    let mut entries: Vec<(i64, ScheduleDeliveryMetric)> = Vec::new();
+    while let Some(row) = rows.next()? {
+        let seq: i64 = row.get(0)?;
+        let json: String = row.get(1)?;
+        let wire: ScheduleDeliveryMetricWire = serde_json::from_str(&json)?;
+        entries.push((seq, ScheduleDeliveryMetric::from(wire)));
+    }
+    entries.sort_by(|a, b| {
+        b.1.detected_at_utc
+            .cmp(&a.1.detected_at_utc)
+            .then_with(|| b.0.cmp(&a.0))
+    });
+    entries.truncate(limit);
+    Ok(entries.into_iter().map(|(_, m)| m).collect())
+}
+
+fn load_update_recipients_read_only(
+    path: &Path,
+    update_id: &str,
+) -> StorageResult<Option<Vec<ScheduleDeliveryRecipientSnapshot>>> {
+    let conn = open_read_only(path, 5_000)?;
+    if !sqlite_table_exists(&conn, "schedule_delivery_recipients")? {
+        return Ok(Some(Vec::new()));
+    }
+    let mut stmt = match conn.prepare(
+        "SELECT subscription_id, status, accepted_at_utc, first_accepted_at_utc, publication_key, progress_json
+         FROM schedule_delivery_recipients
+         WHERE update_id = ?1;",
+    ) {
+        Ok(s) => s,
+        Err(rusqlite::Error::SqliteFailure(_, Some(ref msg)))
+            if msg.contains("no such column") =>
+        {
+            return Ok(None);
+        }
+        Err(err) => return Err(err.into()),
+    };
+    let mut rows = stmt.query(params![update_id])?;
+    let mut result = Vec::new();
+    while let Some(row) = rows.next()? {
+        let sub_id: String = row.get(0)?;
+        let status: String = row.get(1)?;
+        let accepted_raw: Option<String> = row.get(2)?;
+        let _first_raw: Option<String> = row.get(3)?;
+        let publication_key: Option<String> = row.get(4)?;
+        let progress_raw: Option<String> = row.get(5)?;
+
+        let accepted_at_utc = match accepted_raw {
+            Some(raw) => parse_dotnet_datetime_utc(&raw),
+            None => None,
+        };
+        let progress = match progress_raw {
+            Some(raw) => {
+                let wire: RecipientProgressWire = serde_json::from_str(&raw)?;
+                ScheduleDeliveryRecipientProgress::from(wire)
+            }
+            None => ScheduleDeliveryRecipientProgress {
+                reason_code: "unknown".to_owned(),
+                has_complete_attempt_history: false,
+                ..ScheduleDeliveryRecipientProgress::default()
+            },
+        };
+        result.push(ScheduleDeliveryRecipientSnapshot {
+            subscription_id: sub_id,
+            status,
+            accepted_at_utc,
+            progress,
+            publication_key,
+        });
+    }
+    Ok(Some(result))
 }
 
 fn save_baseline(tx: &Transaction<'_>, source_key: &str, value: &Baseline) -> StorageResult<()> {

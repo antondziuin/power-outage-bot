@@ -1105,3 +1105,140 @@ async fn admin_compact_callbacks_private_chat_guard_and_historical_replay() {
     assert_eq!(failures, 0);
     assert_eq!(changes.len(), 1);
 }
+
+#[tokio::test]
+async fn admin_audience_skips_private_get_chat_and_negative_caches_failures_within_ttl() {
+    let harness = MockBotHarness::new();
+    let ports = harness.ports();
+    let config = test_config();
+    let (state, _handle, admin) = new_runtime();
+
+    {
+        let mut st = state.borrow_mut();
+        // 5 private chats -> must resolve locally with 0 Telegram API calls.
+        for i in 1..=5_i64 {
+            let sub = make_subscription(
+                &format!("SPRIV{i}"),
+                7000 + i,
+                &(7000 + i).to_string(),
+                "Київ, 1",
+                true,
+            );
+            st.persistent
+                .subscriptions
+                .insert(sub.subscription_id.clone(), sub);
+        }
+        // 1 healthy public channel, 1 dead/kicked channel, 1 channel where member_count fails.
+        for (sid, cid) in [
+            ("SCHAN_OK", "-100111"),
+            ("SCHAN_DEAD", "-100222"),
+            ("SCHAN_NOCNT", "-100333"),
+        ] {
+            let sub = make_subscription(sid, 7001, cid, "Київ, 2", true);
+            st.persistent
+                .subscriptions
+                .insert(sub.subscription_id.clone(), sub);
+        }
+    }
+
+    harness.telegram.chats.lock().insert(
+        "-100111".to_string(),
+        TelegramChatInfo {
+            success: true,
+            chat_id: Some("-100111".to_string()),
+            chat_type: Some("channel".to_string()),
+            title: Some("Healthy Channel".to_string()),
+            username: Some("healthy_chan".to_string()),
+            is_forum: None,
+            error_text: None,
+            status_code: Some(200),
+        },
+    );
+    harness.telegram.chats.lock().insert(
+        "-100222".to_string(),
+        TelegramChatInfo {
+            success: false,
+            chat_id: None,
+            chat_type: None,
+            title: None,
+            username: None,
+            is_forum: None,
+            error_text: Some("Forbidden: bot was kicked".to_string()),
+            status_code: Some(403),
+        },
+    );
+    harness.telegram.chats.lock().insert(
+        "-100333".to_string(),
+        TelegramChatInfo {
+            success: true,
+            chat_id: Some("-100333".to_string()),
+            chat_type: Some("channel".to_string()),
+            title: Some("No Count Channel".to_string()),
+            username: None,
+            is_forum: None,
+            error_text: None,
+            status_code: Some(200),
+        },
+    );
+    harness.telegram.chat_member_counts.lock().insert(
+        "-100333".to_string(),
+        dtek_core::models::TelegramChatMemberCountInfo {
+            success: false,
+            member_count: None,
+            error_text: Some("Bad Request: chat not found".to_string()),
+            status_code: Some(400),
+        },
+    );
+
+    let totals1 = build_admin_audience_totals(&state, &admin, &ports, &config).await;
+    assert_eq!(totals1.private_chats, 5);
+    assert_eq!(totals1.channel_chats, 2);
+    assert_eq!(totals1.channel_audience, 10);
+    assert_eq!(totals1.chats_with_failed_stats, 2); // -100222 failed getChat + -100333 failed member_count
+    assert_eq!(totals1.total_audience, 15);
+
+    // Private chats must never trigger getChat or getChatMemberCount.
+    let first_get_chats = harness.telegram.get_chat_calls.lock().clone();
+    assert_eq!(first_get_chats.len(), 3);
+    assert!(!first_get_chats.iter().any(|c| !c.starts_with('-')));
+
+    // Second open within TTL: ALL entries (including failed -100222 and no-count -100333) are cached -> 0 calls!
+    harness.telegram.get_chat_calls.lock().clear();
+    harness.telegram.get_chat_member_count_calls.lock().clear();
+    let totals2 = build_admin_audience_totals(&state, &admin, &ports, &config).await;
+    assert_eq!(totals2, totals1);
+    assert!(harness.telegram.get_chat_calls.lock().is_empty());
+    assert!(harness.telegram.get_chat_member_count_calls.lock().is_empty());
+
+    // Simulate TTL expiry on healthy channel -100111 followed by transient getChat failure:
+    // must keep last known good member_count (10) and advance fetched_at_utc so next click doesn't retry.
+    {
+        let mut st = state.borrow_mut();
+        if let Some(entry) = st.admin_chat_insights.get_mut("-100111") {
+            entry.fetched_at_utc = Utc::now() - Duration::minutes(20);
+        }
+    }
+    harness.telegram.chats.lock().insert(
+        "-100111".to_string(),
+        TelegramChatInfo {
+            success: false,
+            chat_id: None,
+            chat_type: None,
+            title: None,
+            username: None,
+            is_forum: None,
+            error_text: Some("Transient timeout".to_string()),
+            status_code: Some(504),
+        },
+    );
+
+    let totals3 = build_admin_audience_totals(&state, &admin, &ports, &config).await;
+    assert_eq!(totals3.channel_audience, 10);
+    assert_eq!(harness.telegram.get_chat_calls.lock().len(), 1);
+
+    // Next click immediately after transient failure must NOT retry -100111 again within TTL.
+    harness.telegram.get_chat_calls.lock().clear();
+    let totals4 = build_admin_audience_totals(&state, &admin, &ports, &config).await;
+    assert_eq!(totals4.channel_audience, 10);
+    assert!(harness.telegram.get_chat_calls.lock().is_empty());
+}

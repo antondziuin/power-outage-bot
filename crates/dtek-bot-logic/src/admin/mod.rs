@@ -77,6 +77,7 @@ pub const TELEGRAM_TEXT_SAFE_MAX_LEN: usize = 3900;
 pub const ADMIN_CHAT_INSIGHTS_TTL_SECS: i64 = 15 * 60;
 pub const ADMIN_CHAT_INSIGHTS_CLEANUP_INTERVAL_SECS: i64 = 5 * 60;
 pub const ADMIN_CHAT_INSIGHTS_MAX_ENTRIES: usize = 2000;
+pub const ADMIN_CHAT_INSIGHTS_FETCH_CONCURRENCY: usize = 8;
 pub const ADMIN_BROADCAST_TIMEOUT_SECS: i64 = 30 * 60;
 
 /// Shared borrowed runtime references passed into admin handlers and views.
@@ -111,6 +112,7 @@ pub struct AdminBroadcastMeta {
 pub struct AdminRuntime {
     pub broadcast_meta: HashMap<i64, AdminBroadcastMeta>,
     pub chat_types: HashMap<String, String>,
+    pub audience_checked_at: HashMap<String, DateTime<Utc>>,
     pub next_insights_cleanup_utc: DateTime<Utc>,
     pub active_job_keys: Arc<Mutex<HashSet<String>>>,
     pub background_jobs: Vec<JoinHandle<()>>,

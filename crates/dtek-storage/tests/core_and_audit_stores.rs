@@ -1316,6 +1316,42 @@ async fn house_outage_reminders_metrics_and_assistant_context() {
     assert_eq!(snap[0].first_delivery_milliseconds, Some(2000.0));
     assert_eq!(snap[0].worst_queue_wait_milliseconds, Some(1000.0));
 
+    // Verify fast read-only queries match full initialize() snapshot & recipients.
+    let fast_metrics = ScheduleDeliveryMetricsStore::load_recent_metrics_from_disk(&state_db, 10)
+        .await
+        .unwrap();
+    assert_eq!(fast_metrics.len(), 1);
+    assert_eq!(fast_metrics[0].update_id, snap[0].update_id);
+    assert_eq!(fast_metrics[0].delivered, snap[0].delivered);
+    assert_eq!(fast_metrics[0].excluded, snap[0].excluded);
+    assert_eq!(
+        fast_metrics[0].worst_queue_wait_milliseconds,
+        snap[0].worst_queue_wait_milliseconds
+    );
+    let fast_recipients = ScheduleDeliveryMetricsStore::load_recipients_from_disk(
+        &state_db,
+        &snap[0].update_id,
+    )
+    .await
+    .unwrap();
+    let full_recipients = restarted.recipient_snapshot(&snap[0].update_id);
+    assert_eq!(fast_recipients.len(), full_recipients.len());
+    assert_eq!(fast_recipients.len(), 2);
+
+    let missing_db = tmp.path().join("does-not-exist.db");
+    assert!(
+        ScheduleDeliveryMetricsStore::load_recent_metrics_from_disk(&missing_db, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        ScheduleDeliveryMetricsStore::load_recipients_from_disk(&missing_db, &snap[0].update_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
     // Verify 100 updates retained per source (and cascades recipients)
     for version in 2..=105 {
         days.insert(1, format!("v{version}"));

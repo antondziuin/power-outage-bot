@@ -11,6 +11,7 @@ use std::rc::Rc;
 
 use chrono::{DateTime, Duration, Utc};
 use chrono_tz::Tz;
+use futures_util::stream::{self, StreamExt};
 use tracing::info;
 
 use dtek_core::comparers::ordinal_ignore_case_cmp;
@@ -20,9 +21,9 @@ use crate::admin::{
     diagnostic_text, format_admin_timestamp, format_topic_display_text,
     resolve_subscription_group_text_for_ui, send_or_edit_inline_keyboard, send_private_text_safe,
     truncate_diagnostic_text, truncate_text_for_message, AdminRuntime, ADMIN_ADDRESSES_PAGE_SIZE,
-    ADMIN_CHAT_INSIGHTS_CLEANUP_INTERVAL_SECS, ADMIN_CHAT_INSIGHTS_MAX_ENTRIES,
-    ADMIN_CHAT_INSIGHTS_TTL_SECS, ADMIN_USERS_PAGE_SIZE, ADMIN_USER_BUTTON_TEXT_MAX_LEN,
-    TELEGRAM_TEXT_SAFE_MAX_LEN,
+    ADMIN_CHAT_INSIGHTS_CLEANUP_INTERVAL_SECS, ADMIN_CHAT_INSIGHTS_FETCH_CONCURRENCY,
+    ADMIN_CHAT_INSIGHTS_MAX_ENTRIES, ADMIN_CHAT_INSIGHTS_TTL_SECS, ADMIN_USERS_PAGE_SIZE,
+    ADMIN_USER_BUTTON_TEXT_MAX_LEN, TELEGRAM_TEXT_SAFE_MAX_LEN,
 };
 use crate::error::BotResult;
 use crate::parsing::{compact_manage_selector, sanitize_for_telegram_html};
@@ -203,6 +204,7 @@ pub fn cleanup_admin_chat_insights_cache(
         for (key, _) in by_age.into_iter().take(overflow) {
             state.admin_chat_insights.remove(&key);
             admin.chat_types.remove(&key);
+            admin.audience_checked_at.remove(&key);
         }
     }
 
@@ -966,61 +968,106 @@ async fn refresh_chat_insights_if_needed(
     let now = Utc::now();
     let ttl = Duration::seconds(ADMIN_CHAT_INSIGHTS_TTL_SECS);
     let to_fetch: Vec<String> = {
-        let st = state.borrow();
-        let adm = admin.borrow();
-        chat_ids
-            .iter()
-            .filter(|id| match st.admin_chat_insights.get(*id) {
+        let mut st = state.borrow_mut();
+        let mut adm = admin.borrow_mut();
+        let mut pending = Vec::new();
+        for id in chat_ids {
+            // Positive numeric Telegram chat IDs are strictly private user chats (`member_count = 1`)
+            // and never have public channel links, so resolve them locally without hitting Telegram API.
+            if parse_numeric_private_chat_id(id).is_some() {
+                let needs_local_refresh = st
+                    .admin_chat_insights
+                    .get(id)
+                    .is_none_or(|cached| cached.failed || now - cached.fetched_at_utc > ttl);
+                if needs_local_refresh {
+                    st.admin_chat_insights.insert(
+                        id.clone(),
+                        AdminChatInsights {
+                            fetched_at_utc: now,
+                            member_count: Some(1),
+                            username: None,
+                            title: None,
+                            failed: false,
+                        },
+                    );
+                }
+                adm.chat_types.insert(id.clone(), "private".to_owned());
+                continue;
+            }
+
+            let needs_fetch = match st.admin_chat_insights.get(id) {
                 None => true,
                 Some(cached) => {
-                    if cached.failed || now - cached.fetched_at_utc > ttl {
-                        return true;
-                    }
-                    if include_audience {
+                    if now - cached.fetched_at_utc > ttl {
+                        true
+                    } else if cached.failed {
+                        // Respect TTL for failed lookups (blocked/kicked/deleted chats) so opening
+                        // `/admin` or switching pages does not hammer Telegram API every time.
+                        false
+                    } else if include_audience {
                         let ctype = adm
                             .chat_types
-                            .get(*id)
+                            .get(id)
                             .map(String::as_str)
                             .unwrap_or_else(|| infer_chat_type_from_id(id));
-                        !is_private_chat_type(ctype) && cached.member_count.is_none()
+                        !is_private_chat_type(ctype)
+                            && cached.member_count.is_none()
+                            && adm
+                                .audience_checked_at
+                                .get(id)
+                                .is_none_or(|checked_at| now - *checked_at > ttl)
                     } else {
                         false
                     }
                 }
-            })
-            .cloned()
-            .collect()
+            };
+            if needs_fetch {
+                pending.push(id.clone());
+            }
+        }
+        if pending.is_empty() {
+            cleanup_admin_chat_insights_cache(&mut st, &mut adm, now);
+        }
+        pending
     };
 
     if to_fetch.is_empty() {
         return;
     }
 
-    let mut fresh_results: Vec<(String, AdminChatInsights, String)> =
-        Vec::with_capacity(to_fetch.len());
-    for chat_id in to_fetch {
-        let (insights, chat_type) =
-            fetch_single_chat_insights(ports, &config.bot.bot_token, &chat_id, include_audience)
-                .await;
-        fresh_results.push((chat_id, insights, chat_type));
-    }
+    let bot_token = config.bot.bot_token.as_str();
+    let fresh_results: Vec<(String, AdminChatInsights, String)> = stream::iter(to_fetch)
+        .map(|chat_id| async move {
+            let (insights, chat_type) =
+                fetch_single_chat_insights(ports, bot_token, &chat_id, include_audience).await;
+            (chat_id, insights, chat_type)
+        })
+        .buffer_unordered(ADMIN_CHAT_INSIGHTS_FETCH_CONCURRENCY)
+        .collect()
+        .await;
 
     let now_after = Utc::now();
     let mut st = state.borrow_mut();
     let mut adm = admin.borrow_mut();
     for (id, fresh, chat_type) in fresh_results {
+        if include_audience {
+            adm.audience_checked_at
+                .insert(id.clone(), fresh.fetched_at_utc);
+        }
         if let Some(prev) = st.admin_chat_insights.get(&id).cloned() {
             if !prev.failed {
                 if fresh.failed {
-                    // Keep last known good values after a transient failure.
+                    // Keep last known good values after a transient failure, while advancing
+                    // `fetched_at_utc` so we do not retry on every click before TTL elapses.
+                    let kept = AdminChatInsights {
+                        fetched_at_utc: fresh.fetched_at_utc,
+                        ..prev
+                    };
+                    st.admin_chat_insights.insert(id, kept);
                     continue;
                 }
                 let merged = AdminChatInsights {
-                    fetched_at_utc: if fresh.member_count.is_none() && prev.member_count.is_some() {
-                        prev.fetched_at_utc
-                    } else {
-                        fresh.fetched_at_utc
-                    },
+                    fetched_at_utc: fresh.fetched_at_utc,
                     member_count: fresh.member_count.or(prev.member_count),
                     username: fresh.username,
                     title: fresh.title.or(prev.title),
@@ -1048,7 +1095,22 @@ async fn fetch_single_chat_insights(
     include_audience: bool,
 ) -> (AdminChatInsights, String) {
     let now = Utc::now();
-    let Ok(chat_info) = ports.telegram.get_chat(bot_token, chat_id).await else {
+    // For numeric non-private chat IDs (groups/channels), fetch `getChat` and
+    // `getChatMemberCount` concurrently in one round-trip when audience stats are needed.
+    let speculative_member_count =
+        include_audience && chat_id.trim().parse::<i64>().is_ok_and(|id| id < 0);
+
+    let (chat_res, prefetched_member_res) = if speculative_member_count {
+        let (c, m) = tokio::join!(
+            ports.telegram.get_chat(bot_token, chat_id),
+            ports.telegram.get_chat_member_count(bot_token, chat_id),
+        );
+        (c, Some(m))
+    } else {
+        (ports.telegram.get_chat(bot_token, chat_id).await, None)
+    };
+
+    let Ok(chat_info) = chat_res else {
         return (
             AdminChatInsights {
                 fetched_at_utc: now,
@@ -1123,13 +1185,17 @@ async fn fetch_single_chat_insights(
         );
     }
 
-    let member_count = match ports
-        .telegram
-        .get_chat_member_count(bot_token, resolved_id)
-        .await
-    {
-        Ok(info) if info.success => Some(info.member_count.unwrap_or(0).max(0)),
-        _ => None,
+    let member_count = match prefetched_member_res {
+        Some(Ok(info)) if info.success => Some(info.member_count.unwrap_or(0).max(0)),
+        Some(_) if resolved_id.eq_ignore_ascii_case(chat_id.trim()) => None,
+        _ => match ports
+            .telegram
+            .get_chat_member_count(bot_token, resolved_id)
+            .await
+        {
+            Ok(info) if info.success => Some(info.member_count.unwrap_or(0).max(0)),
+            _ => None,
+        },
     };
 
     (
@@ -1250,6 +1316,10 @@ fn try_build_public_telegram_link(username: Option<&str>) -> Option<String> {
 
 fn normalize_chat_type(chat_type: Option<&str>) -> String {
     chat_type.unwrap_or("").trim().to_ascii_lowercase()
+}
+
+fn parse_numeric_private_chat_id(chat_id: &str) -> Option<i64> {
+    chat_id.trim().parse::<i64>().ok().filter(|&id| id > 0)
 }
 
 fn infer_chat_type_from_id(chat_id: &str) -> &'static str {

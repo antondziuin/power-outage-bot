@@ -152,6 +152,9 @@ pub struct MockTelegramPort {
     pub newly_blocked: Mutex<Vec<(i64, DateTime<Utc>)>>,
     pub chats: Mutex<HashMap<String, TelegramChatInfo>>,
     pub chat_members: Mutex<HashMap<(String, i64), TelegramChatMemberInfo>>,
+    pub chat_member_counts: Mutex<HashMap<String, TelegramChatMemberCountInfo>>,
+    pub get_chat_calls: Mutex<Vec<String>>,
+    pub get_chat_member_count_calls: Mutex<Vec<String>>,
     pub fail_chats_403: Mutex<Vec<String>>,
     pub fail_chats_not_found: Mutex<Vec<String>>,
 }
@@ -168,6 +171,9 @@ impl Default for MockTelegramPort {
             newly_blocked: Mutex::new(Vec::new()),
             chats: Mutex::new(HashMap::new()),
             chat_members: Mutex::new(HashMap::new()),
+            chat_member_counts: Mutex::new(HashMap::new()),
+            get_chat_calls: Mutex::new(Vec::new()),
+            get_chat_member_count_calls: Mutex::new(Vec::new()),
             fail_chats_403: Mutex::new(Vec::new()),
             fail_chats_not_found: Mutex::new(Vec::new()),
         }
@@ -255,6 +261,7 @@ impl TelegramPort for MockTelegramPort {
     }
 
     async fn get_chat(&self, _bot_token: &str, chat_id: &str) -> BotResult<TelegramChatInfo> {
+        self.get_chat_calls.lock().push(chat_id.to_string());
         if let Some(info) = self.chats.lock().get(chat_id).cloned() {
             return Ok(info);
         }
@@ -301,8 +308,14 @@ impl TelegramPort for MockTelegramPort {
     async fn get_chat_member_count(
         &self,
         _bot_token: &str,
-        _chat_id: &str,
+        chat_id: &str,
     ) -> BotResult<TelegramChatMemberCountInfo> {
+        self.get_chat_member_count_calls
+            .lock()
+            .push(chat_id.to_string());
+        if let Some(info) = self.chat_member_counts.lock().get(chat_id).cloned() {
+            return Ok(info);
+        }
         Ok(TelegramChatMemberCountInfo {
             success: true,
             member_count: Some(10),

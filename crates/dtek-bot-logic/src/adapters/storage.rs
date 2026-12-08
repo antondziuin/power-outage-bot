@@ -1113,16 +1113,9 @@ impl OperationalStoresPort for SqliteOperationalStoresAdapter {
         db_path: &Path,
         limit: usize,
     ) -> BotResult<Vec<ScheduleDeliveryMetric>> {
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
-        // Re-initialize a fresh reader when querying disk so metrics written via `save_delivery_metric`
-        // or another process are immediately visible.
-        let fresh = ScheduleDeliveryMetricsStore::new();
-        fresh.initialize(db_path).await.map_err(map_storage_err)?;
-        let mut snap = fresh.snapshot();
-        snap.truncate(limit);
-        Ok(snap)
+        ScheduleDeliveryMetricsStore::load_recent_metrics_from_disk(db_path, limit)
+            .await
+            .map_err(map_storage_err)
     }
 
     async fn load_delivery_diagnostics(
@@ -1131,9 +1124,9 @@ impl OperationalStoresPort for SqliteOperationalStoresAdapter {
         _source_key: &str,
         update_id: &str,
     ) -> BotResult<Vec<ScheduleDeliveryRecipientSnapshot>> {
-        let fresh = ScheduleDeliveryMetricsStore::new();
-        fresh.initialize(db_path).await.map_err(map_storage_err)?;
-        Ok(fresh.recipient_snapshot(update_id))
+        ScheduleDeliveryMetricsStore::load_recipients_from_disk(db_path, update_id)
+            .await
+            .map_err(map_storage_err)
     }
 
     async fn has_active_post_appearance_launch(
