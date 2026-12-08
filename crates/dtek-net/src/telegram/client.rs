@@ -2076,6 +2076,38 @@ impl TelegramApiClient {
             .await
     }
 
+    pub async fn close_general_forum_topic(
+        &self,
+        bot_token: &str,
+        chat_id: &str,
+        lane: SendLane,
+        cancel: CancellationToken,
+    ) -> Result<TelegramApiResult, TelegramCanceled> {
+        let trimmed_chat = chat_id.trim();
+        let payload = json!({
+            "chat_id": trimmed_chat,
+        });
+        let url = self.build_url(bot_token, "closeGeneralForumTopic", None);
+        self.send_json_no_message_id(bot_token, &url, Some(trimmed_chat), &payload, lane, cancel)
+            .await
+    }
+
+    pub async fn hide_general_forum_topic(
+        &self,
+        bot_token: &str,
+        chat_id: &str,
+        lane: SendLane,
+        cancel: CancellationToken,
+    ) -> Result<TelegramApiResult, TelegramCanceled> {
+        let trimmed_chat = chat_id.trim();
+        let payload = json!({
+            "chat_id": trimmed_chat,
+        });
+        let url = self.build_url(bot_token, "hideGeneralForumTopic", None);
+        self.send_json_no_message_id(bot_token, &url, Some(trimmed_chat), &payload, lane, cancel)
+            .await
+    }
+
     pub async fn pin_chat_message(
         &self,
         bot_token: &str,
@@ -3560,6 +3592,16 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"ok":true,"result":true}"#))
             .mount(&server)
             .await;
+        Mock::given(method("POST"))
+            .and(path("/bot1:tok/closeGeneralForumTopic"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"ok":true,"result":true}"#))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/bot1:tok/hideGeneralForumTopic"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"ok":true,"result":true}"#))
+            .mount(&server)
+            .await;
 
         let api = TelegramApiClient::new(TelegramApiClientConfig {
             api_base_url: server.uri(),
@@ -3614,6 +3656,26 @@ mod tests {
             )
             .await?;
         assert!(closed.success);
+
+        let general_closed = api
+            .close_general_forum_topic(
+                "1:tok",
+                "-1001234567",
+                SendLane::Interactive,
+                CancellationToken::new(),
+            )
+            .await?;
+        assert!(general_closed.success);
+
+        let general_hidden = api
+            .hide_general_forum_topic(
+                "1:tok",
+                "-1001234567",
+                SendLane::Interactive,
+                CancellationToken::new(),
+            )
+            .await?;
+        assert!(general_hidden.success);
         Ok(())
     }
 }

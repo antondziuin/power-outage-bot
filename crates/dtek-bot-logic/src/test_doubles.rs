@@ -120,6 +120,12 @@ pub enum RecordedTelegramCall {
         chat_id: String,
         message_thread_id: i32,
     },
+    CloseGeneralForumTopic {
+        chat_id: String,
+    },
+    HideGeneralForumTopic {
+        chat_id: String,
+    },
     PinChatMessage {
         chat_id: String,
         message_id: i32,
@@ -550,6 +556,34 @@ impl TelegramPort for MockTelegramPort {
             .push(RecordedTelegramCall::ReopenForumTopic {
                 chat_id: chat_id.to_string(),
                 message_thread_id,
+            });
+        Ok(TelegramApiResult::ok(Some(200), None, None))
+    }
+
+    async fn close_general_forum_topic(
+        &self,
+        _bot_token: &str,
+        chat_id: &str,
+        _lane: SendLane,
+    ) -> BotResult<TelegramApiResult> {
+        self.calls
+            .lock()
+            .push(RecordedTelegramCall::CloseGeneralForumTopic {
+                chat_id: chat_id.to_string(),
+            });
+        Ok(TelegramApiResult::ok(Some(200), None, None))
+    }
+
+    async fn hide_general_forum_topic(
+        &self,
+        _bot_token: &str,
+        chat_id: &str,
+        _lane: SendLane,
+    ) -> BotResult<TelegramApiResult> {
+        self.calls
+            .lock()
+            .push(RecordedTelegramCall::HideGeneralForumTopic {
+                chat_id: chat_id.to_string(),
             });
         Ok(TelegramApiResult::ok(Some(200), None, None))
     }

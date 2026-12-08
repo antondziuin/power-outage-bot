@@ -266,6 +266,20 @@ pub trait TelegramPort: Send + Sync {
         lane: SendLane,
     ) -> BotResult<TelegramApiResult>;
 
+    async fn close_general_forum_topic(
+        &self,
+        bot_token: &str,
+        chat_id: &str,
+        lane: SendLane,
+    ) -> BotResult<TelegramApiResult>;
+
+    async fn hide_general_forum_topic(
+        &self,
+        bot_token: &str,
+        chat_id: &str,
+        lane: SendLane,
+    ) -> BotResult<TelegramApiResult>;
+
     async fn pin_chat_message(
         &self,
         bot_token: &str,

@@ -277,12 +277,52 @@ pub async fn try_handle_group_community_command(
         .save_community_forum_config(&db_path, &saved_config)
         .await?;
 
+    // 6. Close and hide the default General topic so only the 4 curated topics remain visible.
+    let mut general_hidden = false;
+    match ports
+        .telegram
+        .close_general_forum_topic(bot_token, &chat_id_str, SendLane::Interactive)
+        .await
+    {
+        Ok(res) if !res.success => {
+            let desc = res.error_text.as_deref().unwrap_or("");
+            if !desc.to_ascii_lowercase().contains("topic_not_modified") {
+                warn!(chat_id = %chat_id_str, error = desc, "Failed to close General topic (continuing).");
+            }
+        }
+        Err(err) => {
+            warn!(chat_id = %chat_id_str, error = %err, "Error closing General topic (continuing).");
+        }
+        _ => {}
+    }
+    match ports
+        .telegram
+        .hide_general_forum_topic(bot_token, &chat_id_str, SendLane::Interactive)
+        .await
+    {
+        Ok(res) if res.success => {
+            general_hidden = true;
+        }
+        Ok(res) => {
+            let desc = res.error_text.as_deref().unwrap_or("");
+            if desc.to_ascii_lowercase().contains("topic_not_modified") {
+                general_hidden = true;
+            } else {
+                warn!(chat_id = %chat_id_str, error = desc, "Failed to hide General topic (continuing).");
+            }
+        }
+        Err(err) => {
+            warn!(chat_id = %chat_id_str, error = %err, "Error hiding General topic (continuing).");
+        }
+    }
+
     info!(
         chat_id = %chat_id_str,
         updates_thread_id,
         problems_thread_id,
         suggestions_thread_id,
         chat_thread_id,
+        general_hidden,
         configured_by_user_id = user_id,
         "Community forum topics created and persisted."
     );
@@ -292,6 +332,11 @@ pub async fn try_handle_group_community_command(
     } else {
         "ℹ️ Щоб бот міг закріплювати повідомлення, надайте право «Закріплення повідомлень»."
     };
+    let general_note = if general_hidden {
+        "\nТопік «General» автоматично закрито й приховано."
+    } else {
+        ""
+    };
 
     let done_msg = format!(
         "✅ <b>Групу спільноти налаштовано!</b>\n\n\
@@ -300,10 +345,31 @@ pub async fn try_handle_group_community_command(
 • {TOPIC_PROBLEMS_NAME} — для повідомлень про баги та неточності\n\
 • {TOPIC_SUGGESTIONS_NAME} — для ідей та побажань\n\
 • {TOPIC_CHAT_NAME} — для обговорень\n\n\
-{pin_note}\n\
+{pin_note}{general_note}\n\
 Нові релізи бота та сервісу графіків автоматично публікуватимуться у гілку «{TOPIC_UPDATES_NAME}»."
     );
-    let _ = send_group_reply(ports, bot_token, &chat_id_str, reply_thread_id, &done_msg).await?;
+    // Send confirmation to the admin's private chat so we don't post into hidden General;
+    // fall back to the chat topic if the admin hasn't opened DM with the bot.
+    let dm_res = ports
+        .telegram
+        .send_text(
+            bot_token,
+            SendTextRequest {
+                chat_id: user_id.to_string(),
+                text: done_msg.clone(),
+                lane: SendLane::Interactive,
+                ..SendTextRequest::default()
+            },
+        )
+        .await;
+    if !dm_res.as_ref().is_ok_and(|r| r.success) {
+        let fallback_thread = if general_hidden {
+            Some(chat_thread_id)
+        } else {
+            reply_thread_id
+        };
+        let _ = send_group_reply(ports, bot_token, &chat_id_str, fallback_thread, &done_msg).await?;
+    }
     Ok(true)
 }
 
@@ -702,6 +768,15 @@ mod tests {
             .filter(|c| matches!(c, RecordedTelegramCall::PinChatMessage { .. }))
             .count();
         assert_eq!(pinned_count, 4);
+
+        assert!(calls.iter().any(|c| matches!(
+            c,
+            RecordedTelegramCall::CloseGeneralForumTopic { chat_id: cid } if cid == &chat_id
+        )));
+        assert!(calls.iter().any(|c| matches!(
+            c,
+            RecordedTelegramCall::HideGeneralForumTopic { chat_id: cid } if cid == &chat_id
+        )));
 
         // Re-running without `reset` does not duplicate topics.
         harness.telegram.calls.lock().clear();
