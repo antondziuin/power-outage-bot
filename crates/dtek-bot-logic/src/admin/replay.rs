@@ -1514,7 +1514,7 @@ pub async fn handle_schedule_backfill_cancel_command(
             continue;
         }
 
-        let send_res = ports
+        match ports
             .telegram
             .send_text(
                 &config.bot.bot_token,
@@ -1526,28 +1526,48 @@ pub async fn handle_schedule_backfill_cancel_command(
                     ..SendTextRequest::default()
                 },
             )
-            .await?;
-        if send_res.success {
-            sent += 1;
-            if preview.len() < 20 {
-                preview.push(format!(
-                    "✅ {} | {} | {event_local}",
-                    sanitize_for_telegram_html(&sub.subscription_id),
-                    sanitize_for_telegram_html(&sub.address_label)
-                ));
+            .await
+        {
+            Ok(send_res) if send_res.success => {
+                sent += 1;
+                if preview.len() < 20 {
+                    preview.push(format!(
+                        "✅ {} | {} | {event_local}",
+                        sanitize_for_telegram_html(&sub.subscription_id),
+                        sanitize_for_telegram_html(&sub.address_label)
+                    ));
+                }
             }
-        } else {
-            failed += 1;
-            if preview.len() < 20 {
-                preview.push(format!(
-                    "❌ {} | {} | помилка: {}",
-                    sanitize_for_telegram_html(&sub.subscription_id),
-                    sanitize_for_telegram_html(&sub.address_label),
-                    diagnostic_text(
-                        Some(send_res.error_text.as_deref().unwrap_or("невідома")),
-                        120
-                    )
-                ));
+            Ok(send_res) => {
+                failed += 1;
+                if preview.len() < 20 {
+                    preview.push(format!(
+                        "❌ {} | {} | помилка: {}",
+                        sanitize_for_telegram_html(&sub.subscription_id),
+                        sanitize_for_telegram_html(&sub.address_label),
+                        diagnostic_text(
+                            Some(send_res.error_text.as_deref().unwrap_or("невідома")),
+                            120
+                        )
+                    ));
+                }
+            }
+            Err(err) if err.is_cancelled() => return Err(err),
+            Err(err) => {
+                failed += 1;
+                warn!(
+                    subscription_id = %sub.subscription_id,
+                    error = %err,
+                    "Schedule backfill cancellation transport error"
+                );
+                if preview.len() < 20 {
+                    preview.push(format!(
+                        "❌ {} | {} | помилка: {}",
+                        sanitize_for_telegram_html(&sub.subscription_id),
+                        sanitize_for_telegram_html(&sub.address_label),
+                        diagnostic_text(Some(&err.to_string()), 120)
+                    ));
+                }
             }
         }
     }
@@ -2153,7 +2173,7 @@ fn filter_meaningful_schedule_change_details(
         .collect()
 }
 
-fn try_find_latest_schedule_cancellation_change(
+pub(super) fn try_find_latest_schedule_cancellation_change(
     entries: &[ResolvedAddressScheduleEntry],
     captured_from_utc: DateTime<Utc>,
     tz: Tz,
@@ -2165,6 +2185,14 @@ fn try_find_latest_schedule_cancellation_change(
     }
     let mut ordered: Vec<&ResolvedAddressScheduleEntry> = entries.iter().collect();
     ordered.sort_by_key(|e| e.entry_id);
+    // Restrict comparisons to the latest address stream so changing a subscription's
+    // address/group does not fabricate a schedule cancellation between unrelated streams.
+    let latest_stream_key = ordered
+        .last()
+        .map(|entry| build_replay_stream_bucket_key(entry));
+    if let Some(ref stream_key) = latest_stream_key {
+        ordered.retain(|entry| build_replay_stream_bucket_key(entry) == *stream_key);
+    }
 
     let mut parse_failures = 0usize;
     let mut latest: Option<(DateTime<Utc>, String)> = None;
@@ -2186,6 +2214,9 @@ fn try_find_latest_schedule_cancellation_change(
         let (Some(ps), Some(cs)) = (ps, cs) else {
             continue;
         };
+        if !ps.group_key.eq_ignore_ascii_case(&cs.group_key) {
+            continue;
+        }
         let raw = build_replay_schedule_change_details(&ps, &cs, tz, curr.captured_at_utc);
         let meaningful =
             filter_meaningful_schedule_change_details(&raw, curr.captured_at_utc, tz);

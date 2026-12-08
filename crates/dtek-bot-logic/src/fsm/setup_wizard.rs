@@ -819,8 +819,8 @@ async fn try_send_setup_webapp_button(
                 sess.setup_web_app_launch_id = effective_launch_id;
                 sess.setup_web_app_launch_consumed = false;
                 sess.setup_web_app_message_id = msg_id;
-                sess.setup_web_app_keyboard_shown =
-                    !config.bot.setup_web_app_authentication_enabled;
+                // Legacy WebApp button is sent as an inline keyboard, never a reply keyboard.
+                sess.setup_web_app_keyboard_shown = false;
                 sess.updated_at_utc = Utc::now();
                 s.state_dirty = true;
             }
@@ -2110,6 +2110,7 @@ pub async fn complete_address_setup(
     user_id: i64,
     house: &str,
 ) -> BotResult<()> {
+    let mut has_queued_receipt = false;
     {
         let mut s = state.borrow_mut();
         if let Some(sess) = s.persistent.setup_sessions.get_mut(&user_id.to_string()) {
@@ -2117,11 +2118,15 @@ pub async fn complete_address_setup(
                 .region_id
                 .as_deref()
                 .is_some_and(|r| uses_data_api(ports, config, r));
-            sess.house = Some(if api_region {
+            let next_house = if api_region {
                 house.to_string()
             } else {
                 house.trim().to_string()
-            });
+            };
+            if sess.house.as_deref() != Some(next_house.as_str()) {
+                sess.binding_shared_address_id = 0;
+            }
+            sess.house = Some(next_house);
             sess.setup_manual_group_key.clear();
             sess.setup_suggested_group_key.clear();
             sess.setup_line_id.clear();
@@ -2131,6 +2136,13 @@ pub async fn complete_address_setup(
             sess.updated_at_utc = Utc::now();
             s.state_dirty = true;
         }
+        if s.active_queued_webapp_receipt.is_some() {
+            s.mark_pending_webapp_submission_accepted();
+            has_queued_receipt = true;
+        }
+    }
+    if has_queued_receipt {
+        save_state_snapshot(state, ports, config).await?;
     }
     send_address_confirmation(state, ports, config, user_id).await
 }
@@ -4784,7 +4796,8 @@ async fn handle_address_confirmation_callback(
             if session.editing_subscription_id.trim().is_empty()
                 || is_setup_street_missing(ports, config, &session)
                 || session.house.as_deref().is_none_or(|h| h.trim().is_empty())
-                || try_normalize_manual_group_key(confirmed_group).is_none()
+                || (!confirmed_group.trim().is_empty()
+                    && try_normalize_manual_group_key(confirmed_group).is_none())
                 || !owns_edit
             {
                 send_navigation_failure(
@@ -4825,8 +4838,11 @@ async fn handle_address_confirmation_callback(
                 if let Some(sess) = s.persistent.setup_sessions.get_mut(&user_id.to_string()) {
                     sess.step = SetupStep::AwaitHouse;
                     sess.house = None;
+                    sess.binding_shared_address_id = 0;
                     sess.setup_manual_group_key.clear();
                     sess.setup_suggested_group_key.clear();
+                    sess.setup_line_id.clear();
+                    sess.setup_line_label.clear();
                     sess.house_filter_query.clear();
                     sess.updated_at_utc = Utc::now();
                     s.state_dirty = true;
@@ -4836,25 +4852,59 @@ async fn handle_address_confirmation_callback(
         }
         "street" => {
             answer_callback_query_safe(ports, config, callback_id, None).await;
-            {
+            let optional_street_region = {
                 let mut s = state.borrow_mut();
+                let mut back_to_city_region: Option<String> = None;
                 if let Some(sess) = s.persistent.setup_sessions.get_mut(&user_id.to_string()) {
-                    sess.step = SetupStep::AwaitStreet;
+                    let streetless = (sess.street.as_deref() == Some("")
+                        || (sess.street_catalog.len() == 1
+                            && sess.street_catalog[0].is_empty()))
+                        && sess.city.as_deref().is_some_and(|c| !c.trim().is_empty())
+                        && sess
+                            .region_id
+                            .as_deref()
+                            .is_some_and(|r| uses_data_api(ports, config, r) && requires_city(config, r));
+                    sess.binding_shared_address_id = 0;
                     sess.street = None;
                     sess.house = None;
                     sess.setup_manual_group_key.clear();
                     sess.setup_suggested_group_key.clear();
+                    sess.setup_line_id.clear();
+                    sess.setup_line_label.clear();
                     sess.house_candidates.clear();
                     sess.house_catalog.clear();
                     sess.house_catalog_key.clear();
                     sess.house_filter_query.clear();
                     sess.house_page_index = 0;
                     sess.house_keyboard_message_id = None;
+                    if streetless {
+                        sess.step = SetupStep::AwaitCity;
+                        sess.city = None;
+                        sess.street_candidates.clear();
+                        sess.street_catalog.clear();
+                        sess.street_catalog_key.clear();
+                        back_to_city_region = sess.region_id.clone();
+                    } else {
+                        sess.step = SetupStep::AwaitStreet;
+                    }
                     sess.updated_at_utc = Utc::now();
                     s.state_dirty = true;
                 }
+                back_to_city_region
+            };
+            if let Some(region_id) = optional_street_region {
+                prompt_city_selection(
+                    state,
+                    ports,
+                    config,
+                    user_id,
+                    &region_id,
+                    "Оберіть населений пункт:",
+                )
+                .await
+            } else {
+                handle_street_step(state, ports, config, user_id, "").await
             }
-            handle_street_step(state, ports, config, user_id, "").await
         }
         "restart" => {
             answer_callback_query_safe(ports, config, callback_id, None).await;
@@ -5420,10 +5470,19 @@ async fn handle_setup_back_callback(
         }
         SetupStep::AwaitHouse => {
             answer_callback_query_safe(ports, config, callback_id, None).await;
-            {
+            let optional_street_region = {
                 let mut s = state.borrow_mut();
+                let mut back_to_city_region: Option<String> = None;
                 if let Some(sess) = s.persistent.setup_sessions.get_mut(&user_id.to_string()) {
-                    sess.step = SetupStep::AwaitStreet;
+                    let streetless = (sess.street.as_deref() == Some("")
+                        || (sess.street_catalog.len() == 1
+                            && sess.street_catalog[0].is_empty()))
+                        && sess.city.as_deref().is_some_and(|c| !c.trim().is_empty())
+                        && sess
+                            .region_id
+                            .as_deref()
+                            .is_some_and(|r| uses_data_api(ports, config, r) && requires_city(config, r));
+                    sess.binding_shared_address_id = 0;
                     sess.house = None;
                     sess.house_candidates.clear();
                     sess.house_catalog.clear();
@@ -5431,11 +5490,35 @@ async fn handle_setup_back_callback(
                     sess.house_filter_query.clear();
                     sess.house_page_index = 0;
                     sess.house_keyboard_message_id = None;
+                    if streetless {
+                        sess.step = SetupStep::AwaitCity;
+                        sess.city = None;
+                        sess.street = None;
+                        sess.street_candidates.clear();
+                        sess.street_catalog.clear();
+                        sess.street_catalog_key.clear();
+                        back_to_city_region = sess.region_id.clone();
+                    } else {
+                        sess.step = SetupStep::AwaitStreet;
+                    }
                     sess.updated_at_utc = Utc::now();
                     s.state_dirty = true;
                 }
+                back_to_city_region
+            };
+            if let Some(region_id) = optional_street_region {
+                prompt_city_selection(
+                    state,
+                    ports,
+                    config,
+                    user_id,
+                    &region_id,
+                    "Оберіть населений пункт:",
+                )
+                .await
+            } else {
+                handle_street_step(state, ports, config, user_id, "").await
             }
-            handle_street_step(state, ports, config, user_id, "").await
         }
         SetupStep::AwaitGroupOnly => {
             answer_callback_query_safe(ports, config, callback_id, None).await;
@@ -5458,8 +5541,11 @@ async fn handle_setup_back_callback(
                 if let Some(sess) = s.persistent.setup_sessions.get_mut(&user_id.to_string()) {
                     sess.step = SetupStep::AwaitHouse;
                     sess.house = None;
+                    sess.binding_shared_address_id = 0;
                     sess.setup_manual_group_key.clear();
                     sess.setup_suggested_group_key.clear();
+                    sess.setup_line_id.clear();
+                    sess.setup_line_label.clear();
                     sess.house_page_index = 0;
                     sess.house_keyboard_message_id = None;
                     sess.updated_at_utc = Utc::now();
@@ -5566,8 +5652,11 @@ async fn handle_setup_fallback_callback(
         sess.city = None;
         sess.street = None;
         sess.house = None;
+        sess.binding_shared_address_id = 0;
         sess.setup_manual_group_key.clear();
         sess.setup_suggested_group_key.clear();
+        sess.setup_line_id.clear();
+        sess.setup_line_label.clear();
         sess.group_candidates.clear();
         clear_address_candidates(sess);
         sess.updated_at_utc = Utc::now();

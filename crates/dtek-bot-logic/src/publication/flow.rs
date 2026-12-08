@@ -1444,7 +1444,7 @@ pub fn append_daily_change_history_entry(
     now_utc: DateTime<Utc>,
 ) {
     prune_daily_change_history(subscription, tz, now_utc);
-    let summary = build_change_history_summary(input);
+    let summary = build_change_history_summary_in_tz(input, tz);
     subscription
         .change_history
         .push(SubscriptionChangeHistoryItem {
@@ -1462,6 +1462,11 @@ pub fn append_daily_change_history_entry(
 
 #[must_use]
 pub fn build_change_history_summary(input: &ChangeHistoryInput<'_>) -> String {
+    build_change_history_summary_in_tz(input, dtek_core::time::KYIV_TZ)
+}
+
+#[must_use]
+pub fn build_change_history_summary_in_tz(input: &ChangeHistoryInput<'_>, tz: Tz) -> String {
     let ChangeHistoryInput {
         group_changed,
         schedule_changed,
@@ -1491,7 +1496,7 @@ pub fn build_change_history_summary(input: &ChangeHistoryInput<'_>) -> String {
                 .map(|c| {
                     let lbl = if c.day_label.trim().is_empty() {
                         DateTime::<Utc>::from_timestamp(c.day_epoch, 0)
-                            .map(|dt| format_dd_mm_yyyy(dt.date_naive()))
+                            .map(|dt| format_dd_mm_yyyy(dt.with_timezone(&tz).date_naive()))
                             .unwrap_or_else(|| c.day_epoch.to_string())
                     } else {
                         c.day_label.trim().to_string()

@@ -610,6 +610,25 @@ async fn regenerate_single_photo_day(
     }
 
     next.published_group_key = row.group_key.clone().unwrap_or_default();
+    let refreshed_caption_hash = if row.is_all_groups_subscription {
+        String::new()
+    } else {
+        crate::publication::compute_published_caption_hash(
+            &caption,
+            info.as_deref(),
+            row.post_appearance_settings.as_ref(),
+        )
+    };
+    next.caption_hash = if refreshed_caption_hash.is_empty() {
+        String::new()
+    } else {
+        crate::publication::bind_caption_hash(next.message_id, &refreshed_caption_hash)
+    };
+    next.caption_frame = if refreshed_caption_hash.is_empty() {
+        String::new()
+    } else {
+        crate::publication::CAPTION_FRAME_DAY_LABEL.to_string()
+    };
     next.updated_at_utc = Utc::now();
     PublishDeduplicationHelper::clear_pending_send(&mut next);
 
@@ -683,14 +702,14 @@ async fn read_admin_photo_schedule(
 
         let mut by_legacy_key = HashMap::new();
         if target.personal || needs_address_lookup {
+            let current_bot_id =
+                crate::data_api::resolve_data_api_bot_id(None, &config.bot.bot_token);
             let resolved_binding = if let Some(b) = target.binding.clone() {
-                Some(b)
+                (b.bot_id == current_bot_id).then_some(b)
             } else {
-                let bot_id =
-                    crate::data_api::resolve_data_api_bot_id(None, &config.bot.bot_token);
                 ports
                     .data_api_store
-                    .get_bindings(&config.state_db_path(), bot_id)
+                    .get_bindings(&config.state_db_path(), current_bot_id)
                     .await
                     .ok()
                     .and_then(|mut map| {
@@ -710,6 +729,12 @@ async fn read_admin_photo_schedule(
                         .await
                     {
                         Ok(addr) => {
+                            if !addr.enabled
+                                || !addr.monitoring_active
+                                || !crate::data_api::data_api_address_matches(row, &addr)
+                            {
+                                return DtekRegionSnapshot::failed("Address is inactive.");
+                            }
                             by_legacy_key.insert(row.subscription_id.clone(), addr);
                         }
                         Err(crate::error::BotLogicError::DataApi {

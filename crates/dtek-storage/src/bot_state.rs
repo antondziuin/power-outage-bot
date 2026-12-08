@@ -378,6 +378,71 @@ impl BotStateSqliteStore {
         Ok(())
     }
 
+    /// Deletes a single subscription day row (e.g., rolling back a failed initial pending send).
+    pub async fn delete_publication_day(
+        &self,
+        database_path: &Path,
+        subscription_id: &str,
+        day_key: &str,
+    ) -> StorageResult<()> {
+        if subscription_id.trim().is_empty() || day_key.trim().is_empty() {
+            return Ok(());
+        }
+        let path = normalize_db_path(database_path)?;
+        let _save_guard = self.save_lock.lock().await;
+        let init_set = Arc::clone(&self.initialized_databases);
+        let sub_id = subscription_id.trim().to_owned();
+        let day_key_owned = day_key.trim().to_owned();
+
+        let path_clone = path.clone();
+        let sub_for_db = sub_id.clone();
+        let day_for_db = day_key_owned.clone();
+
+        let res = run_blocking(move || {
+            ensure_database_ready_sync(&path_clone, &init_set)?;
+            let mut conn = open_rw_create(&path_clone, 30_000, true)?;
+            configure_standard_connection(&conn)?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute(
+                "DELETE FROM subscription_day_messages WHERE subscription_id = ?1 AND day_key = ?2;",
+                params![sub_for_db, day_for_db],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await;
+
+        if let Err(err) = res {
+            if let Some(saved) = self.saved_states.lock().get_mut(&path) {
+                saved
+                    .subscriptions
+                    .insert(sub_id, SavedSubscription::unknown());
+            }
+            return Err(err);
+        }
+
+        if let Some(saved) = self.saved_states.lock().get_mut(&path) {
+            let updated = match saved.subscriptions.get(&sub_id) {
+                Some(known) => match &known.days {
+                    Some(existing_days) => {
+                        let mut next_days = existing_days.clone();
+                        next_days.remove(&day_key_owned);
+                        SavedSubscription {
+                            whole: String::new(),
+                            row: known.row.clone(),
+                            history: known.history.clone(),
+                            days: Some(next_days),
+                        }
+                    }
+                    None => SavedSubscription::unknown(),
+                },
+                None => SavedSubscription::unknown(),
+            };
+            saved.subscriptions.insert(sub_id, updated);
+        }
+        Ok(())
+    }
+
     /// Checks whether a WebApp submission receipt `(user_id, launch_id, payload_hash)` was already committed.
     pub async fn has_accepted_webapp_submission(
         &self,

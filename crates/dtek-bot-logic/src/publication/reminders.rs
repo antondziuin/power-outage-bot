@@ -77,7 +77,7 @@ pub async fn run_schedule_reminder_tick(
         .await
         .unwrap_or_default();
 
-    let ctx = PublishContext::new(
+    let base_ctx = PublishContext::new(
         ports,
         state,
         config,
@@ -85,6 +85,7 @@ pub async fn run_schedule_reminder_tick(
         SendLane::Background,
         now_utc,
     );
+    let tick_started = std::time::Instant::now();
     let tz = config.time_zone();
     let mut checked_regions: HashMap<String, DtekDataApiRegionSchedule> = HashMap::new();
     let mut failed_regions: HashSet<String> = HashSet::new();
@@ -93,7 +94,11 @@ pub async fn run_schedule_reminder_tick(
         outcome.checked += 1;
         let expected_target = interactive_sync_target(local);
         let user_revision = state.data_api_user_revision(local.owner_user_id);
-        let is_house = is_data_api_personal_address(local);
+        let is_house = is_data_api_personal_address(local)
+            && local
+                .manual_group_key
+                .as_deref()
+                .is_none_or(|m| m.trim().is_empty());
 
         let mut house: Option<DtekDataApiSubscription> = None;
         let mut region: Option<DtekDataApiRegionSchedule> = None;
@@ -153,6 +158,10 @@ pub async fn run_schedule_reminder_tick(
             }
         }
 
+        let item_now_utc = now_utc
+            + Duration::from_std(tick_started.elapsed()).unwrap_or_else(|_| Duration::zero());
+        let ctx = base_ctx.with_now_utc(item_now_utc);
+
         if !ctx.is_requested_publication_current(
             &local.subscription_id,
             &expected_target,
@@ -163,12 +172,12 @@ pub async fn run_schedule_reminder_tick(
 
         let occurrences = if is_house {
             match &house {
-                Some(h) => ScheduleReminderPlanner::for_house(local, h, tz, now_utc),
+                Some(h) => ScheduleReminderPlanner::for_house(local, h, tz, item_now_utc),
                 None => Vec::new(),
             }
         } else {
             match &region {
-                Some(r) => ScheduleReminderPlanner::for_group(local, r, tz, now_utc),
+                Some(r) => ScheduleReminderPlanner::for_group(local, r, tz, item_now_utc),
                 None => Vec::new(),
             }
         };
@@ -266,8 +275,12 @@ async fn process_schedule_reminder(
     };
 
     let tz = ctx.config.time_zone();
-    let latest_result: BotResult<Vec<ScheduleReminderOccurrence>> =
-        if is_data_api_personal_address(local) {
+    let use_house_planner = is_data_api_personal_address(local)
+        && local
+            .manual_group_key
+            .as_deref()
+            .is_none_or(|m| m.trim().is_empty());
+    let latest_result: BotResult<Vec<ScheduleReminderOccurrence>> = if use_house_planner {
             match house {
                 Some(h) if data_api_address_matches(local, h) => api
                     .get_subscription(local.owner_user_id, h.id)

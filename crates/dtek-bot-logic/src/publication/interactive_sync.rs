@@ -201,15 +201,17 @@ pub async fn run_interactive_sync_tick(
     let exec_result = execute_interactive_sync_job(&ctx, &job).await;
     match exec_result {
         Ok(synced_subscription) => {
-            if is_interactive_target_current(&ctx, &job) || synced_subscription.is_some() {
-                let reply_text =
-                    build_interactive_sync_result_text(&ctx, &job, synced_subscription.as_ref());
-                send_interactive_sync_notice(&ctx, job.reply_chat_id, &reply_text).await?;
-            }
+            // Release the SQLite running=1 lease before sending the Telegram notice so a
+            // transport failure or cancellation can never permanently wedge this dedup key.
             ports
                 .ops_store
                 .finish_interactive_sync(&db_path, &job, false)
                 .await?;
+            if is_interactive_target_current(&ctx, &job) {
+                let reply_text =
+                    build_interactive_sync_result_text(&ctx, &job, synced_subscription.as_ref());
+                send_interactive_sync_notice(&ctx, job.reply_chat_id, &reply_text).await?;
+            }
         }
         Err(_) => {
             let retry = job.attempts < INTERACTIVE_SYNC_MAX_RETRIES;
@@ -263,13 +265,10 @@ async fn execute_interactive_sync_job(
         ));
     }
 
-    let snap = ctx.state.snapshot();
-    let updated_sub = job.subscription_id.as_deref().and_then(|id| {
-        snap.subscriptions
-            .get(id)
-            .cloned()
-            .or_else(|| selected.into_iter().find(|s| s.subscription_id == id))
-    });
+    let updated_sub = job
+        .subscription_id
+        .as_deref()
+        .and_then(|id| ctx.state.latest_subscription_for_publish(id));
     Ok(updated_sub)
 }
 

@@ -667,22 +667,74 @@ pub async fn enable_automatic_group(
             current.manual_group_key.as_deref(),
             current.is_all_groups_subscription,
         );
+        let prev_cutover = s.data_api_binding_cutovers.get(subscription_id).cloned();
+        let cutover_persist = prev_cutover
+            .as_ref()
+            .filter(|c| c.activated_at_utc.is_some())
+            .and_then(|c| {
+                let cp = s.data_api_checkpoint.clone()?;
+                let b = s.data_api_saved_bindings.get(subscription_id).cloned()?;
+                Some((cp, b, new_fp.clone(), c.parity.clone(), c.last_checked_at_utc))
+            });
         if let Some(cutover) = s.data_api_binding_cutovers.get_mut(subscription_id) {
             cutover.configuration_fingerprint = new_fp;
         }
         s.state_dirty = true;
-        saved
+        s.publish_routing_snapshot();
+        (saved, prev_cutover, cutover_persist)
     };
+    let (prev_sub, prev_cutover, cutover_persist) = prev_sub;
 
     if save_state_snapshot(state, ports, config).await.is_err() {
         let mut s = state.borrow_mut();
         s.persistent
             .subscriptions
             .insert(subscription_id.to_string(), prev_sub);
+        if let Some(prev_c) = prev_cutover {
+            s.data_api_binding_cutovers
+                .insert(subscription_id.to_string(), prev_c);
+        }
         s.state_dirty = true;
         s.publish_snapshot();
+        s.publish_routing_snapshot();
         return "Не вдалося підтвердити або зберегти зміну. Ручна група залишається без змін; спробуйте пізніше."
             .to_string();
+    }
+
+    if let Some((checkpoint, binding, new_fp, parity, prev_checked_at)) = cutover_persist {
+        let now_utc = Utc::now().max(prev_checked_at);
+        let readiness_saved = ports
+            .data_api_store
+            .save_binding_readiness(
+                &config.state_db_path(),
+                &checkpoint.api_base_url,
+                &binding,
+                &new_fp,
+                true,
+                "manual_group_disabled",
+                &parity,
+                now_utc,
+            )
+            .await
+            .unwrap_or(false);
+        if readiness_saved {
+            if let Ok(Some(updated_cutover)) = ports
+                .data_api_store
+                .activate_binding(
+                    &config.state_db_path(),
+                    &checkpoint,
+                    &binding,
+                    &new_fp,
+                    now_utc,
+                )
+                .await
+            {
+                let mut s = state.borrow_mut();
+                s.data_api_binding_cutovers
+                    .insert(subscription_id.to_string(), updated_cutover);
+                s.publish_routing_snapshot();
+            }
+        }
     }
 
     let _ = queue_interactive_sync(
@@ -2752,6 +2804,12 @@ pub async fn handle_manage_callback(
                     live.manual_group_key = Some(pick.group.clone());
                     live.group_key = Some(pick.group.clone());
                     live.group_label = Some(build_manual_group_label(&pick.group));
+                    if !has_automatic_group_address(live) {
+                        live.address_label = crate::outage_text::build_group_only_address_label(
+                            Some(&config.region_display_name(&live.region_id)),
+                            &pick.group,
+                        );
+                    }
                     remember_owner_notified_sync_error(live);
                     live.last_sync_error = None;
                     live.updated_at_utc = Utc::now();
@@ -3070,9 +3128,20 @@ pub async fn handle_manage_callback(
             let notice = if let Some(sub) = res.subscription {
                 {
                     let mut s = state.borrow_mut();
-                    s.persistent.subscriptions.remove(&sub.subscription_id);
+                    let sub_id = &sub.subscription_id;
+                    s.persistent.subscriptions.remove(sub_id);
+                    let routing_changed = s.data_api_saved_bindings.remove(sub_id).is_some()
+                        | s.data_api_binding_cutovers.remove(sub_id).is_some()
+                        | s.data_api_regional_activations.remove(sub_id).is_some();
+                    s.expanded_manage_settings
+                        .retain(|_, expanded_id| expanded_id != sub_id);
+                    s.recent_template_editor_grants.remove(sub_id);
+                    s.missing_chat_notice_retry_at.remove(sub_id);
                     s.state_dirty = true;
                     s.publish_snapshot();
+                    if routing_changed {
+                        s.publish_routing_snapshot();
+                    }
                 }
                 if data_api_enabled(ports, config) {
                     "Надсилання графіків у цей чат припинено. Адреса залишається в розділі «Адреси»; уже надіслані повідомлення збережено."

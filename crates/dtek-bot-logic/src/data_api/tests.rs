@@ -2632,3 +2632,57 @@ async fn shared_manage_ui_state_preserves_other_users_under_interleaving() -> Te
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn status_worker_429_cooldown_does_not_use_high_row_attempt_backoff() -> TestResult {
+    let harness = MockBotHarness::new();
+    let db = PathBuf::from("/mock/status_429_cap.db");
+    let t0 = test_now();
+
+    // Enqueue a row and simulate 7 prior failed attempts so row exponential backoff = 3600s.
+    harness
+        .data_api_store
+        .enqueue_status_transition(
+            &db,
+            &BotDataApiTelegramTransition {
+                bot_id: TEST_BOT_ID,
+                telegram_user_id: 4242,
+                blocked: true,
+                occurred_at_utc: t0,
+            },
+        )
+        .await?;
+    {
+        let mut rows = harness.data_api_store.status_transitions.lock();
+        for row in rows.iter_mut() {
+            row.attempts = 7;
+        }
+    }
+
+    let api = ProgrammableDataApi::new();
+    *api.fail_status_with.lock() = Some(BotLogicError::DataApi {
+        classification: "rate_limited".into(),
+        status_code: Some(429),
+        retry_after_secs: None,
+        message: "too many requests".into(),
+    });
+
+    let worker = BotDataApiStatusWorker::new();
+    let sent = worker
+        .tick(
+            &api,
+            harness.data_api_store.as_ref(),
+            &StatusWorkerTickParams {
+                db_path: &db,
+                bot_id: TEST_BOT_ID,
+                canonical_bot_id: Some(TEST_BOT_ID),
+                enabled: true,
+                now_utc: t0,
+            },
+        )
+        .await?;
+    assert_eq!(sent, 0);
+    // Bot-wide cooldown must default to 30s (Retry-After fallback), NOT the row's 3600s backoff.
+    assert_eq!(worker.next_allowed_utc(), t0 + ChronoDuration::seconds(30));
+    Ok(())
+}

@@ -691,14 +691,23 @@ pub async fn ensure_first_connection(
                 status_code: Some(400 | 401 | 403 | 409 | 413 | 422),
                 ..
             }) => {
+                let discarded = if pending.submission_attempts <= 1 {
+                    data_api_store
+                        .discard_rejected_bootstrap(db_path, &pending)
+                        .await
+                        .unwrap_or(false)
+                } else {
+                    false
+                };
                 warn!(
                     classification = %classification,
                     attempts = pending.submission_attempts,
+                    discarded,
                     "Initial API registration was rejected; existing bot collection continues."
                 );
                 return Ok(BootstrapOutcome::Rejected {
                     classification,
-                    allow_updates: pending.submission_attempts <= 1,
+                    allow_updates: discarded,
                 });
             }
             Err(err) => {
@@ -747,13 +756,9 @@ pub async fn ensure_first_connection(
         (0, 0, 0)
     };
 
-    if !mappings.is_empty() {
-        data_api_store.save_bindings(db_path, &mappings).await?;
-    }
-
-    pending.phase = BotDataApiBootstrapPhase::Registered;
-    pending.registered_at_utc = Some(now_utc);
-    data_api_store.save_bootstrap(db_path, &pending).await?;
+    let pending = data_api_store
+        .complete_bootstrap_registration(db_path, &pending, &mappings, now_utc)
+        .await?;
 
     let saved_bindings = data_api_store.get_bindings(db_path, bot_id).await?;
     let mut routing = DataApiRoutingState {

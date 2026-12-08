@@ -321,9 +321,7 @@ pub fn read_migration_plan_sync(
         let street = row_text(row, "street");
         let house = row_text(row, "house");
         if row_number(row, "is_all_groups_subscription") != 0
-            || (street.is_empty()
-                && house.is_empty()
-                && !row_text(row, "manual_group_key").is_empty())
+            || (house.trim().is_empty() && !row_text(row, "manual_group_key").trim().is_empty())
         {
             retained_bindings.push(DtekDataApiRetainedBinding {
                 legacy_subscription_id: id,
@@ -399,8 +397,21 @@ pub fn read_migration_plan_sync(
         let addresses = owners_map.entry(owner).or_default();
         let entry = addresses.entry(key).or_insert_with(|| {
             let label = row_text(row, "address_label");
-            let short_label: String = label.chars().take(100).collect();
-            if short_label != label {
+            let mut cleaned = String::new();
+            let mut utf16_len = 0usize;
+            for ch in label.chars() {
+                if ch.is_control() {
+                    continue;
+                }
+                let unit_len = ch.len_utf16();
+                if utf16_len + unit_len > 100 {
+                    break;
+                }
+                cleaned.push(ch);
+                utf16_len += unit_len;
+            }
+            let short_label = cleaned.trim().to_string();
+            if short_label != label.trim() {
                 warnings.push(DtekDataApiMigrationIssue {
                     code: "label_shortened".to_string(),
                     legacy_subscription_id: Some(id.clone()),

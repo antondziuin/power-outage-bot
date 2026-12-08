@@ -257,6 +257,8 @@ pub fn try_resolve_region(
 // ── State Persistence & Blocked User Handling ────────────────────────────────
 
 /// Persists the current `BotPersistentState` snapshot and publishes it to background loops.
+/// Serializes writes via `state_save_lock` and clears `state_dirty` before awaiting so
+/// concurrent `LocalSet` mutations during SQLite I/O are never silently lost.
 /// Never holds a `RefCell` borrow across `.await`.
 pub async fn save_state_snapshot(
     state: &Rc<RefCell<BotRuntimeState>>,
@@ -264,23 +266,29 @@ pub async fn save_state_snapshot(
     config: &BotRuntimeConfig,
 ) -> BotResult<()> {
     let db_path = config.state_db_path();
+    let save_lock = state.borrow().state_save_lock();
+    let _save_guard = save_lock.lock().await;
     let (snapshot, receipt_keys) = {
-        let s = state.borrow();
+        let mut s = state.borrow_mut();
         let keys: Vec<String> = s
             .persistent
             .pending_web_app_receipts
             .keys()
             .cloned()
             .collect();
+        s.state_dirty = false;
         (s.persistent.clone(), keys)
     };
-    ports.state_store.save_state(&db_path, &snapshot).await?;
+    if let Err(err) = ports.state_store.save_state(&db_path, &snapshot).await {
+        state.borrow_mut().state_dirty = true;
+        return Err(err);
+    }
     {
         let mut s = state.borrow_mut();
         for key in receipt_keys {
             s.persistent.pending_web_app_receipts.remove(&key);
         }
-        s.state_dirty = false;
+        s.check_schedule.mark_state_saved(std::time::Instant::now());
         s.publish_snapshot();
     }
     Ok(())
@@ -1953,6 +1961,9 @@ pub async fn save_publication_state_atomic(
     let sub_id = subscription.subscription_id.clone();
     let session_key = session_user_id.to_string();
 
+    let save_lock = state.borrow().state_save_lock();
+    let _save_guard = save_lock.lock().await;
+
     let saved_sub = subscription.clone();
     let (previous_sub, previous_session, snapshot, receipt_keys) = {
         let mut s = state.borrow_mut();
@@ -1971,6 +1982,7 @@ pub async fn save_publication_state_atomic(
             .keys()
             .cloned()
             .collect();
+        s.state_dirty = false;
         let snap = s.persistent.clone();
         (prev_sub, prev_session, snap, keys)
     };
@@ -1989,7 +2001,7 @@ pub async fn save_publication_state_atomic(
                 if let Some(ref b) = saved_binding {
                     s.data_api_saved_bindings.insert(sub_id, b.clone());
                 }
-                s.state_dirty = false;
+                s.check_schedule.mark_state_saved(std::time::Instant::now());
                 s.publish_snapshot();
                 saved_binding
                     .is_some()
@@ -2255,10 +2267,15 @@ pub fn is_setup_street_missing(
     match &session.street {
         None => true,
         Some(street) if street.trim().is_empty() => {
-            !(session
-                .region_id
-                .as_deref()
-                .is_some_and(|r| uses_data_api(ports, config, r) && requires_city(config, r)))
+            let allows_empty_street = street.is_empty()
+                && session
+                    .region_id
+                    .as_deref()
+                    .is_some_and(|r| uses_data_api(ports, config, r) && requires_city(config, r))
+                && session.city.as_deref().is_some_and(|c| !c.trim().is_empty())
+                && (session.house.as_deref().is_some_and(|h| !h.trim().is_empty())
+                    || session.street_catalog.iter().any(String::is_empty));
+            !allows_empty_street
         }
         Some(_) => false,
     }

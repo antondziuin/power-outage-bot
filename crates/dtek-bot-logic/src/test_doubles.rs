@@ -1289,6 +1289,21 @@ impl BotStateStorePort for MockBotStateStorePort {
         Ok(())
     }
 
+    async fn delete_publication_day(
+        &self,
+        _db_path: &Path,
+        subscription_id: &str,
+        day_key: &str,
+    ) -> BotResult<()> {
+        let mut guard = self.state.lock();
+        if let Some(state) = guard.as_mut() {
+            if let Some(sub) = state.subscriptions.get_mut(subscription_id) {
+                sub.day_messages.remove(day_key);
+            }
+        }
+        Ok(())
+    }
+
     async fn has_accepted_webapp_submission(
         &self,
         _db_path: &Path,
@@ -1369,6 +1384,26 @@ impl DataApiStateStorePort for MockDataApiStateStorePort {
     ) -> BotResult<()> {
         *self.checkpoint.lock() = Some(checkpoint.clone());
         Ok(())
+    }
+
+    async fn discard_rejected_bootstrap(
+        &self,
+        _db_path: &Path,
+        expected: &BotDataApiBootstrapCheckpoint,
+    ) -> BotResult<bool> {
+        let mut guard = self.checkpoint.lock();
+        if let Some(current) = guard.as_ref() {
+            if current.phase == dtek_core::models::BotDataApiBootstrapPhase::Pending
+                && current.bootstrap_id == expected.bootstrap_id
+                && current.snapshot_hash == expected.snapshot_hash
+                && current.submission_attempts == expected.submission_attempts
+                && current.submission_attempts <= 1
+            {
+                *guard = None;
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     async fn get_bindings(

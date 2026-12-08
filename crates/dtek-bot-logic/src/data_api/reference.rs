@@ -303,9 +303,49 @@ pub async fn observe_reference_address(
     // One owner's address may have several publications with different selected lines.
     // A healthy sibling must not cancel a missing-line notice for another selection.
     let snapshot_guard = state.map(StateHandle::snapshot);
+    let mut newly_ambiguous: Vec<ChannelSubscriptionState> = Vec::new();
+    if let (Some(snap), Some(handle)) = (snapshot_guard.as_ref(), state) {
+        for candidate in snap.subscriptions.values() {
+            if candidate.owner_user_id == owner_user_id
+                && !candidate.is_all_groups_subscription
+                && candidate
+                    .manual_group_key
+                    .as_deref()
+                    .is_none_or(|m| m.trim().is_empty())
+                && data_api_address_matches(candidate, personal)
+                && !candidate.line_selection_needs_confirmation
+                && line_selection_became_ambiguous(personal, candidate, now_utc)
+            {
+                newly_ambiguous.push(candidate.clone());
+            }
+        }
+        let owner_rev = handle.data_api_user_revision(owner_user_id);
+        for candidate in &newly_ambiguous {
+            let patch = crate::state::SubscriptionSyncPatch {
+                subscription_id: candidate.subscription_id.clone(),
+                expected_target: crate::publication::interactive_sync_target(candidate),
+                expected_owner_revision: owner_rev,
+                group_key: candidate.group_key.clone(),
+                group_label: candidate.group_label.clone(),
+                last_confirmed_group_key: candidate.last_confirmed_group_key.clone(),
+                last_confirmed_line_count: candidate.last_confirmed_line_count,
+                line_selection_needs_confirmation: true,
+                selected_line_id: candidate.selected_line_id.clone(),
+                last_outage_info_text: candidate.last_outage_info_text.clone(),
+                last_outage_info_change_key: candidate.last_outage_info_change_key.clone(),
+                updated_at_utc: now_utc,
+            };
+            let _ = handle.record_subscription_sync_patch(patch);
+        }
+    }
     let sibling_missing_line = snapshot_guard.as_ref().and_then(|snap| {
         snap.subscriptions.values().find(|candidate| {
             candidate.owner_user_id == owner_user_id
+                && !candidate.is_all_groups_subscription
+                && candidate
+                    .manual_group_key
+                    .as_deref()
+                    .is_none_or(|m| m.trim().is_empty())
                 && data_api_address_matches(candidate, personal)
                 && selected_line_missing(personal, Some(&candidate.selected_line_id))
         })
@@ -486,19 +526,47 @@ pub async fn refresh_reference_schedule_notices(
             continue;
         }
 
+        let mut region_rate_limited = false;
         for row in &rows {
             if !regions.contains_key(&row.source_id) {
-                let region = match api.get_region(&row.source_id).await {
-                    Ok(r) => Some(r),
+                match api.get_region(&row.source_id).await {
+                    Ok(r) => {
+                        regions.insert(row.source_id.clone(), Some(r));
+                    }
                     Err(err) if err.is_cancelled() => return Err(err),
-                    Err(_) => None,
-                };
-                regions.insert(row.source_id.clone(), region);
+                    Err(BotLogicError::DataApi {
+                        status_code: Some(429),
+                        ..
+                    }) => {
+                        region_rate_limited = true;
+                        break;
+                    }
+                    Err(BotLogicError::DataApi {
+                        classification, ..
+                    }) if classification == "rate_limited" => {
+                        region_rate_limited = true;
+                        break;
+                    }
+                    Err(_) => {
+                        // Cache None for this single pass so failing regions aren't hammered per-row,
+                        // while still letting observe_reference_address clear confirmed notices or record
+                        // line_missing notices without needing a region payload.
+                        regions.insert(row.source_id.clone(), None);
+                    }
+                }
             }
             let publication = snap
                 .subscriptions
                 .values()
-                .find(|c| c.owner_user_id == owner && data_api_address_matches(c, row));
+                .filter(|c| c.owner_user_id == owner && data_api_address_matches(c, row))
+                .min_by_key(|c| {
+                    let is_manual = c
+                        .manual_group_key
+                        .as_deref()
+                        .is_some_and(|m| !m.trim().is_empty())
+                        || c.is_all_groups_subscription;
+                    (!c.enabled, is_manual, c.subscription_id.as_str())
+                });
             let region_ref = regions.get(&row.source_id).and_then(Option::as_ref);
             let _ = observe_reference_address(
                 db_path,
@@ -514,6 +582,13 @@ pub async fn refresh_reference_schedule_notices(
             )
             .await?;
             observed += 1;
+        }
+        if region_rate_limited {
+            warn!(
+                observed,
+                "Reference schedule notice refresh paused due to Data API 429 rate limit on region lookup; will resume on next interval."
+            );
+            break;
         }
 
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
@@ -666,6 +741,29 @@ pub async fn deliver_reference_schedule_notices(
         let region = match api.get_region(&binding.source_id).await {
             Ok(r) => Some(r),
             Err(err) if err.is_cancelled() => return Err(err),
+            Err(BotLogicError::DataApi {
+                status_code: Some(429),
+                ..
+            }) => {
+                let _ = ports
+                    .data_api_store
+                    .complete_reference_schedule_notice(db_path, &claim, now_utc, false)
+                    .await;
+                summary.deferred += 1;
+                warn!("Reference schedule owner notice delivery paused due to Data API 429 on region lookup; will retry.");
+                break;
+            }
+            Err(BotLogicError::DataApi {
+                classification, ..
+            }) if classification == "rate_limited" => {
+                let _ = ports
+                    .data_api_store
+                    .complete_reference_schedule_notice(db_path, &claim, now_utc, false)
+                    .await;
+                summary.deferred += 1;
+                warn!("Reference schedule owner notice delivery paused due to Data API 429 on region lookup; will retry.");
+                break;
+            }
             Err(_) if line_missing => None,
             Err(_) => {
                 let _ = ports

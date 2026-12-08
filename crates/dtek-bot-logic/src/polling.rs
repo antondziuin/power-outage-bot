@@ -82,61 +82,48 @@ impl TelegramPollingBackoff {
     }
 }
 
-/// Tracks repeated failures for a single `update_id` so transient outages retry while
-/// deterministic failures eventually skip instead of blocking all users forever.
-#[derive(Debug, Clone)]
+/// Tracks repeated failures per `update_id` so transient outages retry while
+/// deterministic failures eventually skip instead of blocking all users forever,
+/// even when multiple failing updates appear in the same batch.
+#[derive(Debug, Clone, Default)]
 pub struct UpdateFailureTracker {
-    failing_update_id: i64,
-    attempts: u32,
-    since: Option<Instant>,
-}
-
-impl Default for UpdateFailureTracker {
-    fn default() -> Self {
-        Self {
-            failing_update_id: -1,
-            attempts: 0,
-            since: None,
-        }
-    }
+    entries: HashMap<i64, (u32, Instant)>,
 }
 
 impl UpdateFailureTracker {
     /// Records a failure for `update_id` at `now` and returns `true` if it should be skipped.
     pub fn record_failure(&mut self, update_id: i64, now: Instant) -> bool {
-        if self.failing_update_id != update_id {
-            self.failing_update_id = update_id;
-            self.attempts = 0;
-            self.since = Some(now);
-        }
-        self.attempts = self.attempts.saturating_add(1);
-        let elapsed = self
-            .since
-            .map_or(Duration::ZERO, |start| now.saturating_duration_since(start));
-        self.attempts >= MAXIMUM_UPDATE_ATTEMPTS && elapsed >= MINIMUM_UPDATE_FAILURE_WINDOW
+        let entry = self.entries.entry(update_id).or_insert((0, now));
+        entry.0 = entry.0.saturating_add(1);
+        let elapsed = now.saturating_duration_since(entry.1);
+        entry.0 >= MAXIMUM_UPDATE_ATTEMPTS && elapsed >= MINIMUM_UPDATE_FAILURE_WINDOW
     }
 
-    /// Returns the number of recorded attempts for the currently failing update.
+    /// Returns the highest recorded failure attempt count among currently failing updates.
     #[must_use]
     pub fn attempts(&self) -> u32 {
-        self.attempts
+        self.entries
+            .values()
+            .map(|(attempts, _)| *attempts)
+            .max()
+            .unwrap_or(0)
     }
 
-    /// Resets failure tracking only if `update_id` matches the currently tracked failing update.
+    /// Clears failure tracking for `update_id` (on success or skip).
     ///
-    /// Prevents concurrent successes for other users' updates from wiping a deterministically
-    /// failing update's attempt counter before it reaches [`MAXIMUM_UPDATE_ATTEMPTS`].
+    /// Preserves attempt counters for other concurrently failing updates.
     pub fn reset_if_matching(&mut self, update_id: i64) {
-        if self.failing_update_id == update_id {
-            self.reset();
-        }
+        self.entries.remove(&update_id);
+    }
+
+    /// Drops failure entries for updates already at or below `last_update_id`.
+    pub fn prune_up_to(&mut self, last_update_id: i64) {
+        self.entries.retain(|&id, _| id > last_update_id);
     }
 
     /// Resets failure tracking (e.g. after switching bot tokens).
     pub fn reset(&mut self) {
-        self.failing_update_id = -1;
-        self.attempts = 0;
-        self.since = None;
+        self.entries.clear();
     }
 }
 
@@ -159,6 +146,20 @@ impl StateCheckSchedule {
     pub fn mark_state_saved(&mut self, now: Instant) {
         self.cursor_dirty = false;
         self.updates_since_state_save = false;
+        self.last_state_save = Some(now);
+    }
+
+    /// Records that a full state save succeeded, preserving `cursor_dirty` and
+    /// `updates_since_state_save` when new updates arrived while the save was in flight.
+    pub fn mark_state_saved_preserving_concurrent_cursor(
+        &mut self,
+        now: Instant,
+        cursor_unchanged: bool,
+    ) {
+        if cursor_unchanged {
+            self.cursor_dirty = false;
+            self.updates_since_state_save = false;
+        }
         self.last_state_save = Some(now);
     }
 
@@ -388,6 +389,31 @@ mod tests {
 
         // Matching update succeeds -> resets counter.
         tracker.reset_if_matching(100);
+        assert_eq!(tracker.attempts(), 0);
+    }
+
+    #[test]
+    fn failure_tracker_tracks_multiple_failing_updates_independently_and_prunes() {
+        let mut tracker = UpdateFailureTracker::default();
+        let t0 = Instant::now();
+
+        // Two distinct failing updates in the same batch must NOT reset each other.
+        for i in 0..3 {
+            let t = t0 + Duration::from_secs(i * 30);
+            assert!(!tracker.record_failure(200, t));
+            assert!(!tracker.record_failure(201, t));
+        }
+        assert_eq!(tracker.attempts(), 3);
+
+        // Both reach the skip threshold independently on attempt 4 once min age (120s) elapses.
+        let t3 = t0 + Duration::from_secs(120);
+        assert!(tracker.record_failure(200, t3));
+        assert!(tracker.record_failure(201, t3));
+
+        // Resetting 200 leaves 201 intact until pruned.
+        tracker.reset_if_matching(200);
+        assert_eq!(tracker.attempts(), 4);
+        tracker.prune_up_to(201);
         assert_eq!(tracker.attempts(), 0);
     }
 

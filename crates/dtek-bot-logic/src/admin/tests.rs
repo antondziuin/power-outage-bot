@@ -1242,3 +1242,97 @@ async fn admin_audience_skips_private_get_chat_and_negative_caches_failures_with
     assert_eq!(totals4.channel_audience, 10);
     assert!(harness.telegram.get_chat_calls.lock().is_empty());
 }
+
+#[tokio::test]
+async fn pending_broadcast_ignores_text_when_not_awaiting_and_cancel_backfill_skips_cross_group() {
+    let (state, _handle, admin) = new_runtime();
+    let harness = MockBotHarness::new();
+    let ports = harness.ports();
+    let config = test_config();
+
+    // Pending broadcast in confirmation stage (`awaiting_text == false`) must NOT hijack plain text.
+    state.borrow_mut().pending_admin_broadcasts.insert(
+        ADMIN_ID,
+        PendingAdminBroadcastState {
+            message_text: "Original draft".to_string(),
+            awaiting_text: false,
+            created_at_utc: Utc::now(),
+        },
+    );
+    let intercepted = try_handle_pending_broadcast_input(
+        &state,
+        &admin,
+        &ports,
+        &config,
+        ADMIN_ID,
+        ADMIN_ID,
+        "Unrelated text",
+    )
+    .await;
+    assert!(matches!(intercepted, Ok(false)));
+    assert_eq!(
+        state.borrow().pending_admin_broadcasts[&ADMIN_ID].message_text,
+        "Original draft"
+    );
+
+    // Cross-group adjacent entries must not synthesize a schedule cancellation diff.
+    let base_ts = Utc.with_ymd_and_hms(2026, 6, 1, 10, 0, 0).unwrap();
+    let day = local_day_epoch(
+        base_ts.with_timezone(&chrono_tz::Europe::Kyiv).date_naive(),
+        chrono_tz::Europe::Kyiv,
+    );
+    let make_sched = |group: &str, has_outage: bool| {
+        let slot = if has_outage { "no" } else { "yes" };
+        let mut day_slots = serde_json::Map::new();
+        for hour in 1..=24 {
+            day_slots.insert(
+                hour.to_string(),
+                serde_json::Value::String(slot.to_string()),
+            );
+        }
+        let mut day_schedules = serde_json::Map::new();
+        day_schedules.insert(day.to_string(), serde_json::Value::Object(day_slots));
+        serde_json::json!({
+            "groupKey": group,
+            "groupLabel": group,
+            "todayEpoch": day,
+            "daySchedules": day_schedules
+        })
+        .to_string()
+    };
+    let entries = vec![
+        ResolvedAddressScheduleEntry {
+            entry_id: 1,
+            captured_at_utc: base_ts,
+            region_id: "kyiv".to_string(),
+            city: String::new(),
+            street: "Хрещатик".to_string(),
+            house: "1".to_string(),
+            group_key: "GPV1.1".to_string(),
+            schedule_json: make_sched("GPV1.1", true),
+            ..ResolvedAddressScheduleEntry::default()
+        },
+        ResolvedAddressScheduleEntry {
+            entry_id: 2,
+            captured_at_utc: base_ts + Duration::minutes(1),
+            region_id: "kyiv".to_string(),
+            city: String::new(),
+            street: "Хрещатик".to_string(),
+            house: "1".to_string(),
+            group_key: "GPV2.1".to_string(),
+            schedule_json: make_sched("GPV2.1", false),
+            ..ResolvedAddressScheduleEntry::default()
+        },
+    ];
+    let (found, parse_failures) = super::replay::try_find_latest_schedule_cancellation_change(
+        &entries,
+        base_ts - Duration::hours(1),
+        chrono_tz::Europe::Kyiv,
+        base_ts + Duration::minutes(2),
+    );
+    assert_eq!(parse_failures, 0);
+    assert!(
+        found.is_none(),
+        "cross-group adjacent audit rows must not synthesize a cancellation diff"
+    );
+}

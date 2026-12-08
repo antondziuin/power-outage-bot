@@ -209,7 +209,7 @@ impl ChangeFeedRunner {
         }
 
         if let Some(prev) = cursor {
-            if is_cursor_rewind(prev, &page) {
+            if page.reset || is_cursor_rewind(prev, &page) {
                 return Ok(ChangeFeedPollOutcome::RewindRequired {
                     previous: prev.clone(),
                     page,
@@ -267,6 +267,7 @@ impl ChangeFeedRunner {
             return Ok(ChangeFeedDispatchOutcome::Idle { next_delay });
         };
 
+        let dispatch_started = std::time::Instant::now();
         let fut = match kind {
             "region" => (handlers.on_region)(job.target.clone(), job.version),
             "address" => (handlers.on_address)(job.target.clone(), job.version),
@@ -353,7 +354,11 @@ impl ChangeFeedRunner {
                 Some(secs) => base_retry.max(Duration::from_secs(secs)),
                 None => base_retry,
             };
-            let retry_at = now_utc
+            let finished_at = now_utc
+                + chrono::Duration::seconds(
+                    i64::try_from(dispatch_started.elapsed().as_secs()).unwrap_or(0),
+                );
+            let retry_at = finished_at
                 + chrono::Duration::seconds(i64::try_from(retry_in.as_secs()).unwrap_or(30));
             data_api_store
                 .finish_change(&self.db_path, &self.scope, kind, &job, Some(retry_at))
@@ -553,14 +558,22 @@ impl ChangeFeedRunner {
         if let Some((previous, page)) = rewind {
             if !stopping.is_cancelled() {
                 (handlers.on_reset)().await?;
-                data_api_store
+                let saved = data_api_store
                     .save_change_page(&self.db_path, &self.scope, Some(&previous), &page)
                     .await?;
-                info!(
-                    regional = page.cursor.regional,
-                    address = page.cursor.address,
-                    "DTEK change feed rebased after API history reset."
-                );
+                if saved {
+                    info!(
+                        regional = page.cursor.regional,
+                        address = page.cursor.address,
+                        "DTEK change feed rebased after API history reset."
+                    );
+                } else {
+                    warn!(
+                        regional = page.cursor.regional,
+                        address = page.cursor.address,
+                        "DTEK change feed rewind skipped due to concurrent cursor update."
+                    );
+                }
             }
         }
 

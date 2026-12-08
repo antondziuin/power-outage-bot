@@ -266,6 +266,15 @@ fn read_commits_input(commits_file: Option<&str>) -> Result<String, String> {
     }
 }
 
+fn updates_topic_send_options(updates_thread_id: i32) -> SendTextOptions {
+    SendTextOptions {
+        remove_reply_keyboard: false,
+        reply_to_message_id: None,
+        message_thread_id: Some(updates_thread_id),
+        disable_notification: Some(true),
+    }
+}
+
 async fn send_to_updates_topic(
     telegram: &TelegramApiClient,
     bot_token: &str,
@@ -274,12 +283,7 @@ async fn send_to_updates_topic(
     html_text: &str,
     cancel: CancellationToken,
 ) -> Result<i32, String> {
-    let options = SendTextOptions {
-        remove_reply_keyboard: false,
-        reply_to_message_id: None,
-        message_thread_id: Some(updates_thread_id),
-        disable_notification: Some(false),
-    };
+    let options = updates_topic_send_options(updates_thread_id);
     let first = telegram
         .send_text_message(
             bot_token,
@@ -700,5 +704,14 @@ mod tests {
             normalize_llm_release_notes(wrapped).as_deref(),
             Some("🚀 <b>Оновлення бота</b>\n\n• Виправлено сповіщення.")
         );
+    }
+
+    #[test]
+    fn updates_topic_announcements_are_sent_silently() {
+        let options = updates_topic_send_options(42);
+        assert_eq!(options.message_thread_id, Some(42));
+        assert_eq!(options.disable_notification, Some(true));
+        assert!(!options.remove_reply_keyboard);
+        assert_eq!(options.reply_to_message_id, None);
     }
 }

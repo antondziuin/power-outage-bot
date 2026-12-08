@@ -483,18 +483,12 @@ pub async fn try_handle_assistant_subscription_help(
         } else if !connection.enabled {
             rows.push(vec![InlineButton::callback(
                 "▶️ Відновити надсилання",
-                format!(
-                    "manage:e:{}|0|1",
-                    compact_manage_selector(&connection.subscription_id)
-                ),
+                crate::fsm::manage::manage_state_callback(&connection, "toggle", true, 0),
             )]);
         } else if !connection.notify_on_schedule_changes {
             rows.push(vec![InlineButton::callback(
                 "🔔 Увімкнути зміни графіка",
-                format!(
-                    "manage:ns:{}|0|1",
-                    compact_manage_selector(&connection.subscription_id)
-                ),
+                crate::fsm::manage::manage_state_callback(&connection, "notify_schedule", true, 0),
             )]);
         }
         rows.push(vec![InlineButton::callback(

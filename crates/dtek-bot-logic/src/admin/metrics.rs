@@ -81,7 +81,7 @@ pub async fn render_schedule_delivery_metrics(
 
     let history = ports
         .ops_store
-        .load_recent_delivery_metrics(&config.state_db_path(), 100)
+        .load_recent_delivery_metrics(&config.state_db_path(), usize::MAX)
         .await
         .unwrap_or_default();
 
@@ -229,7 +229,7 @@ pub async fn render_schedule_delivery_metrics(
                 let _ = write!(text, "Знімок Data API №{snapshot_id}");
                 if let Some(observed) = metric.data_api_observed_at_utc {
                     let detection_ms =
-                        (metric.detected_at_utc - observed).num_milliseconds() as f64;
+                        ((metric.detected_at_utc - observed).num_milliseconds() as f64).max(0.0);
                     let _ = write!(
                         text,
                         " · до виявлення ботом {}",
@@ -239,7 +239,7 @@ pub async fn render_schedule_delivery_metrics(
                         let _ = write!(
                             text,
                             " · до останнього підтвердження Telegram {}",
-                            format_delivery_duration(Some(detection_ms + last_delivery_ms))
+                            format_delivery_duration(Some(detection_ms + last_delivery_ms.max(0.0)))
                         );
                     }
                 }
@@ -327,7 +327,7 @@ pub async fn render_schedule_delivery_recipients(
 
     let history = ports
         .ops_store
-        .load_recent_delivery_metrics(&config.state_db_path(), 100)
+        .load_recent_delivery_metrics(&config.state_db_path(), usize::MAX)
         .await
         .unwrap_or_default();
 

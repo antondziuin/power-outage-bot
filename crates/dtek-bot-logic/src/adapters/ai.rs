@@ -140,6 +140,7 @@ fn map_action_kind(raw: Option<&str>) -> Option<AssistantActionKind> {
         Some(AssistantActionKind::Group)
     } else if trimmed.eq_ignore_ascii_case("addresschoice")
         || trimmed.eq_ignore_ascii_case("address_choice")
+        || trimmed.eq_ignore_ascii_case("choice")
     {
         Some(AssistantActionKind::AddressChoice)
     } else if trimmed.eq_ignore_ascii_case("help") {

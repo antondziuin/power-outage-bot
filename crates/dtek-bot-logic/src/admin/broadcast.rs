@@ -118,9 +118,9 @@ pub fn clear_pending_admin_broadcast(
         .pending_admin_broadcasts
         .remove(&user_id)
         .is_some();
-    let removed_meta = admin.borrow_mut().broadcast_meta.remove(&user_id).is_some();
+    let _ = admin.borrow_mut().broadcast_meta.remove(&user_id);
     prune_stale_broadcast_meta(state, admin);
-    removed_state || removed_meta
+    removed_state
 }
 
 /// Starts a fresh broadcast composer session for `user_id`.
@@ -327,6 +327,10 @@ pub async fn try_handle_pending_broadcast_input(
 
     if !config.is_admin(user_id) {
         clear_pending_admin_broadcast(state, admin, user_id);
+        return Ok(false);
+    }
+
+    if !pending.awaiting_text {
         return Ok(false);
     }
 
@@ -627,13 +631,31 @@ pub async fn execute_admin_broadcast(
                     api_res.error_text.as_deref(),
                 ) {
                     summary.blocked += 1;
+                    let occurred_at_utc = Utc::now();
+                    ports
+                        .telegram
+                        .restore_private_recipient_blocked(&config.bot.bot_token, recipient_id);
                     let _ = state_handle.post(StateCommand::ApplyBlockedTransition {
                         user_id: recipient_id,
                         blocked: true,
-                        occurred_at_utc: Utc::now(),
+                        occurred_at_utc,
                         resume_publications: false,
                         reply: None,
                     });
+                    if config.data_api_configured() {
+                        if let Some(bot_id) = state_handle.bot_user_id().filter(|&id| id > 0) {
+                            let transition = dtek_core::models::BotDataApiTelegramTransition {
+                                bot_id,
+                                telegram_user_id: recipient_id,
+                                blocked: true,
+                                occurred_at_utc,
+                            };
+                            let _ = ports
+                                .data_api_store
+                                .enqueue_status_transition(&config.state_db_path(), &transition)
+                                .await;
+                        }
+                    }
                 } else {
                     summary.failed += 1;
                     warn!(

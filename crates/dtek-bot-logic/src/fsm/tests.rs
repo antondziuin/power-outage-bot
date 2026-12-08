@@ -2791,3 +2791,53 @@ async fn data_api_catalog_loading_enforces_limit_100_pending_unconfirmed_labels_
     );
     Ok(())
 }
+
+#[test]
+fn is_setup_street_missing_allows_group_only_finalization_with_data_api_enabled() {
+    let (_state, _harness, ports, mut cfg) = make_harness();
+    cfg.data_api.enabled = true;
+    cfg.data_api.base_url = "https://api.example.test".to_string();
+    cfg.data_api.service_token = "tok".to_string();
+
+    // Group-only / all-groups setup in kyiv_obl has empty street and empty house:
+    // street MUST be reported missing so finalization treats it as a group-only subscription.
+    let group_only_sess = SetupSessionState {
+        region_id: Some("kyiv_obl".to_string()),
+        city: Some("м. Бровари".to_string()),
+        street: Some(String::new()),
+        house: None,
+        ..SetupSessionState::default()
+    };
+    assert!(super::helpers::is_setup_street_missing(
+        &ports,
+        &cfg,
+        &group_only_sess
+    ));
+
+    // Optional-street settlement with house chosen or explicit empty street in catalog -> NOT missing.
+    let no_street_with_house = SetupSessionState {
+        region_id: Some("kyiv_obl".to_string()),
+        city: Some("с. Тестове".to_string()),
+        street: Some(String::new()),
+        house: Some("12".to_string()),
+        ..SetupSessionState::default()
+    };
+    assert!(!super::helpers::is_setup_street_missing(
+        &ports,
+        &cfg,
+        &no_street_with_house
+    ));
+
+    let no_street_from_catalog = SetupSessionState {
+        region_id: Some("kyiv_obl".to_string()),
+        city: Some("с. Тестове".to_string()),
+        street: Some(String::new()),
+        street_catalog: vec![String::new()],
+        ..SetupSessionState::default()
+    };
+    assert!(!super::helpers::is_setup_street_missing(
+        &ports,
+        &cfg,
+        &no_street_from_catalog
+    ));
+}

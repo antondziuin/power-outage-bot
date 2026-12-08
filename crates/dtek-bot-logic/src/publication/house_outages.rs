@@ -197,18 +197,36 @@ pub async fn process_house_outage_notification(
     };
 
     let latest_obs = read_house_outage_observation(&latest);
-    if !current_matches()
-        || !data_api_address_matches(local, &latest)
-        || latest_obs
-            .as_ref()
-            .map(HouseOutageObservation::event_key)
-            .as_deref()
-            != Some(claim.observation.event_key().as_str())
-    {
+    if !current_matches() || !data_api_address_matches(local, &latest) {
         let _ = ctx
             .ports
             .ops_store
             .retry_house_outage(&db_path, &claim, ctx.now_utc)
+            .await;
+        return Ok(true);
+    }
+    if latest_obs
+        .as_ref()
+        .map(HouseOutageObservation::event_key)
+        .as_deref()
+        != Some(claim.observation.event_key().as_str())
+    {
+        if latest_obs.is_some() {
+            // A newer observation superseded the claimed one; defer so the change-feed retries
+            // immediately and observes the replacement event.
+            let _ = ctx
+                .ports
+                .ops_store
+                .retry_house_outage(&db_path, &claim, ctx.now_utc)
+                .await;
+            return Ok(false);
+        }
+        // Data API no longer reports an outage observation for this address; back off in SQLite
+        // and finish the change-feed item so we don't spin infinitely re-claiming the stale row.
+        let _ = ctx
+            .ports
+            .ops_store
+            .retry_house_outage(&db_path, &claim, ctx.now_utc + chrono::Duration::minutes(5))
             .await;
         return Ok(true);
     }
@@ -240,6 +258,7 @@ pub async fn process_house_outage_notification(
             return Ok(true);
         }
         HouseOutageTargetReservation::InFlight => {
+            // SQLite outbox owns the delayed retry window (`reservation.retry_at`).
             ctx.ports
                 .ops_store
                 .retry_house_outage(&db_path, &claim, reservation.retry_at)
@@ -302,5 +321,7 @@ pub async fn process_house_outage_notification(
         let _ = handle_telegram_chat_failure(ctx, local, &res).await?;
     }
 
+    // Either SQLite scheduled `ready_at`/`uncertain_until` for delayed retry (picked up by
+    // ScheduledSync), or chat failure was terminal. Returning `true` prevents a wasted 1s retry.
     Ok(true)
 }

@@ -226,12 +226,13 @@ impl<'a> PublishContext<'a> {
             }
         }
         let snap = self.state.snapshot();
-        let Some(current) = snap.subscriptions.get(subscription_id) else {
+        let Some(mut current) = snap.subscriptions.get(subscription_id).cloned() else {
             return false;
         };
-        let current_fp = publication_snapshot_fingerprint(current);
+        self.state.apply_live_publication_overlay(&mut current);
+        let current_fp = publication_snapshot_fingerprint(&current);
         current.enabled
-            && !is_subscription_recipient_blocked_in_state(&snap, current, 0)
+            && !is_subscription_recipient_blocked_in_state(&snap, &current, 0)
             && !self
                 .ports
                 .telegram
@@ -253,12 +254,13 @@ impl<'a> PublishContext<'a> {
             return false;
         }
         let snap = self.state.snapshot();
-        let Some(current) = snap.subscriptions.get(subscription_id) else {
+        let Some(mut current) = snap.subscriptions.get(subscription_id).cloned() else {
             return false;
         };
+        self.state.apply_live_publication_overlay(&mut current);
         current.enabled
-            && !is_subscription_recipient_blocked_in_state(&snap, current, 0)
-            && interactive_sync_target(current) == expected_target
+            && !is_subscription_recipient_blocked_in_state(&snap, &current, 0)
+            && interactive_sync_target(&current) == expected_target
             && self.state.data_api_user_revision(current.owner_user_id) == expected_user_revision
     }
 
@@ -388,6 +390,7 @@ pub async fn publish_today_and_tomorrow(
         publish_no_outages_today_notice,
     } = options;
     let publication_fingerprint = publication_snapshot_fingerprint(subscription);
+    let publication_target = interactive_sync_target(subscription);
     let publication_user_revision = ctx.state.data_api_user_revision(subscription.owner_user_id);
     let publication_chat_id = subscription.channel_chat_id.clone();
     let publication_thread_id = subscription.message_thread_id;
@@ -617,9 +620,9 @@ pub async fn publish_today_and_tomorrow(
                         record_assistant_first_delivery(ctx, subscription).await;
                     }
 
-                    if !ctx.is_publication_snapshot_current(
+                    if !ctx.is_requested_publication_current(
                         &subscription.subscription_id,
-                        &publication_fingerprint,
+                        &publication_target,
                         publication_user_revision,
                     ) {
                         return Ok(PublishResult::superseded());
@@ -737,9 +740,9 @@ pub async fn publish_today_and_tomorrow(
                     record_assistant_first_delivery(ctx, subscription).await;
                 }
 
-                if !ctx.is_publication_snapshot_current(
+                if !ctx.is_requested_publication_current(
                     &subscription.subscription_id,
-                    &publication_fingerprint,
+                    &publication_target,
                     publication_user_revision,
                 ) {
                     return Ok(PublishResult::superseded());
@@ -853,9 +856,9 @@ pub async fn publish_today_and_tomorrow(
                         record_assistant_first_delivery(ctx, subscription).await;
                     }
 
-                    if !ctx.is_publication_snapshot_current(
+                    if !ctx.is_requested_publication_current(
                         &subscription.subscription_id,
-                        &publication_fingerprint,
+                        &publication_target,
                         publication_user_revision,
                     ) {
                         return Ok(PublishResult::superseded());
@@ -1091,7 +1094,9 @@ pub async fn publish_today_and_tomorrow(
         }
 
         let file_name = build_publication_png_file_name(&publication_group_key, day_epoch);
-        let had_existing_message = message_state.is_some();
+        let had_existing_message = message_state.as_ref().is_some_and(|m| {
+            m.message_id > 0 || is_no_outages_notice_content_hash(Some(&m.content_hash))
+        });
         let previous_message_id = message_state.as_ref().map(|m| m.message_id);
         let reply_to_message_id =
             if subscription.delete_old_message_on_schedule_update && had_existing_message {
@@ -1174,9 +1179,9 @@ pub async fn publish_today_and_tomorrow(
         ctx.record_accepted_send(&publication_chat_id);
         record_assistant_first_delivery(ctx, subscription).await;
 
-        if !ctx.is_publication_snapshot_current(
+        if !ctx.is_requested_publication_current(
             &subscription.subscription_id,
-            &publication_fingerprint,
+            &publication_target,
             publication_user_revision,
         ) {
             return Ok(PublishResult::superseded());
@@ -1294,6 +1299,7 @@ pub async fn publish_all_groups_today_and_tomorrow(
     tz: Tz,
 ) -> BotResult<PublishResult> {
     let publication_fingerprint = publication_snapshot_fingerprint(subscription);
+    let publication_target = interactive_sync_target(subscription);
     let publication_user_revision = ctx.state.data_api_user_revision(subscription.owner_user_id);
     let publication_chat_id = subscription.channel_chat_id.clone();
     let publication_thread_id = subscription.message_thread_id;
@@ -1505,7 +1511,9 @@ pub async fn publish_all_groups_today_and_tomorrow(
         }
 
         let file_name = format!("all-groups-{day_epoch}.png");
-        let had_existing_message = message_state.is_some();
+        let had_existing_message = message_state.as_ref().is_some_and(|m| {
+            m.message_id > 0 || is_no_outages_notice_content_hash(Some(&m.content_hash))
+        });
         let previous_message_id = message_state.as_ref().map(|m| m.message_id);
         let reply_to_message_id =
             if subscription.delete_old_message_on_schedule_update && had_existing_message {
@@ -1576,9 +1584,9 @@ pub async fn publish_all_groups_today_and_tomorrow(
         ctx.record_accepted_send(&publication_chat_id);
         record_assistant_first_delivery(ctx, subscription).await;
 
-        if !ctx.is_publication_snapshot_current(
+        if !ctx.is_requested_publication_current(
             &subscription.subscription_id,
-            &publication_fingerprint,
+            &publication_target,
             publication_user_revision,
         ) {
             return Ok(PublishResult::superseded());
@@ -1830,23 +1838,6 @@ pub async fn regenerate_subscription_day_photos(
     ) {
         (Some(json_str), Some(root_val)) => (json_str, root_val, outage_info_for_caption_opt),
         _ => {
-            let Some(source_url) = ctx
-                .config
-                .bot
-                .region_sources
-                .get(&subscription.region_id)
-                .filter(|u| !u.trim().is_empty())
-            else {
-                counts.skipped = subscription.day_messages.len();
-                return Ok(counts);
-            };
-            let affiliation = ctx
-                .config
-                .bot
-                .region_affiliations
-                .get(&subscription.region_id)
-                .map(String::as_str);
-            let include_city = ctx.config.requires_city(&subscription.region_id);
             let lookups = if subscription
                 .manual_group_key
                 .as_deref()
@@ -1865,20 +1856,134 @@ pub async fn regenerate_subscription_day_photos(
                 Vec::new()
             };
 
-            let base_dir = ctx.config.resolved_data_dir();
-            let snap = ctx
-                .ports
-                .collector
-                .fetch_region_snapshot(
+            let snap = if let (true, Some(api), Some(source_id)) = (
+                ctx.config.data_api_configured(),
+                ctx.ports.data_api.as_deref(),
+                dtek_core::regions::source_id_for_region(&subscription.region_id),
+            ) {
+                let region_sched = api.get_region(source_id).await?;
+                let mut by_legacy_key = HashMap::new();
+                if !lookups.is_empty() && subscription.owner_user_id > 0 {
+                    let bot_id = crate::data_api::resolve_data_api_bot_id(
+                        ctx.state.bot_user_id(),
+                        &ctx.config.bot.bot_token,
+                    );
+                    let db_path = ctx.config.state_db_path();
+                    if let Ok(mut bindings) = ctx
+                        .ports
+                        .data_api_store
+                        .get_bindings(&db_path, bot_id)
+                        .await
+                    {
+                        let binding = bindings.remove(&subscription.subscription_id).or_else(|| {
+                            bindings
+                                .into_iter()
+                                .find(|(k, _)| k.eq_ignore_ascii_case(&subscription.subscription_id))
+                                .map(|(_, v)| v)
+                        });
+                        if let Some(binding) = binding {
+                            if binding.telegram_user_id == subscription.owner_user_id
+                                && binding.user_subscription_id > 0
+                            {
+                                if let Ok(addr) = api
+                                    .get_subscription(
+                                        subscription.owner_user_id,
+                                        binding.user_subscription_id,
+                                    )
+                                    .await
+                                {
+                                    if addr.enabled
+                                        && addr.monitoring_active
+                                        && crate::data_api::data_api_address_matches(
+                                            subscription,
+                                            &addr,
+                                        )
+                                    {
+                                        by_legacy_key
+                                            .insert(subscription.subscription_id.clone(), addr);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let mut preferred_groups = HashMap::new();
+                preferred_groups.insert(
+                    subscription.subscription_id.clone(),
+                    subscription
+                        .last_confirmed_group_key
+                        .clone()
+                        .or_else(|| subscription.group_key.clone()),
+                );
+                let mut preferred_line_ids = HashMap::new();
+                preferred_line_ids.insert(
+                    subscription.subscription_id.clone(),
+                    (!subscription.selected_line_id.trim().is_empty())
+                        .then(|| subscription.selected_line_id.clone()),
+                );
+                let mut previous_line_counts = HashMap::new();
+                previous_line_counts.insert(
+                    subscription.subscription_id.clone(),
+                    subscription.last_confirmed_line_count,
+                );
+                let mut line_confirmations = HashMap::new();
+                line_confirmations.insert(
+                    subscription.subscription_id.clone(),
+                    subscription.line_selection_needs_confirmation,
+                );
+                let affiliation = ctx
+                    .config
+                    .bot
+                    .region_affiliations
+                    .get(&subscription.region_id)
+                    .map(String::as_str);
+                crate::data_api::to_legacy_region_snapshot(
                     &subscription.region_id,
-                    source_url,
-                    affiliation,
-                    include_city,
+                    &region_sched,
                     &lookups,
-                    &ctx.config.bot,
-                    &base_dir,
+                    &by_legacy_key,
+                    &crate::data_api::RegionSnapshotHints {
+                        region_affiliation: affiliation,
+                        preferred_groups: Some(&preferred_groups),
+                        include_reference_schedules: true,
+                        preferred_line_ids: Some(&preferred_line_ids),
+                        previous_line_counts: Some(&previous_line_counts),
+                        line_selections_needing_confirmation: Some(&line_confirmations),
+                    },
+                    ctx.now_utc,
                 )
-                .await?;
+            } else {
+                let Some(source_url) = ctx
+                    .config
+                    .bot
+                    .region_sources
+                    .get(&subscription.region_id)
+                    .filter(|u| !u.trim().is_empty())
+                else {
+                    counts.skipped = subscription.day_messages.len();
+                    return Ok(counts);
+                };
+                let affiliation = ctx
+                    .config
+                    .bot
+                    .region_affiliations
+                    .get(&subscription.region_id)
+                    .map(String::as_str);
+                let include_city = ctx.config.requires_city(&subscription.region_id);
+                let base_dir = ctx.config.resolved_data_dir();
+                ctx.ports
+                    .collector
+                    .fetch_region_snapshot(
+                        &subscription.region_id,
+                        source_url,
+                        affiliation,
+                        include_city,
+                        &lookups,
+                        &ctx.config.bot,
+                        &base_dir,
+                    )
+                    .await?
+            };
             if !snap.success || snap.schedule_json.trim().is_empty() {
                 counts.skipped = subscription.day_messages.len();
                 return Ok(counts);
@@ -2047,6 +2152,11 @@ pub async fn regenerate_subscription_day_photos(
                     subscription.group_key.as_deref()
                 },
             ));
+        let regenerated_group_summaries_json = if subscription.is_all_groups_subscription {
+            build_group_schedule_summaries_json(effective_root, day_state.day_epoch, tz)
+        } else {
+            String::new()
+        };
 
         if !ctx.is_publication_snapshot_current(
             &subscription.subscription_id,
@@ -2076,6 +2186,10 @@ pub async fn regenerate_subscription_day_photos(
 
             if edit_res.success || is_message_not_modified(&edit_res) {
                 day_state.image_template_identity = template_identity.clone();
+                day_state.content_hash = caption_build.content_signature.clone();
+                day_state.notification_hash = caption_build.schedule_signature.clone();
+                day_state.schedule_slots_summary = caption_build.schedule_slots_summary.clone();
+                day_state.group_schedule_summaries_json = regenerated_group_summaries_json;
                 day_state.published_group_key = subscription.group_key.clone().unwrap_or_default();
                 day_state.published_schedule_halves_json = published_halves;
                 day_state.caption_hash = if regenerated_caption_hash.is_empty() {
@@ -2138,6 +2252,10 @@ pub async fn regenerate_subscription_day_photos(
         if let Some(new_id) = send_res.message_id.filter(|&id| send_res.success && id > 0) {
             day_state.message_id = new_id;
             day_state.image_template_identity = template_identity.clone();
+            day_state.content_hash = caption_build.content_signature;
+            day_state.notification_hash = caption_build.schedule_signature;
+            day_state.schedule_slots_summary = caption_build.schedule_slots_summary;
+            day_state.group_schedule_summaries_json = regenerated_group_summaries_json;
             day_state.published_schedule_halves_json = published_halves;
             day_state.published_group_key = subscription.group_key.clone().unwrap_or_default();
             day_state.caption_hash = if regenerated_caption_hash.is_empty() {
@@ -2428,6 +2546,12 @@ async fn handle_photo_publish_failure(
         return Ok(());
     }
     if !rollback.had_state {
+        let db_path = ctx.config.state_db_path();
+        let _ = ctx
+            .ports
+            .state_store
+            .delete_publication_day(&db_path, &subscription.subscription_id, day_key)
+            .await;
         subscription.day_messages.remove(day_key);
         let _ = ctx.state.record_day_messages_removed(
             &subscription.subscription_id,

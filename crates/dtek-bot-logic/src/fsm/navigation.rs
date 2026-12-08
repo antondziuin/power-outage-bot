@@ -231,17 +231,50 @@ pub async fn navigate_to_manage_list(
     edit_message_id: Option<i32>,
     notice: Option<&str>,
 ) -> BotResult<bool> {
-    let delivered = render_legacy_manage_list(
-        state,
-        ports,
-        config,
-        chat_id,
-        user_id,
-        page,
-        edit_message_id,
-        notice,
-    )
-    .await?;
+    let use_shared_list = {
+        let s = state.borrow();
+        let legacy_only = s
+            .data_api_legacy_manage_users
+            .get(&user_id)
+            .copied()
+            .unwrap_or(false);
+        if legacy_only || ports.data_api.is_none() {
+            false
+        } else {
+            let routing = crate::data_api::DataApiRoutingState::from_runtime(&s, config);
+            crate::data_api::data_api_enabled(config, &routing)
+        }
+    };
+    let delivered = if use_shared_list {
+        let ui_state = state.borrow().shared_manage_ui();
+        crate::data_api::render_shared_addresses_list(
+            state,
+            &ui_state,
+            ports,
+            config,
+            &crate::data_api::SharedListRequest {
+                chat_id,
+                user_id,
+                requested_page: page,
+                edit_message_id,
+                notice,
+                now_utc: Utc::now(),
+            },
+        )
+        .await?
+    } else {
+        render_legacy_manage_list(
+            state,
+            ports,
+            config,
+            chat_id,
+            user_id,
+            page,
+            edit_message_id,
+            notice,
+        )
+        .await?
+    };
     if delivered {
         {
             let mut s = state.borrow_mut();

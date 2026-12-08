@@ -5,6 +5,7 @@
 //! bot-wide cooldown on HTTP 429 rate limits.
 
 use std::path::Path;
+use std::time::Instant;
 
 use chrono::{DateTime, Duration, Utc};
 use parking_lot::Mutex;
@@ -87,10 +88,13 @@ impl BotDataApiStatusWorker {
             return Ok(0);
         }
 
+        let tick_started = Instant::now();
         let mut completed = 0usize;
         for _ in 0..STATUS_WORKER_BATCH_LIMIT {
+            let claim_now = now_utc
+                + Duration::seconds(i64::try_from(tick_started.elapsed().as_secs()).unwrap_or(0));
             let Some(claim) = data_api_store
-                .try_claim_next_status(db_path, bot_id, now_utc)
+                .try_claim_next_status(db_path, bot_id, claim_now)
                 .await?
             else {
                 break;
@@ -117,16 +121,24 @@ impl BotDataApiStatusWorker {
                         _ => ("delivery_failed", None, None),
                     };
 
+                    let finished_at = now_utc
+                        + Duration::seconds(
+                            i64::try_from(tick_started.elapsed().as_secs()).unwrap_or(0),
+                        );
                     let delay_secs =
                         compute_status_retry_delay_secs(claim.attempts, retry_after_secs);
                     let retry_at =
-                        now_utc + Duration::seconds(i64::try_from(delay_secs).unwrap_or(3600));
+                        finished_at + Duration::seconds(i64::try_from(delay_secs).unwrap_or(3600));
                     data_api_store
                         .retry_status(db_path, &claim, retry_at, classification)
                         .await?;
 
                     if status_code == Some(429) {
-                        *self.next_allowed_utc.lock() = retry_at;
+                        // Bot-wide cooldown follows the server's Retry-After window rather than
+                        // an individual user row's exponential attempt backoff.
+                        let global_wait = retry_after_secs.unwrap_or(30).clamp(1, 3600);
+                        *self.next_allowed_utc.lock() = finished_at
+                            + Duration::seconds(i64::try_from(global_wait).unwrap_or(30));
                     }
                     // Avoid spinning on persistent authentication, network, or rate-limit errors.
                     break;

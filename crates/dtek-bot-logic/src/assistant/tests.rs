@@ -324,7 +324,20 @@ async fn assistant_address_group_choice_proposals_callbacks_and_funnel_events() 
         assert_eq!(s.house.as_deref(), Some("1"));
         assert_eq!(s.assistant_address_target, "private");
         assert!(s.assistant_funnel_id.is_some());
+        assert!(s.setup_wizard_message_id.is_some());
+        assert_ne!(s.setup_wizard_message_id, Some(addr_msg_id));
     }
+    let has_confirm_ok = harness.telegram.recorded_calls().iter().any(|c| {
+        matches!(
+            c,
+            RecordedTelegramCall::SendInlineKeyboard { rows, .. }
+                if rows.iter().flatten().any(|b| matches!(b, InlineButton::Callback { data, .. } if data == "setup:confirm:ok"))
+        )
+    });
+    assert!(
+        has_confirm_ok,
+        "address confirmation keyboard must emit setup:confirm:ok"
+    );
 
     // Second click on consumed token is rejected as stale
     let stale_res = try_handle_assistant_callback(

@@ -1435,57 +1435,58 @@ fn remember_owner_notified_sync_error(sub: &mut ChannelSubscriptionState) {
     }
 }
 
-/// Records a region-level source failure in `SourceSyncRegionState` (`SourceSync.cs:35-67`).
+/// Records a region-level source failure in `SourceSyncRegionState` (`SourceSync.cs:35-67`)
+/// atomically on the single-owner loop so concurrent/batch failures never overwrite one another.
 pub fn record_subscription_source_failure(
     ctx: &PublishContext<'_>,
     region_id: &str,
     subscription_id: &str,
     error: &str,
 ) {
-    let key = region_id.trim();
-    let snap = ctx.state.snapshot();
-    let mut region = snap
-        .source_sync_regions
-        .get(key)
-        .cloned()
-        .unwrap_or_else(|| seed_source_sync_region(&snap, key, false));
+    let key = region_id.trim().to_string();
+    let sub_id = subscription_id.to_string();
+    let err_str = error.to_string();
+    let now_utc = ctx.now_utc;
+    let _ = ctx.state.post(StateCommand::MutateSourceSyncRegion {
+        mutate: Box::new(move |persistent| {
+            let mut region = persistent
+                .source_sync_regions
+                .get(&key)
+                .cloned()
+                .unwrap_or_else(|| seed_source_sync_region(persistent, &key, false));
 
-    if !region.is_unavailable {
-        region.is_unavailable = true;
-        region.unavailable_since_utc = Some(ctx.now_utc);
-        region.affected_subscription_ids = region.failing_subscription_ids.clone();
-        region.pending_alerts.push(SourceSyncAlertState {
-            is_recovery: false,
-            error: error.to_string(),
-            subscription_count: 0,
-            created_at_utc: Some(ctx.now_utc),
-            message: None,
-            recipients_initialized: false,
-            pending_admin_user_ids: Vec::new(),
-        });
-    }
+            if !region.is_unavailable {
+                region.is_unavailable = true;
+                region.unavailable_since_utc = Some(now_utc);
+                region.affected_subscription_ids = region.failing_subscription_ids.clone();
+                region.pending_alerts.push(SourceSyncAlertState {
+                    is_recovery: false,
+                    error: err_str.clone(),
+                    subscription_count: 0,
+                    created_at_utc: Some(now_utc),
+                    message: None,
+                    recipients_initialized: false,
+                    pending_admin_user_ids: Vec::new(),
+                });
+            }
 
-    region.last_error = Some(error.to_string());
-    region
-        .failing_subscription_ids
-        .insert(subscription_id.to_string());
-    region
-        .affected_subscription_ids
-        .insert(subscription_id.to_string());
+            region.last_error = Some(err_str.clone());
+            region.failing_subscription_ids.insert(sub_id.clone());
+            region.affected_subscription_ids.insert(sub_id);
 
-    if let Some(alert) = region
-        .pending_alerts
-        .iter_mut()
-        .rev()
-        .find(|a| !a.is_recovery && a.message.is_none())
-    {
-        alert.error = error.to_string();
-        alert.subscription_count = region.affected_subscription_ids.len() as i32;
-    }
+            if let Some(alert) = region
+                .pending_alerts
+                .iter_mut()
+                .rev()
+                .find(|a| !a.is_recovery && a.message.is_none())
+            {
+                alert.error = err_str;
+                alert.subscription_count = region.affected_subscription_ids.len() as i32;
+            }
 
-    let _ = ctx.state.post(StateCommand::UpsertSourceSyncRegion {
-        region_id: key.to_string(),
-        state: region,
+            persistent.source_sync_regions.insert(key, region);
+            true
+        }),
     });
 }
 
@@ -1497,62 +1498,82 @@ pub fn record_subscription_source_recovery(
     sub: &mut ChannelSubscriptionState,
     previous_error: Option<&str>,
 ) {
-    let key = region_id.trim();
-    let snap = ctx.state.snapshot();
-    let mut region = match snap.source_sync_regions.get(key).cloned() {
-        Some(r) => r,
-        None => {
-            if !is_source_sync_error(previous_error) {
-                return;
-            }
-            let mut legacy = seed_source_sync_region(&snap, key, true);
-            legacy
-                .failing_subscription_ids
-                .insert(sub.subscription_id.clone());
-            legacy
-                .affected_subscription_ids
-                .insert(sub.subscription_id.clone());
-            legacy
-        }
-    };
-
-    region.failing_subscription_ids.remove(&sub.subscription_id);
-    region.failing_subscription_ids.retain(|id| {
-        snap.subscriptions.get(id).is_some_and(|existing| {
-            existing.enabled && ordinal_ignore_case_eq(&existing.region_id, key)
-        })
-    });
-
-    if region.is_unavailable && region.failing_subscription_ids.is_empty() {
-        region.is_unavailable = false;
-        region.unavailable_since_utc = None;
-        region.last_error = None;
-        if let Some(pos) = region
-            .pending_alerts
-            .iter()
-            .rposition(|a| !a.is_recovery && !a.recipients_initialized)
-        {
-            region.pending_alerts.remove(pos);
-        } else {
-            region.pending_alerts.push(SourceSyncAlertState {
-                is_recovery: true,
-                error: String::new(),
-                subscription_count: region.affected_subscription_ids.len() as i32,
-                created_at_utc: Some(ctx.now_utc),
-                message: None,
-                recipients_initialized: false,
-                pending_admin_user_ids: Vec::new(),
-            });
-        }
-    }
+    let key = region_id.trim().to_string();
+    let sub_id = sub.subscription_id.clone();
+    let previous_was_source_error = is_source_sync_error(previous_error);
+    let now_utc = ctx.now_utc;
 
     if is_source_sync_error(sub.last_sync_error.as_deref()) {
         sub.last_sync_error = sub.last_owner_notified_sync_error.clone();
     }
 
-    let _ = ctx.state.post(StateCommand::UpsertSourceSyncRegion {
-        region_id: key.to_string(),
-        state: region,
+    // Fast path: avoid posting a no-op command on every healthy subscription sync.
+    if !previous_was_source_error {
+        let snap = ctx.state.snapshot();
+        if let Some(existing) = snap.source_sync_regions.get(&key) {
+            if !existing.is_unavailable && !existing.failing_subscription_ids.contains(&sub_id) {
+                return;
+            }
+        } else {
+            return;
+        }
+    }
+
+    let _ = ctx.state.post(StateCommand::MutateSourceSyncRegion {
+        mutate: Box::new(move |persistent| {
+            let mut region = match persistent.source_sync_regions.get(&key).cloned() {
+                Some(r) => r,
+                None => {
+                    if !previous_was_source_error {
+                        return false;
+                    }
+                    let mut legacy = seed_source_sync_region(persistent, &key, true);
+                    legacy.failing_subscription_ids.insert(sub_id.clone());
+                    legacy.affected_subscription_ids.insert(sub_id.clone());
+                    legacy
+                }
+            };
+
+            let removed_self = region.failing_subscription_ids.remove(&sub_id);
+            let before_retain = region.failing_subscription_ids.len();
+            region.failing_subscription_ids.retain(|id| {
+                persistent.subscriptions.get(id).is_some_and(|existing| {
+                    existing.enabled && ordinal_ignore_case_eq(&existing.region_id, &key)
+                })
+            });
+            let pruned_stale = region.failing_subscription_ids.len() != before_retain;
+            let mut changed = removed_self || pruned_stale || previous_was_source_error;
+
+            if region.is_unavailable && region.failing_subscription_ids.is_empty() {
+                changed = true;
+                region.is_unavailable = false;
+                region.unavailable_since_utc = None;
+                region.last_error = None;
+                if let Some(pos) = region
+                    .pending_alerts
+                    .iter()
+                    .rposition(|a| !a.is_recovery && !a.recipients_initialized)
+                {
+                    region.pending_alerts.remove(pos);
+                } else {
+                    region.pending_alerts.push(SourceSyncAlertState {
+                        is_recovery: true,
+                        error: String::new(),
+                        subscription_count: region.affected_subscription_ids.len() as i32,
+                        created_at_utc: Some(now_utc),
+                        message: None,
+                        recipients_initialized: false,
+                        pending_admin_user_ids: Vec::new(),
+                    });
+                }
+            }
+
+            if !changed {
+                return false;
+            }
+            persistent.source_sync_regions.insert(key, region);
+            true
+        }),
     });
 }
 
@@ -1562,50 +1583,64 @@ fn record_region_no_schedule_info(
     status_note: &str,
     region_group: &mut [ChannelSubscriptionState],
 ) {
-    let key = region_id.trim();
-    let snap = ctx.state.snapshot();
-    let mut region = snap
-        .source_sync_regions
-        .get(key)
-        .cloned()
-        .unwrap_or_else(|| seed_source_sync_region(&snap, key, false));
+    let key = region_id.trim().to_string();
+    let note = status_note.to_string();
+    let now_utc = ctx.now_utc;
+    let sub_count = region_group.len() as i32;
 
-    region.last_status_note = Some(status_note.to_string());
-    region.last_status_at_utc = Some(ctx.now_utc);
-    region.last_status_subscription_count = region_group.len() as i32;
-
-    let _ = ctx.state.post(StateCommand::UpsertSourceSyncRegion {
-        region_id: key.to_string(),
-        state: region,
+    let _ = ctx.state.post(StateCommand::MutateSourceSyncRegion {
+        mutate: Box::new(move |persistent| {
+            let mut region = persistent
+                .source_sync_regions
+                .get(&key)
+                .cloned()
+                .unwrap_or_else(|| seed_source_sync_region(persistent, &key, false));
+            region.last_status_note = Some(note);
+            region.last_status_at_utc = Some(now_utc);
+            region.last_status_subscription_count = sub_count;
+            persistent.source_sync_regions.insert(key, region);
+            true
+        }),
     });
 
     for sub in region_group {
         remember_owner_notified_sync_error(sub);
         if is_source_sync_error(sub.last_sync_error.as_deref()) {
             let prev = sub.last_sync_error.clone();
-            record_subscription_source_recovery(ctx, key, sub, prev.as_deref());
+            record_subscription_source_recovery(ctx, region_id.trim(), sub, prev.as_deref());
         }
     }
 }
 
 fn clear_region_no_schedule_info(ctx: &PublishContext<'_>, region_id: &str) {
-    let key = region_id.trim();
-    let snap = ctx.state.snapshot();
-    let Some(mut region) = snap.source_sync_regions.get(key).cloned() else {
-        return;
-    };
-    if region.last_status_note.is_none()
-        && region.last_status_at_utc.is_none()
-        && region.last_status_subscription_count == 0
+    let key = region_id.trim().to_string();
     {
-        return;
+        let snap = ctx.state.snapshot();
+        let needs_clear = snap.source_sync_regions.get(&key).is_some_and(|region| {
+            region.last_status_note.is_some()
+                || region.last_status_at_utc.is_some()
+                || region.last_status_subscription_count != 0
+        });
+        if !needs_clear {
+            return;
+        }
     }
-    region.last_status_note = None;
-    region.last_status_at_utc = None;
-    region.last_status_subscription_count = 0;
-    let _ = ctx.state.post(StateCommand::UpsertSourceSyncRegion {
-        region_id: key.to_string(),
-        state: region,
+    let _ = ctx.state.post(StateCommand::MutateSourceSyncRegion {
+        mutate: Box::new(move |persistent| {
+            let Some(region) = persistent.source_sync_regions.get_mut(&key) else {
+                return false;
+            };
+            if region.last_status_note.is_none()
+                && region.last_status_at_utc.is_none()
+                && region.last_status_subscription_count == 0
+            {
+                return false;
+            }
+            region.last_status_note = None;
+            region.last_status_at_utc = None;
+            region.last_status_subscription_count = 0;
+            true
+        }),
     });
 }
 
@@ -1767,9 +1802,28 @@ pub async fn flush_source_sync_alerts(ctx: &PublishContext<'_>) -> BotResult<usi
         }
 
         if region_mutated {
-            let _ = ctx.state.post(StateCommand::UpsertSourceSyncRegion {
-                region_id: region_id.clone(),
-                state: region,
+            let key = region_id.clone();
+            let orig_count = region_orig.pending_alerts.len();
+            let updated_alerts = region.pending_alerts.clone();
+            let _ = ctx.state.post(StateCommand::MutateSourceSyncRegion {
+                mutate: Box::new(move |persistent| {
+                    let Some(live) = persistent.source_sync_regions.get_mut(&key) else {
+                        return false;
+                    };
+                    // Preserve any brand-new alerts appended concurrently while we were sending,
+                    // while replacing the prefix snapshot we just processed.
+                    let concurrent_tail = if live.pending_alerts.len() > orig_count {
+                        live.pending_alerts[orig_count..].to_vec()
+                    } else {
+                        Vec::new()
+                    };
+                    live.pending_alerts = updated_alerts;
+                    live.pending_alerts.extend(concurrent_tail);
+                    live.pending_alerts.retain(|a| {
+                        !a.recipients_initialized || !a.pending_admin_user_ids.is_empty()
+                    });
+                    true
+                }),
             });
         }
     }

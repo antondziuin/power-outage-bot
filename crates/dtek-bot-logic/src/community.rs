@@ -189,7 +189,7 @@ pub async fn try_handle_group_community_command(
         can_pin_messages,
         true,
     )
-    .await
+    .await?
     {
         Ok(id) => id,
         Err(err_text) => {
@@ -208,7 +208,7 @@ pub async fn try_handle_group_community_command(
         can_pin_messages,
         false,
     )
-    .await
+    .await?
     {
         Ok(id) => id,
         Err(err_text) => {
@@ -227,7 +227,7 @@ pub async fn try_handle_group_community_command(
         can_pin_messages,
         false,
     )
-    .await
+    .await?
     {
         Ok(id) => id,
         Err(err_text) => {
@@ -246,7 +246,7 @@ pub async fn try_handle_group_community_command(
         can_pin_messages,
         false,
     )
-    .await
+    .await?
     {
         Ok(id) => id,
         Err(err_text) => {
@@ -445,8 +445,8 @@ async fn create_and_initialize_topic(
     welcome_html: &str,
     can_pin: bool,
     close_after_welcome: bool,
-) -> Result<i32, String> {
-    let created = ports
+) -> BotResult<Result<i32, String>> {
+    let created = match ports
         .telegram
         .create_forum_topic(
             bot_token,
@@ -456,17 +456,27 @@ async fn create_and_initialize_topic(
             SendLane::Interactive,
         )
         .await
-        .map_err(|err| format!("❌ Помилка створення гілки «{name}»: {err}"))?;
+    {
+        Ok(res) => res,
+        Err(err) if err.is_cancelled() => return Err(err),
+        Err(err) => {
+            return Ok(Err(format!(
+                "❌ Помилка створення гілки «{}»: <code>{}</code>",
+                sanitize_for_telegram_html(name),
+                sanitize_for_telegram_html(&err.to_string())
+            )));
+        }
+    };
 
     let Some(thread_id) = created.message_thread_id.filter(|id| *id > 0) else {
         let reason = created
             .error_text
             .unwrap_or_else(|| "невідома помилка Telegram API".to_owned());
-        return Err(format!(
+        return Ok(Err(format!(
             "❌ Не вдалося створити гілку «{}»: <code>{}</code>",
             sanitize_for_telegram_html(name),
             sanitize_for_telegram_html(&reason)
-        ));
+        )));
     };
 
     let welcome_res = ports
@@ -524,24 +534,34 @@ async fn create_and_initialize_topic(
     }
 
     if close_after_welcome {
-        let close_res = ports
+        let close_res = match ports
             .telegram
             .close_forum_topic(bot_token, chat_id, thread_id, SendLane::Interactive)
             .await
-            .map_err(|err| format!("❌ Не вдалося закрити гілку «{name}»: {err}"))?;
+        {
+            Ok(res) => res,
+            Err(err) if err.is_cancelled() => return Err(err),
+            Err(err) => {
+                return Ok(Err(format!(
+                    "❌ Не вдалося закрити гілку «{}»: <code>{}</code>",
+                    sanitize_for_telegram_html(name),
+                    sanitize_for_telegram_html(&err.to_string())
+                )));
+            }
+        };
         if !close_res.success {
             let reason = close_res
                 .error_text
                 .unwrap_or_else(|| "невідома помилка Telegram API".to_owned());
-            return Err(format!(
+            return Ok(Err(format!(
                 "⚠️ Гілку «{}» створено, але не вдалося закрити для звичайних учасників: <code>{}</code>",
                 sanitize_for_telegram_html(name),
                 sanitize_for_telegram_html(&reason)
-            ));
+            )));
         }
     }
 
-    Ok(thread_id)
+    Ok(Ok(thread_id))
 }
 
 async fn send_group_reply(

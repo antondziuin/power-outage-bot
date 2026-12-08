@@ -458,13 +458,18 @@ enum SinkCommand {
 /// Drop guard that flushes queued problem events to disk before process exit.
 pub struct SharedProblemsGuard {
     tx: mpsc::SyncSender<SinkCommand>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Drop for SharedProblemsGuard {
     fn drop(&mut self) {
         let (ack_tx, ack_rx) = mpsc::sync_channel(1);
-        if self.tx.send(SinkCommand::FlushAndStop(ack_tx)).is_ok() {
+        if self.tx.try_send(SinkCommand::FlushAndStop(ack_tx)).is_ok() {
             let _ = ack_rx.recv_timeout(Duration::from_secs(2));
+        } else {
+            // Channel is full or disconnected: signal the worker thread to drain up to its
+            // bounded flush deadline without blocking Drop on a full channel.
+            self.stop.store(true, std::sync::atomic::Ordering::Release);
         }
     }
 }
@@ -485,6 +490,8 @@ impl SharedProblemsLayer {
         let worker_writer = Arc::clone(&writer);
         let (tx, rx) = mpsc::sync_channel::<SinkCommand>(CHANNEL_CAPACITY);
         let guard_tx = tx.clone();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop);
 
         std::thread::Builder::new()
             .name("dtek-problems-sink".to_string())
@@ -495,9 +502,33 @@ impl SharedProblemsLayer {
                             if let Err(err) = worker_writer.write_formatted_bytes(&bytes) {
                                 worker_writer.report_failure_throttled(&err);
                             }
+                            if worker_stop.load(std::sync::atomic::Ordering::Acquire) {
+                                let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                                while std::time::Instant::now() < deadline {
+                                    match rx.try_recv() {
+                                        Ok(SinkCommand::Event(more)) => {
+                                            if let Err(err) =
+                                                worker_writer.write_formatted_bytes(&more)
+                                            {
+                                                worker_writer.report_failure_throttled(&err);
+                                            }
+                                        }
+                                        Ok(SinkCommand::FlushAndStop(ack_tx)) => {
+                                            let _ = ack_tx.send(());
+                                            break;
+                                        }
+                                        Err(_) => break,
+                                    }
+                                }
+                                break;
+                            }
                         }
                         SinkCommand::FlushAndStop(ack_tx) => {
-                            while let Ok(SinkCommand::Event(bytes)) = rx.try_recv() {
+                            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                            while std::time::Instant::now() < deadline {
+                                let Ok(SinkCommand::Event(bytes)) = rx.try_recv() else {
+                                    break;
+                                };
                                 if let Err(err) = worker_writer.write_formatted_bytes(&bytes) {
                                     worker_writer.report_failure_throttled(&err);
                                 }
@@ -509,7 +540,10 @@ impl SharedProblemsLayer {
                 }
             })?;
 
-        Ok((Self { writer, tx }, SharedProblemsGuard { tx: guard_tx }))
+        Ok((
+            Self { writer, tx },
+            SharedProblemsGuard { tx: guard_tx, stop },
+        ))
     }
 
     /// Spawns the dedicated background problem-log writer thread and returns the tracing layer.

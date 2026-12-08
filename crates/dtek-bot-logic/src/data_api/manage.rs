@@ -1588,6 +1588,7 @@ fn invalidate_user_cache(
 ) {
     ui_state.borrow_mut().bump_user_revision(user_id);
     let mut runtime = state.borrow_mut();
+    runtime.bump_data_api_user_revision(user_id);
     runtime.data_api_live_subscriptions.clear();
 }
 

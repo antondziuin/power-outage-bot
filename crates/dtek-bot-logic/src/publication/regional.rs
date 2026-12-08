@@ -30,7 +30,7 @@ use crate::ports::{BotPorts, BotRuntimeConfig, SendLane, SendTextRequest};
 use crate::publication::flow::{
     append_daily_change_history_entry, build_schedule_change_notification,
     data_api_address_matches, data_api_region_to_legacy_snapshot,
-    data_api_subscription_to_publication_lookup, delivery_source_key,
+    delivery_source_key,
     filter_meaningful_schedule_change_details, has_schedule_image_template_changed,
     interactive_sync_target, is_data_api_personal_address, is_mykolaiv_schedule_source,
     is_rate_limited, publication_notice_label, read_schedule_version_stamp,
@@ -93,12 +93,16 @@ pub struct RegionalPassData {
     pub api_snapshot: Option<DataApiSnapshotObservation>,
 }
 
+/// Maximum retry attempts per subscription inside a single regional pass before marking failed.
+const MAX_REGIONAL_ITEM_RETRIES: u8 = 3;
+
 /// One queued recipient in a [`RegionalPublicationPass`].
 #[derive(Debug, Clone)]
 pub struct RegionalPassItem {
     pub subscription_id: String,
     pub not_before_utc: DateTime<Utc>,
     pub retry_regular_turn: bool,
+    pub attempts: u8,
 }
 
 /// Per-route probe state (`RegionalProbeState`).
@@ -203,6 +207,7 @@ pub enum RegionalCandidateOutcome {
     Superseded,
     Throttled,
     Failed,
+    FailedPermanent,
 }
 
 /// Shared rolling per-chat send timestamp tracker enforcing 3s spacing & 12 sends/min.
@@ -899,6 +904,7 @@ impl RegionalWatchCoordinator {
                         subscription_id: sub.subscription_id,
                         not_before_utc: DateTime::<Utc>::UNIX_EPOCH,
                         retry_regular_turn: false,
+                        attempts: 0,
                     });
                 }
             }
@@ -935,8 +941,10 @@ impl RegionalWatchCoordinator {
             if slice > 0 && started.elapsed() >= budget {
                 break;
             }
+            let slice_now_utc = now_utc
+                + Duration::from_std(started.elapsed()).unwrap_or_else(|_| Duration::zero());
             if !self
-                .run_regional_publication_slice(ports, state, config, now_utc)
+                .run_regional_publication_slice(ports, state, config, slice_now_utc)
                 .await?
             {
                 break;
@@ -1067,6 +1075,7 @@ impl RegionalWatchCoordinator {
                         subscription_id: item.subscription_id,
                         not_before_utc: not_before,
                         retry_regular_turn: item.retry_regular_turn,
+                        attempts: item.attempts,
                     });
                     continue;
                 }
@@ -1089,18 +1098,25 @@ impl RegionalWatchCoordinator {
                                 Some("gone" | "paused" | "region" | "route")
                             )))
                 {
+                    let item_ctx = ctx.with_now_utc(item_now_utc);
                     let report =
-                        sync_subscription_batch(&ctx, &[sub], &enabled, false, pass.use_api)
+                        sync_subscription_batch(&item_ctx, &[sub], &enabled, false, pass.use_api)
                             .await?;
                     did_work = true;
                     let completed = report.completed;
                     newly_confirmed.extend(report.confirmed);
                     if !completed {
-                        pass.queue.push_back(RegionalPassItem {
-                            subscription_id: item.subscription_id,
-                            not_before_utc: now_utc + Duration::seconds(30),
-                            retry_regular_turn: true,
-                        });
+                        let next_attempts = item.attempts.saturating_add(1);
+                        if next_attempts < MAX_REGIONAL_ITEM_RETRIES {
+                            pass.queue.push_back(RegionalPassItem {
+                                subscription_id: item.subscription_id,
+                                not_before_utc: item_now_utc + Duration::seconds(30),
+                                retry_regular_turn: true,
+                                attempts: next_attempts,
+                            });
+                        } else {
+                            pass.failed += 1;
+                        }
                     } else {
                         pass.published += report.processed;
                     }
@@ -1113,26 +1129,32 @@ impl RegionalWatchCoordinator {
                     continue;
                 }
 
+                let item_ctx = ctx.with_now_utc(item_now_utc);
                 if skip_reason.is_none() {
-                    skip_reason = evaluate_regional_house(&ctx, &pass, &sub).await;
+                    skip_reason = evaluate_regional_house(&item_ctx, &pass, &sub).await;
                 }
 
                 if let Some(reason) = skip_reason {
                     pass.record_skip(reason);
                     did_work = true;
                     if reason == "house-unreadable" {
-                        pass.queue.push_back(RegionalPassItem {
-                            subscription_id: item.subscription_id,
-                            not_before_utc: now_utc + Duration::seconds(30),
-                            retry_regular_turn: item.retry_regular_turn,
-                        });
+                        let next_attempts = item.attempts.saturating_add(1);
+                        if next_attempts < MAX_REGIONAL_ITEM_RETRIES {
+                            pass.queue.push_back(RegionalPassItem {
+                                subscription_id: item.subscription_id,
+                                not_before_utc: item_now_utc + Duration::seconds(30),
+                                retry_regular_turn: item.retry_regular_turn,
+                                attempts: next_attempts,
+                            });
+                        } else {
+                            pass.failed += 1;
+                        }
                     } else if matches!(reason, "paused" | "region" | "house-inactive") {
                         pass.superseded += 1;
                     }
                     continue;
                 }
 
-                let item_ctx = ctx.with_now_utc(item_now_utc);
                 let outcome = publish_regional_candidate(
                     &item_ctx,
                     &pass,
@@ -1152,9 +1174,9 @@ impl RegionalWatchCoordinator {
                     RegionalCandidateOutcome::Published => {
                         pass.published += 1;
                         if pass.first_published_utc.is_none() {
-                            pass.first_published_utc = Some(now_utc);
+                            pass.first_published_utc = Some(item_now_utc);
                         }
-                        pass.last_published_utc = Some(now_utc);
+                        pass.last_published_utc = Some(item_now_utc);
                         published_in_slice += 1;
                     }
                     RegionalCandidateOutcome::Unchanged => {
@@ -1168,27 +1190,38 @@ impl RegionalWatchCoordinator {
                         pass.throttled += 1;
                         let retry_at = self
                             .cooldowns
-                            .cooldown_until(&sub.channel_chat_id, now_utc)
-                            .unwrap_or_else(|| now_utc + Duration::seconds(30));
+                            .cooldown_until(&sub.channel_chat_id, item_now_utc)
+                            .unwrap_or_else(|| item_now_utc + Duration::seconds(30));
                         pass.queue.push_back(RegionalPassItem {
                             subscription_id: item.subscription_id,
                             not_before_utc: retry_at,
                             retry_regular_turn: item.retry_regular_turn,
+                            attempts: item.attempts,
                         });
                     }
                     RegionalCandidateOutcome::Failed => {
+                        let next_attempts = item.attempts.saturating_add(1);
+                        if next_attempts < MAX_REGIONAL_ITEM_RETRIES {
+                            pass.queue.push_back(RegionalPassItem {
+                                subscription_id: item.subscription_id,
+                                not_before_utc: item_now_utc + Duration::seconds(30),
+                                retry_regular_turn: item.retry_regular_turn,
+                                attempts: next_attempts,
+                            });
+                        } else {
+                            pass.failed += 1;
+                        }
+                    }
+                    RegionalCandidateOutcome::FailedPermanent => {
                         pass.failed += 1;
-                        pass.queue.push_back(RegionalPassItem {
-                            subscription_id: item.subscription_id,
-                            not_before_utc: now_utc + Duration::seconds(30),
-                            retry_regular_turn: item.retry_regular_turn,
-                        });
                     }
                 }
             }
         }
         self.record_regular_confirmations(newly_confirmed);
 
+        let finish_now_utc = now_utc
+            + Duration::from_std(started.elapsed()).unwrap_or_else(|_| Duration::zero());
         let source_name = config.region_display_name(&pass.region_id);
         let db_path = config.state_db_path();
         if pass.queue.is_empty() {
@@ -1197,7 +1230,7 @@ impl RegionalWatchCoordinator {
             } else {
                 "completed"
             };
-            let metric = pass.to_delivery_metric(&source_name, status, Some(now_utc));
+            let metric = pass.to_delivery_metric(&source_name, status, Some(finish_now_utc));
             let _ = ports
                 .ops_store
                 .save_delivery_metric(&db_path, &metric)
@@ -1985,7 +2018,7 @@ async fn evaluate_regional_house(
     {
         return None;
     }
-    let lookup = data_api_subscription_to_publication_lookup(
+    let lookup = crate::data_api::to_legacy_publication_lookup(
         &row,
         sub.last_confirmed_group_key
             .as_deref()
@@ -1994,6 +2027,7 @@ async fn evaluate_regional_house(
         true,
         sub.last_confirmed_line_count,
         sub.line_selection_needs_confirmation,
+        ctx.now_utc,
     );
     if lookup.success
         && lookup.disposition == dtek_core::models::DtekAddressLookupDisposition::Normal
@@ -2111,6 +2145,7 @@ async fn publish_regional_candidate(
         return Ok(RegionalCandidateOutcome::Throttled);
     }
     if !result.success {
+        let mut permanent = false;
         if let Some(ref failure) = result.telegram_failure {
             if is_rate_limited(failure) {
                 ctx.cooldowns
@@ -2118,10 +2153,20 @@ async fn publish_regional_candidate(
                 return Ok(RegionalCandidateOutcome::Throttled);
             }
             if ctx.is_requested_publication_current(&sub.subscription_id, &target, user_revision) {
-                let _ = handle_telegram_chat_failure(ctx, sub, failure).await?;
+                let handled = handle_telegram_chat_failure(ctx, sub, failure).await?;
+                if handled {
+                    permanent = true;
+                }
+            }
+            if matches!(failure.status_code, Some(400 | 403)) && failure.is_explicit_rejection {
+                permanent = true;
             }
         }
-        return Ok(RegionalCandidateOutcome::Failed);
+        return Ok(if permanent {
+            RegionalCandidateOutcome::FailedPermanent
+        } else {
+            RegionalCandidateOutcome::Failed
+        });
     }
 
     if !sub.is_all_groups_subscription

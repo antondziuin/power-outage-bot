@@ -660,7 +660,7 @@ pub async fn try_handle_assistant_address_callback(
         }
     }
 
-    let session = SetupSessionState {
+    let mut session = SetupSessionState {
         user_id,
         chat_id,
         region_id: Some(region.clone()),
@@ -677,6 +677,7 @@ pub async fn try_handle_assistant_address_callback(
         ..SetupSessionState::default()
     };
 
+    let session_key = user_id.to_string();
     state.borrow_mut().upsert_setup_session(session.clone());
 
     let region_label = config.region_display_name(&region);
@@ -693,11 +694,11 @@ pub async fn try_handle_assistant_address_callback(
     let rows = vec![
         vec![InlineButton::callback(
             "✅ Підтвердити адресу",
-            "setup:confirm:yes",
+            "setup:confirm:ok",
         )],
         vec![InlineButton::callback("❌ Скасувати", "setup:cancel:1")],
     ];
-    let _ = ports
+    let rendered = ports
         .telegram
         .send_inline_keyboard(
             &config.bot.bot_token,
@@ -707,6 +708,33 @@ pub async fn try_handle_assistant_address_callback(
             SendLane::Interactive,
         )
         .await?;
+
+    if !rendered.success {
+        {
+            let mut st = state.borrow_mut();
+            st.persistent.setup_sessions.remove(&session_key);
+            st.state_dirty = true;
+        }
+        let _ = send_private_text_safe(
+            ports,
+            config,
+            chat_id,
+            "Не вдалося відкрити підтвердження адреси. Запитайте адресу помічника ще раз.",
+        )
+        .await?;
+        return Ok(AssistantCallbackOutcome::Handled);
+    }
+
+    if let Some(new_mid) = rendered.message_id.filter(|&id| id > 0) {
+        session.setup_wizard_message_id = Some(new_mid);
+        session.house_keyboard_message_id = None;
+        let mut st = state.borrow_mut();
+        if let Some(live) = st.persistent.setup_sessions.get_mut(&session_key) {
+            live.setup_wizard_message_id = Some(new_mid);
+            live.house_keyboard_message_id = None;
+            st.state_dirty = true;
+        }
+    }
 
     Ok(AssistantCallbackOutcome::StartAddressConfirmation { session })
 }
@@ -817,7 +845,7 @@ pub async fn try_handle_assistant_group_callback(
     .await;
     let _ = leave_assistant_mode_for_navigation(state, assistant, ports, user_id).await?;
 
-    let session = SetupSessionState {
+    let mut session = SetupSessionState {
         user_id,
         chat_id,
         region_id: Some(region.clone()),
@@ -875,6 +903,17 @@ pub async fn try_handle_assistant_group_callback(
         )
         .await?;
         return Ok(AssistantCallbackOutcome::Handled);
+    }
+
+    if let Some(new_mid) = rendered.message_id.filter(|&id| id > 0) {
+        session.setup_wizard_message_id = Some(new_mid);
+        session.house_keyboard_message_id = None;
+        let mut st = state.borrow_mut();
+        if let Some(live) = st.persistent.setup_sessions.get_mut(&session_key) {
+            live.setup_wizard_message_id = Some(new_mid);
+            live.house_keyboard_message_id = None;
+            st.state_dirty = true;
+        }
     }
 
     Ok(AssistantCallbackOutcome::StartGroupConfirmation { session })

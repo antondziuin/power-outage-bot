@@ -89,7 +89,8 @@ pub struct AssistantRuntime {
     pub address_proposals: HashMap<i64, AssistantAddressProposal>,
     pub group_proposals: HashMap<i64, AssistantGroupProposal>,
     pub choice_proposals: HashMap<i64, AssistantChoiceProposal>,
-    pub in_flight_tokens: HashMap<i64, CancellationToken>,
+    pub in_flight_tokens: HashMap<i64, (u64, CancellationToken)>,
+    next_request_id: u64,
 }
 
 impl AssistantRuntime {
@@ -107,27 +108,33 @@ impl AssistantRuntime {
 
     /// Cancels any active in-flight assistant request for `user_id`.
     pub fn cancel_user_in_flight(&mut self, user_id: i64) {
-        if let Some(token) = self.in_flight_tokens.remove(&user_id) {
+        if let Some((_, token)) = self.in_flight_tokens.remove(&user_id) {
             token.cancel();
         }
     }
 
-    /// Cancels any previous in-flight request for `user_id` and registers a fresh token.
-    pub fn begin_user_request(&mut self, user_id: i64) -> CancellationToken {
-        if let Some(prev) = self.in_flight_tokens.remove(&user_id) {
+    /// Cancels any previous in-flight request for `user_id` and registers a fresh token with a
+    /// monotonic request ID.
+    pub fn begin_user_request(&mut self, user_id: i64) -> (u64, CancellationToken) {
+        if let Some((_, prev)) = self.in_flight_tokens.remove(&user_id) {
             prev.cancel();
         }
+        self.next_request_id = self.next_request_id.wrapping_add(1);
+        let req_id = self.next_request_id;
         let token = CancellationToken::new();
-        self.in_flight_tokens.insert(user_id, token.clone());
-        token
+        self.in_flight_tokens
+            .insert(user_id, (req_id, token.clone()));
+        (req_id, token)
     }
 
-    /// Releases the tracked token for `user_id` if it matches the completed request.
-    pub fn finish_user_request(&mut self, user_id: i64, token: &CancellationToken) {
-        if let Some(current) = self.in_flight_tokens.get(&user_id) {
-            if current.is_cancelled() == token.is_cancelled() {
-                self.in_flight_tokens.remove(&user_id);
-            }
+    /// Releases the tracked token for `user_id` only if `request_id` matches the active request.
+    pub fn finish_user_request(&mut self, user_id: i64, request_id: u64) {
+        if self
+            .in_flight_tokens
+            .get(&user_id)
+            .is_some_and(|(id, _)| *id == request_id)
+        {
+            self.in_flight_tokens.remove(&user_id);
         }
     }
 
@@ -143,7 +150,7 @@ impl AssistantRuntime {
 
     /// Cancels all in-flight assistant requests on graceful shutdown.
     pub fn stop_all(&mut self) {
-        for (_, token) in self.in_flight_tokens.drain() {
+        for (_, (_, token)) in self.in_flight_tokens.drain() {
             token.cancel();
         }
     }

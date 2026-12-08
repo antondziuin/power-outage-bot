@@ -63,6 +63,7 @@ pub struct AdminChatInsights {
 pub struct DataApiCacheUpdate {
     pub checkpoint: Option<BotDataApiBootstrapCheckpoint>,
     pub saved_bindings: Option<HashMap<String, BotDataApiBinding>>,
+    pub saved_binding_upsert: Option<BotDataApiBinding>,
     pub cutover_upsert: Option<BotDataApiBindingCutoverState>,
     pub regional_activation: Option<(String, String)>,
     pub operator_approvals: Option<HashMap<String, String>>,
@@ -159,6 +160,11 @@ pub enum StateCommand {
     UpsertSourceSyncRegion {
         region_id: String,
         state: SourceSyncRegionState,
+    },
+    /// Atomically mutate `source_sync_regions` on the single-owner loop without lost updates.
+    /// Closure returns `true` iff persistent state actually changed.
+    MutateSourceSyncRegion {
+        mutate: Box<dyn FnOnce(&mut BotPersistentState) -> bool + Send>,
     },
     /// Record an assistant first-delivery timestamp on a subscription.
     MarkAssistantFirstDelivery {
@@ -594,6 +600,8 @@ pub struct BotRuntimeState {
     data_api_revisions: Arc<RwLock<HashMap<i64, i64>>>,
     bot_user_id: Arc<RwLock<Option<i64>>>,
     live_overlay: Arc<RwLock<LivePublicationOverlay>>,
+    state_save_lock: Arc<tokio::sync::Mutex<()>>,
+    shared_manage_ui: std::rc::Rc<std::cell::RefCell<crate::data_api::SharedManageUiState>>,
 }
 
 impl BotRuntimeState {
@@ -653,9 +661,27 @@ impl BotRuntimeState {
             data_api_revisions,
             bot_user_id,
             live_overlay,
+            state_save_lock: Arc::new(tokio::sync::Mutex::new(())),
+            shared_manage_ui: std::rc::Rc::new(std::cell::RefCell::new(
+                crate::data_api::SharedManageUiState::default(),
+            )),
         };
 
         (runtime, handle)
+    }
+
+    /// Returns the shared async lock serializing full-state SQLite writes across concurrent lanes.
+    #[must_use]
+    pub fn state_save_lock(&self) -> Arc<tokio::sync::Mutex<()>> {
+        Arc::clone(&self.state_save_lock)
+    }
+
+    /// Returns the shared Data API manage UI state (per-user 429 cooldowns and pending confirmations).
+    #[must_use]
+    pub fn shared_manage_ui(
+        &self,
+    ) -> std::rc::Rc<std::cell::RefCell<crate::data_api::SharedManageUiState>> {
+        std::rc::Rc::clone(&self.shared_manage_ui)
     }
 
     /// Returns the shared wake notifier (used to interrupt `getUpdates` when commands arrive).
@@ -938,6 +964,12 @@ impl BotRuntimeState {
                     self.state_dirty = true;
                     mutated = true;
                 }
+                StateCommand::MutateSourceSyncRegion { mutate } => {
+                    if mutate(&mut self.persistent) {
+                        self.state_dirty = true;
+                        mutated = true;
+                    }
+                }
                 StateCommand::MarkAssistantFirstDelivery {
                     subscription_id,
                     accepted_at_utc,
@@ -954,6 +986,7 @@ impl BotRuntimeState {
                     let DataApiCacheUpdate {
                         checkpoint,
                         saved_bindings,
+                        saved_binding_upsert,
                         cutover_upsert,
                         regional_activation,
                         operator_approvals,
@@ -963,6 +996,10 @@ impl BotRuntimeState {
                     }
                     if let Some(bindings) = saved_bindings {
                         self.data_api_saved_bindings = bindings;
+                    }
+                    if let Some(binding) = saved_binding_upsert {
+                        self.data_api_saved_bindings
+                            .insert(binding.legacy_subscription_id.clone(), binding);
                     }
                     if let Some(cutover) = cutover_upsert {
                         if cutover.activated_at_utc.is_some() {

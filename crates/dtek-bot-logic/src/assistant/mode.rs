@@ -591,7 +591,7 @@ pub async fn handle_assistant_command(
         question
     };
 
-    let req_token = assistant.borrow_mut().begin_user_request(user_id);
+    let (req_id, req_token) = assistant.borrow_mut().begin_user_request(user_id);
     let typing_guard = start_assistant_typing(
         Arc::clone(&ports.telegram),
         config.bot.bot_token.clone(),
@@ -613,18 +613,17 @@ pub async fn handle_assistant_command(
     let ai_result = tokio::select! {
         () = req_token.cancelled() => {
             typing_guard.stop().await;
-            assistant.borrow_mut().finish_user_request(user_id, &req_token);
+            assistant.borrow_mut().finish_user_request(user_id, req_id);
             return Ok(true);
         }
         res = ask_future => res,
     };
     typing_guard.stop().await;
-    assistant
-        .borrow_mut()
-        .finish_user_request(user_id, &req_token);
+    assistant.borrow_mut().finish_user_request(user_id, req_id);
 
     let ai_reply = match ai_result {
         Ok(reply) => reply,
+        Err(err) if err.is_cancelled() => return Ok(true),
         Err(err) => {
             debug!(user_id, chat_id, error = %err, "Assistant ask_assistant failed");
             AssistantAddressReply {

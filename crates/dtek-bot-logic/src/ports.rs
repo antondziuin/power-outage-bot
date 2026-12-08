@@ -633,6 +633,15 @@ pub trait BotStateStorePort: Send + Sync {
         day_state: &DayMessageState,
     ) -> BotResult<()>;
 
+    async fn delete_publication_day(
+        &self,
+        _db_path: &Path,
+        _subscription_id: &str,
+        _day_key: &str,
+    ) -> BotResult<()> {
+        Ok(())
+    }
+
     async fn has_accepted_webapp_submission(
         &self,
         db_path: &Path,
@@ -665,6 +674,31 @@ pub trait DataApiStateStorePort: Send + Sync {
         db_path: &Path,
         checkpoint: &BotDataApiBootstrapCheckpoint,
     ) -> BotResult<()>;
+
+    async fn discard_rejected_bootstrap(
+        &self,
+        _db_path: &Path,
+        _expected: &BotDataApiBootstrapCheckpoint,
+    ) -> BotResult<bool> {
+        Ok(false)
+    }
+
+    async fn complete_bootstrap_registration(
+        &self,
+        db_path: &Path,
+        expected: &BotDataApiBootstrapCheckpoint,
+        bindings: &[BotDataApiBinding],
+        now_utc: DateTime<Utc>,
+    ) -> BotResult<BotDataApiBootstrapCheckpoint> {
+        if !bindings.is_empty() {
+            self.save_bindings(db_path, bindings).await?;
+        }
+        let mut updated = expected.clone();
+        updated.phase = dtek_core::models::BotDataApiBootstrapPhase::Registered;
+        updated.registered_at_utc = Some(now_utc);
+        self.save_bootstrap(db_path, &updated).await?;
+        Ok(updated)
+    }
 
     async fn get_bindings(
         &self,

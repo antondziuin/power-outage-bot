@@ -2776,3 +2776,38 @@ async fn concurrent_scheduled_sync_and_regional_watch_publish_once_without_dupli
         history.len()
     );
 }
+
+#[tokio::test]
+async fn source_sync_batch_failures_preserve_all_subscription_ids() {
+    let harness = MockBotHarness::new();
+    let ports = harness.ports();
+    let cfg = sample_config();
+    let cooldowns = ChatCooldownTracker::new();
+    let (mut runtime, handle) = BotRuntimeState::new();
+    let now = Utc.with_ymd_and_hms(2026, 6, 1, 10, 0, 0).unwrap();
+
+    let sub1 = make_subscription("S_FAIL_1", 801, "801");
+    let sub2 = make_subscription("S_FAIL_2", 802, "802");
+    let sub3 = make_subscription("S_FAIL_3", 803, "803");
+    register_sub(&mut runtime, &sub1);
+    register_sub(&mut runtime, &sub2);
+    register_sub(&mut runtime, &sub3);
+
+    let ctx = PublishContext::new(&ports, &handle, &cfg, &cooldowns, SendLane::Background, now);
+    // Record three failures in a row BEFORE draining commands: atomic MutateSourceSyncRegion
+    // must keep every failing subscription ID instead of clobbering with a stale snapshot.
+    record_subscription_source_failure(&ctx, "kyiv", &sub1.subscription_id, "timeout 1");
+    record_subscription_source_failure(&ctx, "kyiv", &sub2.subscription_id, "timeout 2");
+    record_subscription_source_failure(&ctx, "kyiv", &sub3.subscription_id, "timeout 3");
+
+    runtime.drain_commands();
+    let region_state = runtime
+        .persistent
+        .source_sync_regions
+        .get("kyiv")
+        .expect("kyiv source_sync_regions entry");
+    assert_eq!(region_state.failing_subscription_ids.len(), 3);
+    assert!(region_state.failing_subscription_ids.contains("S_FAIL_1"));
+    assert!(region_state.failing_subscription_ids.contains("S_FAIL_2"));
+    assert!(region_state.failing_subscription_ids.contains("S_FAIL_3"));
+}

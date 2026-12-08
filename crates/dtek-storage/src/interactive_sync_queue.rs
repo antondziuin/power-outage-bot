@@ -124,6 +124,32 @@ impl InteractiveSyncQueueStore {
         let _guard = self.gate.lock().await;
         let path = normalize_db_path(database_path)?;
         run_blocking(move || {
+            // Fast path when idle: avoid opening RW + running DDL + acquiring a SQLite
+            // BEGIN IMMEDIATE write lock every 500ms when no job is ready.
+            if !path.exists() {
+                return Ok(None);
+            }
+            if let Ok(ro) = crate::sqlite::open_read_only(&path, 5_000) {
+                let ready: Result<Option<i64>, rusqlite::Error> = ro
+                    .query_row(
+                        "SELECT 1 FROM interactive_sync_jobs
+                         WHERE running = 0 AND ready_at <= ?1
+                         LIMIT 1;",
+                        params![now.timestamp()],
+                        |r| r.get(0),
+                    )
+                    .optional();
+                match ready {
+                    Ok(None) => return Ok(None),
+                    Ok(Some(_)) => {}
+                    Err(rusqlite::Error::SqliteFailure(_, Some(ref msg)))
+                        if msg.contains("no such table") =>
+                    {
+                        return Ok(None);
+                    }
+                    Err(_) => {}
+                }
+            }
             let mut conn = open_and_init(&path)?;
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let payload: Option<String> = tx

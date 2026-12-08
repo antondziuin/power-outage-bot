@@ -575,6 +575,7 @@ pub async fn try_activate_new_publications(
                 if let Some(handle) = state_handle {
                     handle.post(StateCommand::UpdateDataApiCache(Box::new(
                         DataApiCacheUpdate {
+                            saved_binding_upsert: Some(binding.clone()),
                             cutover_upsert: Some(activated),
                             ..DataApiCacheUpdate::default()
                         },
@@ -677,13 +678,16 @@ pub async fn run_readiness_loop_tick(
     let mut bindings: HashMap<String, BotDataApiBinding> = HashMap::new();
 
     for local in &candidates {
-        if let Some(pos) = ordered_personal
-            .iter()
-            .position(|p| p.subscription_id == local.subscription_id)
-        {
-            loop_state.cursor = (pos + 1) % ordered_personal.len();
-        }
+        let advance_cursor = |cursor: &mut usize| {
+            if let Some(pos) = ordered_personal
+                .iter()
+                .position(|p| p.subscription_id == local.subscription_id)
+            {
+                *cursor = (pos + 1) % ordered_personal.len();
+            }
+        };
         if is_data_api_publication_active(config, routing, local, now_utc) {
+            advance_cursor(&mut loop_state.cursor);
             continue;
         }
         fingerprints.insert(
@@ -694,6 +698,7 @@ pub async fn run_readiness_loop_tick(
             bindings.insert(local.subscription_id.clone(), binding);
         }
         let Some(source_id) = source_id_for_region(&local.region_id) else {
+            advance_cursor(&mut loop_state.cursor);
             continue;
         };
 
@@ -744,12 +749,14 @@ pub async fn run_readiness_loop_tick(
                                 "binding_missing".to_string(),
                             );
                         }
+                        advance_cursor(&mut loop_state.cursor);
                         continue;
                     }
                     Some(addr) if !addr.enabled || !addr.monitoring_active => {
                         inactive.insert(local.subscription_id.clone());
                         failures
                             .insert(local.subscription_id.clone(), "personal_paused".to_string());
+                        advance_cursor(&mut loop_state.cursor);
                         continue;
                     }
                     Some(addr) => {
@@ -768,9 +775,13 @@ pub async fn run_readiness_loop_tick(
                         let mapped = classify_raw_readiness_error(raw_class, *status);
                         failures.insert(local.subscription_id.clone(), mapped.to_string());
                     }
+                    advance_cursor(&mut loop_state.cursor);
                     continue;
                 }
-                None => continue,
+                None => {
+                    advance_cursor(&mut loop_state.cursor);
+                    continue;
+                }
             }
         }
 
@@ -794,13 +805,18 @@ pub async fn run_readiness_loop_tick(
                 }
             }
         }
+        advance_cursor(&mut loop_state.cursor);
     }
 
     let latest_state = state_handle.snapshot();
     let latest_enabled: Vec<ChannelSubscriptionState> = latest_state
         .subscriptions
         .values()
-        .filter(|row| row.enabled && uses_data_api(config, routing, &row.region_id))
+        .filter(|row| {
+            row.enabled
+                && uses_data_api(config, routing, &row.region_id)
+                && !crate::state::is_subscription_recipient_blocked_in_state(&latest_state, row, 0)
+        })
         .cloned()
         .collect();
 

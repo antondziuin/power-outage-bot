@@ -88,6 +88,7 @@ impl BotEngine {
     #[must_use]
     pub fn new(config: BotRuntimeConfig, ports: BotPorts) -> Self {
         let (runtime, handle) = BotRuntimeState::new();
+        let shared_manage_ui = runtime.shared_manage_ui();
         Self {
             config,
             ports,
@@ -95,7 +96,7 @@ impl BotEngine {
             runtime_state: Rc::new(RefCell::new(runtime)),
             admin_runtime: Rc::new(RefCell::new(AdminRuntime::new())),
             assistant_runtime: Rc::new(RefCell::new(AssistantRuntime::new())),
-            shared_manage_ui: Rc::new(RefCell::new(SharedManageUiState::default())),
+            shared_manage_ui,
         }
     }
 
@@ -428,7 +429,14 @@ impl BotEngine {
                                 warn!(error = %err, "ScheduledSync tick failed.");
                             }
                         }
-                        next_sync = Instant::now() + sync_interval;
+                        let next_delay = match scheduler.next_sync_utc() {
+                            Some(due) => (due - Utc::now())
+                                .to_std()
+                                .unwrap_or(Duration::ZERO)
+                                .clamp(Duration::from_secs(1), sync_interval),
+                            None => sync_interval,
+                        };
+                        next_sync = Instant::now() + next_delay;
                     }
 
                     // Run bounded regional burst if any passes are queued.
@@ -937,6 +945,23 @@ impl BotEngine {
         let mut next_commands_attempt = Instant::now();
         let mut next_bootstrap_attempt = Instant::now();
         let wake = self.runtime_state.borrow().wake_notifier();
+        let drainer_engine = self.clone();
+        let drainer_wake = Arc::clone(&wake);
+        let drainer_shutdown = shutdown.child_token();
+        let drainer_token = drainer_shutdown.clone();
+        let drainer_handle = tokio::task::spawn_local(async move {
+            while !drainer_token.is_cancelled() {
+                tokio::select! {
+                    biased;
+                    () = drainer_token.cancelled() => break,
+                    () = drainer_wake.notified() => {
+                        let save_requested = drainer_engine.runtime_state.borrow_mut().drain_commands();
+                        drainer_engine.process_newly_blocked_recipients(bot_id).await;
+                        drainer_engine.persist_if_due(save_requested).await;
+                    }
+                }
+            }
+        });
 
         while !shutdown.is_cancelled() {
             // 1. Drain background StateCommands and newly blocked private recipients.
@@ -1039,10 +1064,6 @@ impl BotEngine {
             let poll_result = tokio::select! {
                 biased;
                 () = shutdown.cancelled() => break,
-                () = wake.notified() => {
-                    tokio::task::yield_now().await;
-                    continue;
-                }
                 res = self.ports.telegram.poll_updates(
                     &self.config.bot.bot_token,
                     offset,
@@ -1122,6 +1143,14 @@ impl BotEngine {
             self.persist_if_due(false).await;
         }
 
+        drainer_shutdown.cancel();
+        let mut drainer_handle = drainer_handle;
+        if tokio::time::timeout(Duration::from_secs(5), &mut drainer_handle)
+            .await
+            .is_err()
+        {
+            drainer_handle.abort();
+        }
         Ok(())
     }
 
@@ -1158,16 +1187,21 @@ impl BotEngine {
 
     async fn persist_if_due(&self, force_save: bool) {
         let db_path = self.config.state_db_path();
+        let save_lock = self.runtime_state.borrow().state_save_lock();
+        let _save_guard = save_lock.lock().await;
+        let now_inst = Instant::now();
         let (should_save_state, should_save_cursor, snapshot, cursor_meta) = {
-            let rt = self.runtime_state.borrow();
-            let state_dirty = rt.state_dirty;
+            let mut rt = self.runtime_state.borrow_mut();
+            let state_due = force_save
+                || (rt.state_dirty && rt.check_schedule.is_state_check_due(now_inst));
             let cursor_dirty = rt.check_schedule.cursor_dirty;
-            let snap = if state_dirty || force_save {
+            let snap = if state_due {
+                rt.state_dirty = false;
                 Some(rt.persistent.clone())
             } else {
                 None
             };
-            let meta = if cursor_dirty {
+            let meta = if state_due || cursor_dirty {
                 Some((
                     rt.persistent.last_update_id,
                     rt.persistent.telegram_polling_stream_version,
@@ -1180,7 +1214,7 @@ impl BotEngine {
             } else {
                 None
             };
-            (state_dirty || force_save, cursor_dirty, snap, meta)
+            (state_due, !state_due && cursor_dirty, snap, meta)
         };
 
         if should_save_state {
@@ -1193,10 +1227,24 @@ impl BotEngine {
                 {
                     Ok(()) => {
                         let mut rt = self.runtime_state.borrow_mut();
-                        rt.state_dirty = false;
-                        rt.check_schedule.mark_state_saved(Instant::now());
+                        let cursor_unchanged = cursor_meta.as_ref().is_some_and(
+                            |(last_id, ver, ahead)| {
+                                rt.persistent.last_update_id == *last_id
+                                    && rt.persistent.telegram_polling_stream_version == *ver
+                                    && rt.persistent.finished_ahead_update_ids.len() == ahead.len()
+                                    && ahead.iter().all(|id| {
+                                        rt.persistent.finished_ahead_update_ids.contains(id)
+                                    })
+                            },
+                        );
+                        rt.check_schedule
+                            .mark_state_saved_preserving_concurrent_cursor(
+                                Instant::now(),
+                                cursor_unchanged,
+                            );
                     }
                     Err(err) => {
+                        self.runtime_state.borrow_mut().state_dirty = true;
                         warn!(error = %err, "Failed to persist bot state.");
                     }
                 }
@@ -1211,7 +1259,15 @@ impl BotEngine {
                 {
                     Ok(()) => {
                         let mut rt = self.runtime_state.borrow_mut();
-                        rt.check_schedule.cursor_dirty = false;
+                        if rt.persistent.last_update_id == last_id
+                            && rt.persistent.telegram_polling_stream_version == ver
+                            && rt.persistent.finished_ahead_update_ids.len() == ahead.len()
+                            && ahead
+                                .iter()
+                                .all(|id| rt.persistent.finished_ahead_update_ids.contains(id))
+                        {
+                            rt.check_schedule.cursor_dirty = false;
+                        }
                     }
                     Err(err) => {
                         warn!(error = %err, "Failed to persist polling cursor.");
@@ -1223,6 +1279,8 @@ impl BotEngine {
 
     async fn flush_state_on_shutdown(&self) {
         let db_path = self.config.state_db_path();
+        let save_lock = self.runtime_state.borrow().state_save_lock();
+        let _save_guard = save_lock.lock().await;
         let (state_dirty, cursor_dirty, state_snap, cursor_meta) = {
             let rt = self.runtime_state.borrow();
             (
@@ -1280,15 +1338,20 @@ impl BotEngine {
 
         for update in updates {
             let update_id = update.update_id;
-            let already_seen = {
+            let (below_cursor, finished_ahead) = {
                 let rt = self.runtime_state.borrow();
-                update_id <= rt.persistent.last_update_id
-                    || rt.persistent.finished_ahead_update_ids.contains(&update_id)
+                (
+                    update_id <= rt.persistent.last_update_id,
+                    rt.persistent.finished_ahead_update_ids.contains(&update_id),
+                )
             };
-            if already_seen {
+            if below_cursor {
                 continue;
             }
             all_ids.push(update_id);
+            if finished_ahead {
+                continue;
+            }
 
             let route = self.runtime_state.borrow().classify_update(&update);
             let is_admin = route.user_key.is_some_and(|uid| self.config.is_admin(uid));
@@ -1321,6 +1384,8 @@ impl BotEngine {
         {
             let mut rt = self.runtime_state.borrow_mut();
             rt.advance_update_cursor_over_finished(&all_ids);
+            let last_id = rt.persistent.last_update_id;
+            rt.failure_tracker.prune_up_to(last_id);
             rt.publish_snapshot();
         }
     }
@@ -1345,16 +1410,21 @@ impl BotEngine {
             move |_update_id, update| {
                 let eng = engine.clone();
                 async move {
-                    eng.handle_update_with_failure_tracking(update, bot_id)
+                    let completed_or_skipped = eng
+                        .handle_update_with_failure_tracking(update, bot_id)
                         .await;
-                    Ok(true)
+                    Ok(completed_or_skipped)
                 }
             },
         )
         .await;
     }
 
-    async fn handle_update_with_failure_tracking(&self, update: TelegramUpdateDto, bot_id: i64) {
+    async fn handle_update_with_failure_tracking(
+        &self,
+        update: TelegramUpdateDto,
+        bot_id: i64,
+    ) -> bool {
         let update_id = update.update_id;
         let now = Instant::now();
         match self.process_single_update(&update, bot_id).await {
@@ -1365,8 +1435,9 @@ impl BotEngine {
                     rt.persistent.finished_ahead_update_ids.insert(update_id);
                 }
                 rt.check_schedule.cursor_dirty = true;
+                true
             }
-            Err(err) if err.is_cancelled() => {}
+            Err(err) if err.is_cancelled() => false,
             Err(err) => {
                 let (should_skip, route_kind) = {
                     let mut rt = self.runtime_state.borrow_mut();
@@ -1376,6 +1447,7 @@ impl BotEngine {
                         rt.quarantined_update_kinds.insert(kind.clone());
                     }
                     if skip {
+                        rt.failure_tracker.reset_if_matching(update_id);
                         if update_id > rt.persistent.last_update_id {
                             rt.persistent.finished_ahead_update_ids.insert(update_id);
                         }
@@ -1390,6 +1462,7 @@ impl BotEngine {
                     error = %err,
                     "Failed to process Telegram update."
                 );
+                should_skip
             }
         }
     }
@@ -2124,11 +2197,6 @@ impl BotEngine {
                 Ok(true)
             }
             "/cancel" => {
-                let had_broadcast = admin::clear_pending_admin_broadcast(
-                    &self.runtime_state,
-                    &self.admin_runtime,
-                    user_id,
-                );
                 let handled_fsm = fsm::handle_private_command(
                     &self.runtime_state,
                     &self.ports,
@@ -2139,6 +2207,11 @@ impl BotEngine {
                     args,
                 )
                 .await?;
+                let had_broadcast = admin::clear_pending_admin_broadcast(
+                    &self.runtime_state,
+                    &self.admin_runtime,
+                    user_id,
+                );
                 if had_broadcast && !handled_fsm {
                     let _ = self
                         .ports

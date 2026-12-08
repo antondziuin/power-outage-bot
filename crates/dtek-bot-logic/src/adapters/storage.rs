@@ -220,6 +220,21 @@ impl BotStateStorePort for SqliteBotStateStoreAdapter {
             .map_err(map_storage_err)
     }
 
+    async fn delete_publication_day(
+        &self,
+        db_path: &Path,
+        subscription_id: &str,
+        day_key: &str,
+    ) -> BotResult<()> {
+        if subscription_id.trim().is_empty() || day_key.trim().is_empty() {
+            return Ok(());
+        }
+        self.store
+            .delete_publication_day(db_path, subscription_id, day_key)
+            .await
+            .map_err(map_storage_err)
+    }
+
     async fn has_accepted_webapp_submission(
         &self,
         db_path: &Path,
@@ -349,6 +364,37 @@ impl DataApiStateStorePort for SqliteDataApiStateStoreAdapter {
                  );",
             )
             .map_err(|err| BotLogicError::Storage(err.to_string()))?;
+            let mut cols = std::collections::HashSet::new();
+            {
+                let mut stmt = tx
+                    .prepare("PRAGMA table_info(bot_data_api_bootstrap);")
+                    .map_err(|err| BotLogicError::Storage(err.to_string()))?;
+                let mut rows = stmt
+                    .query([])
+                    .map_err(|err| BotLogicError::Storage(err.to_string()))?;
+                while let Some(row) = rows
+                    .next()
+                    .map_err(|err| BotLogicError::Storage(err.to_string()))?
+                {
+                    if let Ok(name) = row.get::<_, String>(1) {
+                        cols.insert(name.to_ascii_lowercase());
+                    }
+                }
+            }
+            if !cols.contains("submission_attempts") {
+                tx.execute(
+                    "ALTER TABLE bot_data_api_bootstrap ADD COLUMN submission_attempts INTEGER NOT NULL DEFAULT 0;",
+                    [],
+                )
+                .map_err(|err| BotLogicError::Storage(err.to_string()))?;
+            }
+            if !cols.contains("last_submission_at_utc") {
+                tx.execute(
+                    "ALTER TABLE bot_data_api_bootstrap ADD COLUMN last_submission_at_utc TEXT;",
+                    [],
+                )
+                .map_err(|err| BotLogicError::Storage(err.to_string()))?;
+            }
             tx.execute(
                 "INSERT INTO bot_data_api_bootstrap (
                      api_base_url, bot_id, format_version, bootstrap_id, snapshot_hash,
@@ -387,6 +433,30 @@ impl DataApiStateStorePort for SqliteDataApiStateStoreAdapter {
             Ok(())
         })
         .await
+    }
+
+    async fn discard_rejected_bootstrap(
+        &self,
+        db_path: &Path,
+        expected: &BotDataApiBootstrapCheckpoint,
+    ) -> BotResult<bool> {
+        self.store
+            .discard_rejected_bootstrap(db_path, expected.clone())
+            .await
+            .map_err(map_storage_err)
+    }
+
+    async fn complete_bootstrap_registration(
+        &self,
+        db_path: &Path,
+        expected: &BotDataApiBootstrapCheckpoint,
+        bindings: &[BotDataApiBinding],
+        now_utc: DateTime<Utc>,
+    ) -> BotResult<BotDataApiBootstrapCheckpoint> {
+        self.store
+            .complete_bootstrap_registration(db_path, expected.clone(), bindings.to_vec(), now_utc)
+            .await
+            .map_err(map_storage_err)
     }
 
     async fn get_bindings(

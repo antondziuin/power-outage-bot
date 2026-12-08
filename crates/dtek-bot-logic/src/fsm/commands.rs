@@ -512,6 +512,12 @@ async fn handle_setgroup_command(
             sub.manual_group_key = Some(normalized_group.clone());
             sub.group_key = Some(normalized_group.clone());
             sub.group_label = Some(build_manual_group_label(&normalized_group));
+            if !has_automatic_group_address(sub) {
+                sub.address_label = crate::outage_text::build_group_only_address_label(
+                    Some(&config.region_display_name(&sub.region_id)),
+                    &normalized_group,
+                );
+            }
             remember_owner_notified_sync_error(sub);
             sub.last_sync_error = None;
             sub.updated_at_utc = Utc::now();
@@ -747,7 +753,8 @@ pub async fn handle_private_command(
         }
         "/manage" => {
             let wizard_mid = {
-                let s = state.borrow();
+                let mut s = state.borrow_mut();
+                s.data_api_legacy_manage_users.remove(&user_id);
                 s.persistent
                     .setup_sessions
                     .get(&session_key)
