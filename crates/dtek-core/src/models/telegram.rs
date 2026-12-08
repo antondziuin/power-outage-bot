@@ -55,6 +55,7 @@ pub struct TelegramChatInfo {
     pub chat_type: Option<String>,
     pub title: Option<String>,
     pub username: Option<String>,
+    pub is_forum: Option<bool>,
     pub error_text: Option<String>,
     pub status_code: Option<u16>,
 }
@@ -63,6 +64,17 @@ pub struct TelegramChatInfo {
 pub struct TelegramChatMemberInfo {
     pub success: bool,
     pub status: Option<String>,
+    pub can_manage_topics: Option<bool>,
+    pub can_pin_messages: Option<bool>,
+    pub error_text: Option<String>,
+    pub status_code: Option<u16>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TelegramForumTopicInfo {
+    pub success: bool,
+    pub message_thread_id: Option<i32>,
+    pub name: Option<String>,
     pub error_text: Option<String>,
     pub status_code: Option<u16>,
 }
@@ -178,4 +190,5 @@ pub struct TelegramChatDto {
     pub chat_type: Option<String>,
     pub title: Option<String>,
     pub username: Option<String>,
+    pub is_forum: Option<bool>,
 }

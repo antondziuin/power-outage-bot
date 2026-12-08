@@ -286,6 +286,9 @@ pub async fn run_cli_subcommand(mode: &WorkerMode, base_dir: &Path) -> Option<i3
         WorkerMode::DtekBrowserAssist { raw_args } => {
             commands::browser_assist::run(raw_args, &mut stdout, &mut stderr)
         }
+        WorkerMode::AnnounceRelease { raw_args } => {
+            commands::announce_release::run(raw_args, base_dir, &mut stdout, &mut stderr).await
+        }
         WorkerMode::ProviderProxySelfTest { raw_args } => {
             commands::proxy_self_test::run(raw_args, &mut stdout, &mut stderr).await
         }

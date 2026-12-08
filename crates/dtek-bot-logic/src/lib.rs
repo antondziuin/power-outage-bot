@@ -4,6 +4,7 @@
 pub mod adapters;
 pub mod admin;
 pub mod assistant;
+pub mod community;
 pub mod data_api;
 pub mod engine;
 pub mod error;

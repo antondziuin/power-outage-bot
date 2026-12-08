@@ -1396,6 +1396,19 @@ impl OperationalStoresPort for ScriptedRetentionOpsStore {
                 ..RetentionPruneBatchResult::default()
             }))
     }
+    async fn load_community_forum_config(
+        &self,
+        db_path: &Path,
+    ) -> BotResult<Option<crate::ports::CommunityForumConfig>> {
+        self.inner.load_community_forum_config(db_path).await
+    }
+    async fn save_community_forum_config(
+        &self,
+        db_path: &Path,
+        config: &crate::ports::CommunityForumConfig,
+    ) -> BotResult<()> {
+        self.inner.save_community_forum_config(db_path, config).await
+    }
 }
 
 #[tokio::test]
@@ -2038,6 +2051,19 @@ impl OperationalStoresPort for SiblingAlreadySentOpsStore {
                 batch_size,
             )
             .await
+    }
+    async fn load_community_forum_config(
+        &self,
+        db_path: &Path,
+    ) -> BotResult<Option<crate::ports::CommunityForumConfig>> {
+        self.inner.load_community_forum_config(db_path).await
+    }
+    async fn save_community_forum_config(
+        &self,
+        db_path: &Path,
+        config: &crate::ports::CommunityForumConfig,
+    ) -> BotResult<()> {
+        self.inner.save_community_forum_config(db_path, config).await
     }
 }
 

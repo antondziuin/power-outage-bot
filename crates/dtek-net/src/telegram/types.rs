@@ -6,8 +6,8 @@ pub use dtek_core::models::telegram::{
     TelegramApiResult, TelegramCallbackQueryDto, TelegramChatDto, TelegramChatInfo,
     TelegramChatMemberCountInfo, TelegramChatMemberDto, TelegramChatMemberInfo,
     TelegramChatMemberUpdatedDto, TelegramForumTopicCreatedDto, TelegramForumTopicEditedDto,
-    TelegramMeInfo, TelegramMessageDto, TelegramMessageOriginDto, TelegramUpdateDto,
-    TelegramUpdateEnvelope, TelegramUserDto, TelegramWebAppDataDto,
+    TelegramForumTopicInfo, TelegramMeInfo, TelegramMessageDto, TelegramMessageOriginDto,
+    TelegramUpdateDto, TelegramUpdateEnvelope, TelegramUserDto, TelegramWebAppDataDto,
 };
 
 /// Returns the canonical 409 superseded result used when a queued publication photo is

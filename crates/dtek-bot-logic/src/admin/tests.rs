@@ -258,6 +258,7 @@ async fn admin_users_pagination_insights_cache_and_toggle_flow() {
             chat_type: Some("channel".to_string()),
             title: Some("Test Channel".to_string()),
             username: Some("dtek_test_chan".to_string()),
+            is_forum: None,
             error_text: None,
             status_code: Some(200),
         },

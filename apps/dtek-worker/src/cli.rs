@@ -38,6 +38,8 @@ pub enum WorkerMode {
     DataApiMigration { raw_args: Vec<String> },
     /// `--dtek-browser-assist` clean stub per ADR-002.
     DtekBrowserAssist { raw_args: Vec<String> },
+    /// `--announce-release` generates and publishes LLM release notes to the community forum.
+    AnnounceRelease { raw_args: Vec<String> },
     /// `--help` / `-h` top-level worker usage output (exit `0`).
     Help,
     /// Unrecognized top-level CLI arguments (fail closed with exit `2` instead of starting daemon).
@@ -57,6 +59,7 @@ pub fn worker_usage() -> &'static str {
        --data-api-preflight [...]               Read-only GET preflight parity check\n  \
        --data-api-migration [...]               Export, preview, or apply Data API state migration\n  \
        --dtek-browser-assist                    Deprecated ADR-002 stub\n  \
+       --announce-release [...]                 Publish LLM release notes to community forum\n  \
        -h, --help                               Show this help message and exit"
 }
 
@@ -112,6 +115,14 @@ pub fn parse_worker_mode(args: &[String]) -> WorkerMode {
         .any(|arg| arg.eq_ignore_ascii_case("--dtek-browser-assist"))
     {
         return WorkerMode::DtekBrowserAssist {
+            raw_args: args.to_vec(),
+        };
+    }
+    if args
+        .iter()
+        .any(|arg| arg.eq_ignore_ascii_case("--announce-release"))
+    {
+        return WorkerMode::AnnounceRelease {
             raw_args: args.to_vec(),
         };
     }

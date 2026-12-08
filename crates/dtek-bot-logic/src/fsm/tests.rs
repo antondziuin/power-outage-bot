@@ -987,6 +987,7 @@ async fn channel_link_code_owner_forum_topic_and_authorization_guards() -> TestR
             chat_type: Some("supergroup".to_string()),
             title: Some("ОСББ Світло".to_string()),
             username: None,
+            is_forum: None,
             error_text: None,
             status_code: Some(200),
         },
@@ -1022,6 +1023,8 @@ async fn channel_link_code_owner_forum_topic_and_authorization_guards() -> TestR
         TelegramChatMemberInfo {
             success: true,
             status: Some("member".to_string()),
+            can_manage_topics: None,
+            can_pin_messages: None,
             error_text: None,
             status_code: Some(200),
         },
@@ -1050,6 +1053,8 @@ async fn channel_link_code_owner_forum_topic_and_authorization_guards() -> TestR
         TelegramChatMemberInfo {
             success: true,
             status: Some("administrator".to_string()),
+            can_manage_topics: None,
+            can_pin_messages: None,
             error_text: None,
             status_code: Some(200),
         },

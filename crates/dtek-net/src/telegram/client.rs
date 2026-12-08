@@ -26,8 +26,8 @@ use crate::telegram::send_gate::{
 };
 use crate::telegram::types::{
     publication_superseded_result, InlineKeyboardButton, SendLane, TelegramApiResult,
-    TelegramChatInfo, TelegramChatMemberCountInfo, TelegramChatMemberInfo, TelegramHttpResponse,
-    TelegramMeInfo, TelegramPollingResult, TelegramUpdateDto,
+    TelegramChatInfo, TelegramChatMemberCountInfo, TelegramChatMemberInfo, TelegramForumTopicInfo,
+    TelegramHttpResponse, TelegramMeInfo, TelegramPollingResult, TelegramUpdateDto,
 };
 
 /// Default Telegram Bot API base URL.
@@ -1830,6 +1830,7 @@ impl TelegramApiClient {
                     chat_type: None,
                     title: None,
                     username: None,
+                    is_forum: None,
                     error_text: Some(msg),
                     status_code: None,
                 });
@@ -1843,6 +1844,7 @@ impl TelegramApiClient {
                 chat_type: None,
                 title: None,
                 username: None,
+                is_forum: None,
                 status_code: Some(resp.status.as_u16()),
                 error_text: Some(extract_telegram_description(&resp.body)),
             });
@@ -1856,6 +1858,7 @@ impl TelegramApiClient {
                 chat_type: None,
                 title: None,
                 username: None,
+                is_forum: None,
                 status_code: Some(resp.status.as_u16()),
                 error_text: Some("Telegram getChat payload does not contain result.".to_owned()),
             });
@@ -1865,6 +1868,7 @@ impl TelegramApiClient {
         let chat_type = extract_trimmed_string(result, "type");
         let title = extract_trimmed_string(result, "title");
         let username = extract_trimmed_string(result, "username");
+        let is_forum = result.get("is_forum").and_then(Value::as_bool);
         let ok = chat_id.as_deref().is_some_and(|s| !s.trim().is_empty());
 
         Ok(TelegramChatInfo {
@@ -1874,6 +1878,7 @@ impl TelegramApiClient {
             chat_type,
             title,
             username,
+            is_forum,
             error_text: if ok {
                 None
             } else {
@@ -1901,6 +1906,8 @@ impl TelegramApiClient {
                 return Ok(TelegramChatMemberInfo {
                     success: false,
                     status: None,
+                    can_manage_topics: None,
+                    can_pin_messages: None,
                     error_text: Some(msg),
                     status_code: None,
                 });
@@ -1911,6 +1918,8 @@ impl TelegramApiClient {
             return Ok(TelegramChatMemberInfo {
                 success: false,
                 status: None,
+                can_manage_topics: None,
+                can_pin_messages: None,
                 status_code: Some(resp.status.as_u16()),
                 error_text: Some(extract_telegram_description(&resp.body)),
             });
@@ -1921,6 +1930,8 @@ impl TelegramApiClient {
             return Ok(TelegramChatMemberInfo {
                 success: false,
                 status: None,
+                can_manage_topics: None,
+                can_pin_messages: None,
                 status_code: Some(resp.status.as_u16()),
                 error_text: Some(
                     "Telegram getChatMember payload does not contain result.".to_owned(),
@@ -1929,10 +1940,14 @@ impl TelegramApiClient {
         };
 
         let status = extract_trimmed_string(result, "status");
+        let can_manage_topics = result.get("can_manage_topics").and_then(Value::as_bool);
+        let can_pin_messages = result.get("can_pin_messages").and_then(Value::as_bool);
         let ok = status.as_deref().is_some_and(|s| !s.is_empty());
         Ok(TelegramChatMemberInfo {
             success: ok,
             status,
+            can_manage_topics,
+            can_pin_messages,
             status_code: Some(resp.status.as_u16()),
             error_text: if ok {
                 None
@@ -1940,6 +1955,145 @@ impl TelegramApiClient {
                 Some("Unable to parse chat member status.".to_owned())
             },
         })
+    }
+
+    pub async fn create_forum_topic(
+        &self,
+        bot_token: &str,
+        chat_id: &str,
+        name: &str,
+        icon_color: Option<i32>,
+        lane: SendLane,
+        cancel: CancellationToken,
+    ) -> Result<TelegramForumTopicInfo, TelegramCanceled> {
+        let trimmed_chat = chat_id.trim();
+        let trimmed_name = name.trim();
+        if trimmed_chat.is_empty() || trimmed_name.is_empty() {
+            return Ok(TelegramForumTopicInfo {
+                success: false,
+                message_thread_id: None,
+                name: None,
+                error_text: Some("chat_id and topic name are required.".to_owned()),
+                status_code: None,
+            });
+        }
+        let mut payload = json!({
+            "chat_id": trimmed_chat,
+            "name": trimmed_name,
+        });
+        if let Some(color) = icon_color {
+            payload["icon_color"] = json!(color);
+        }
+        let url = self.build_url(bot_token, "createForumTopic", None);
+        let resp = match self
+            .post_json(bot_token, &url, Some(trimmed_chat), &payload, lane, cancel)
+            .await
+        {
+            Ok(r) => r,
+            Err(PostError::Canceled) => return Err(TelegramCanceled),
+            Err(PostError::Failed(msg)) => {
+                return Ok(TelegramForumTopicInfo {
+                    success: false,
+                    message_thread_id: None,
+                    name: None,
+                    error_text: Some(msg),
+                    status_code: None,
+                });
+            }
+        };
+
+        if !resp.status.is_success() || !is_telegram_ok(&resp.body) {
+            return Ok(TelegramForumTopicInfo {
+                success: false,
+                message_thread_id: None,
+                name: None,
+                status_code: Some(resp.status.as_u16()),
+                error_text: Some(extract_telegram_description(&resp.body)),
+            });
+        }
+
+        let doc = serde_json::from_str::<Value>(&resp.body).ok();
+        let result = doc.as_ref().and_then(|v| v.get("result"));
+        let thread_id = result
+            .and_then(|r| r.get("message_thread_id"))
+            .and_then(Value::as_i64)
+            .and_then(|id| i32::try_from(id).ok());
+        let topic_name = result.and_then(|r| extract_trimmed_string(r, "name"));
+        match thread_id {
+            Some(id) if id > 0 => Ok(TelegramForumTopicInfo {
+                success: true,
+                message_thread_id: Some(id),
+                name: topic_name.or_else(|| Some(trimmed_name.to_owned())),
+                error_text: None,
+                status_code: Some(resp.status.as_u16()),
+            }),
+            _ => Ok(TelegramForumTopicInfo {
+                success: false,
+                message_thread_id: None,
+                name: topic_name,
+                status_code: Some(resp.status.as_u16()),
+                error_text: Some(
+                    "Telegram createForumTopic payload does not contain message_thread_id."
+                        .to_owned(),
+                ),
+            }),
+        }
+    }
+
+    pub async fn close_forum_topic(
+        &self,
+        bot_token: &str,
+        chat_id: &str,
+        message_thread_id: i32,
+        lane: SendLane,
+        cancel: CancellationToken,
+    ) -> Result<TelegramApiResult, TelegramCanceled> {
+        let trimmed_chat = chat_id.trim();
+        let payload = json!({
+            "chat_id": trimmed_chat,
+            "message_thread_id": message_thread_id,
+        });
+        let url = self.build_url(bot_token, "closeForumTopic", None);
+        self.send_json_no_message_id(bot_token, &url, Some(trimmed_chat), &payload, lane, cancel)
+            .await
+    }
+
+    pub async fn reopen_forum_topic(
+        &self,
+        bot_token: &str,
+        chat_id: &str,
+        message_thread_id: i32,
+        lane: SendLane,
+        cancel: CancellationToken,
+    ) -> Result<TelegramApiResult, TelegramCanceled> {
+        let trimmed_chat = chat_id.trim();
+        let payload = json!({
+            "chat_id": trimmed_chat,
+            "message_thread_id": message_thread_id,
+        });
+        let url = self.build_url(bot_token, "reopenForumTopic", None);
+        self.send_json_no_message_id(bot_token, &url, Some(trimmed_chat), &payload, lane, cancel)
+            .await
+    }
+
+    pub async fn pin_chat_message(
+        &self,
+        bot_token: &str,
+        chat_id: &str,
+        message_id: i32,
+        disable_notification: bool,
+        lane: SendLane,
+        cancel: CancellationToken,
+    ) -> Result<TelegramApiResult, TelegramCanceled> {
+        let trimmed_chat = chat_id.trim();
+        let payload = json!({
+            "chat_id": trimmed_chat,
+            "message_id": message_id,
+            "disable_notification": disable_notification,
+        });
+        let url = self.build_url(bot_token, "pinChatMessage", None);
+        self.send_json_no_message_id(bot_token, &url, Some(trimmed_chat), &payload, lane, cancel)
+            .await
     }
 
     pub async fn get_chat_member_count(
@@ -3369,6 +3523,97 @@ mod tests {
         );
         let text_body = String::from_utf8_lossy(&reqs[2].body);
         assert!(text_body.contains("disable_notification=true"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wiremock_forum_topic_creation_closing_pinning_and_permissions() -> anyhow::Result<()> {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/bot1:tok/getChat"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                r#"{"ok":true,"result":{"id":-1001234567,"type":"supergroup","title":"Community","is_forum":true}}"#,
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/bot1:tok/getChatMember"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                r#"{"ok":true,"result":{"status":"administrator","can_manage_topics":true,"can_pin_messages":true}}"#,
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/bot1:tok/createForumTopic"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                r#"{"ok":true,"result":{"message_thread_id":42,"name":"📢 Оновлення"}}"#,
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/bot1:tok/pinChatMessage"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"ok":true,"result":true}"#))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/bot1:tok/closeForumTopic"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"ok":true,"result":true}"#))
+            .mount(&server)
+            .await;
+
+        let api = TelegramApiClient::new(TelegramApiClientConfig {
+            api_base_url: server.uri(),
+            ..TelegramApiClientConfig::default()
+        })?;
+
+        let chat = api
+            .get_chat("1:tok", "-1001234567", CancellationToken::new())
+            .await?;
+        assert!(chat.success);
+        assert_eq!(chat.is_forum, Some(true));
+
+        let member = api
+            .get_chat_member("1:tok", "-1001234567", 99, CancellationToken::new())
+            .await?;
+        assert!(member.success);
+        assert_eq!(member.can_manage_topics, Some(true));
+        assert_eq!(member.can_pin_messages, Some(true));
+
+        let topic = api
+            .create_forum_topic(
+                "1:tok",
+                "-1001234567",
+                "📢 Оновлення",
+                Some(0x6FB9F0),
+                SendLane::Interactive,
+                CancellationToken::new(),
+            )
+            .await?;
+        assert!(topic.success);
+        assert_eq!(topic.message_thread_id, Some(42));
+
+        let pin = api
+            .pin_chat_message(
+                "1:tok",
+                "-1001234567",
+                100,
+                true,
+                SendLane::Interactive,
+                CancellationToken::new(),
+            )
+            .await?;
+        assert!(pin.success);
+
+        let closed = api
+            .close_forum_topic(
+                "1:tok",
+                "-1001234567",
+                42,
+                SendLane::Interactive,
+                CancellationToken::new(),
+            )
+            .await?;
+        assert!(closed.success);
         Ok(())
     }
 }

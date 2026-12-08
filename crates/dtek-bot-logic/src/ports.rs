@@ -30,11 +30,12 @@ use dtek_core::models::{
     ResolvedAddressScheduleEntry, ResolvedAddressScheduleSubscriptionStat, ScheduleDeliveryMetric,
     ScheduleDeliveryRecipientSnapshot, ScheduleReminderClaim, ScheduleReminderOccurrence,
     TelegramApiResult, TelegramChatInfo, TelegramChatMemberCountInfo, TelegramChatMemberInfo,
-    TelegramMeInfo, TelegramUpdateDto,
+    TelegramForumTopicInfo, TelegramMeInfo, TelegramUpdateDto,
 };
 use dtek_core::schedule::ScheduleDayChanges;
 pub use dtek_storage::{
-    ObserveReferenceScheduleRequest, ReferenceScheduleNotice, ReferenceScheduleNoticeClaim,
+    CommunityForumConfig, CommunityReleaseAnnouncement, ObserveReferenceScheduleRequest,
+    ReferenceScheduleNotice, ReferenceScheduleNoticeClaim,
 };
 
 use crate::error::BotResult;
@@ -237,6 +238,40 @@ pub trait TelegramPort: Send + Sync {
         bot_token: &str,
         chat_id: &str,
         message_id: i32,
+        lane: SendLane,
+    ) -> BotResult<TelegramApiResult>;
+
+    async fn create_forum_topic(
+        &self,
+        bot_token: &str,
+        chat_id: &str,
+        name: &str,
+        icon_color: Option<i32>,
+        lane: SendLane,
+    ) -> BotResult<TelegramForumTopicInfo>;
+
+    async fn close_forum_topic(
+        &self,
+        bot_token: &str,
+        chat_id: &str,
+        message_thread_id: i32,
+        lane: SendLane,
+    ) -> BotResult<TelegramApiResult>;
+
+    async fn reopen_forum_topic(
+        &self,
+        bot_token: &str,
+        chat_id: &str,
+        message_thread_id: i32,
+        lane: SendLane,
+    ) -> BotResult<TelegramApiResult>;
+
+    async fn pin_chat_message(
+        &self,
+        bot_token: &str,
+        chat_id: &str,
+        message_id: i32,
+        disable_notification: bool,
         lane: SendLane,
     ) -> BotResult<TelegramApiResult>;
 
@@ -1002,6 +1037,18 @@ pub trait OperationalStoresPort: Send + Sync {
         after_payload_hash: Option<&str>,
         batch_size: usize,
     ) -> BotResult<RetentionPruneBatchResult>;
+
+    // ── Community Forum Config ──
+    async fn load_community_forum_config(
+        &self,
+        db_path: &Path,
+    ) -> BotResult<Option<CommunityForumConfig>>;
+
+    async fn save_community_forum_config(
+        &self,
+        db_path: &Path,
+        config: &CommunityForumConfig,
+    ) -> BotResult<()>;
 }
 
 /// Request sent to the AI assistant (`PowerMcpAssistantClient` + `OpenAiApiClient`).

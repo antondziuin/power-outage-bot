@@ -1787,8 +1787,19 @@ impl BotEngine {
             .trim()
             .to_ascii_lowercase();
 
-        // Non-private messages (groups, supergroups, channels) only support `/link <code>`.
+        // Non-private messages (groups, supergroups, channels) support admin `/setup_community`
+        // and `/link <code>`; all other community messages are silently ignored.
         if chat_type != "private" {
+            if crate::community::try_handle_group_community_command(
+                &self.ports,
+                &self.config,
+                message,
+                bot_id,
+            )
+            .await?
+            {
+                return Ok(());
+            }
             let _ = fsm::handle_channel_link_code(
                 &self.runtime_state,
                 &self.ports,
@@ -2012,6 +2023,15 @@ impl BotEngine {
                 .await;
                 admin::handle_admin_command(admin_ctx, chat_id, user_id).await?;
                 Ok(true)
+            }
+            "/setup_community" => {
+                crate::community::handle_private_community_command(
+                    &self.ports,
+                    &self.config,
+                    chat_id,
+                    user_id,
+                )
+                .await
             }
             "/schedaudit" => {
                 admin::handle_schedule_audit_command(

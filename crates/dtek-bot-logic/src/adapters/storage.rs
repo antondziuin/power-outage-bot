@@ -20,7 +20,8 @@ use dtek_storage::dotnet_compat::{
     canonical_bootstrap_api_url, format_dotnet_offset_o, format_dotnet_utc_o,
 };
 use dtek_storage::{
-    BotDataApiStateStore, BotStateSqliteStore, DataApiChangeCursor as StorageChangeCursor,
+    BotDataApiStateStore, BotStateSqliteStore, CommunityForumConfig, CommunityForumStore,
+    DataApiChangeCursor as StorageChangeCursor,
     DataApiChangeHint as StorageChangeHint, DataApiChangeJob as StorageChangeJob,
     DataApiChangePage as StorageChangePage, HouseOutageNotificationStore,
     HouseOutageObserveRequest, InteractiveSyncEnqueueResult,
@@ -785,6 +786,7 @@ pub struct SqliteOperationalStoresAdapter {
     metrics: ScheduleDeliveryMetricsStore,
     launches: PostAppearanceWebAppLaunchStore,
     resolved_schedules: ResolvedAddressScheduleSqliteStore,
+    community_forum: CommunityForumStore,
 }
 
 impl Default for SqliteOperationalStoresAdapter {
@@ -806,6 +808,7 @@ impl SqliteOperationalStoresAdapter {
                 compact_audit_payloads,
                 compress_audit_payloads,
             ),
+            community_forum: CommunityForumStore::new(),
         }
     }
 
@@ -1361,6 +1364,27 @@ impl OperationalStoresPort for SqliteOperationalStoresAdapter {
             deferred: batch.deferred,
             budget_exceeded: batch.budget_exceeded,
         })
+    }
+
+    async fn load_community_forum_config(
+        &self,
+        db_path: &Path,
+    ) -> BotResult<Option<CommunityForumConfig>> {
+        self.community_forum
+            .load_config(db_path)
+            .await
+            .map_err(map_storage_err)
+    }
+
+    async fn save_community_forum_config(
+        &self,
+        db_path: &Path,
+        config: &CommunityForumConfig,
+    ) -> BotResult<()> {
+        self.community_forum
+            .save_config(db_path, config)
+            .await
+            .map_err(map_storage_err)
     }
 }
 

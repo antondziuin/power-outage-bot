@@ -4162,6 +4162,7 @@ pub async fn handle_channel_link_code(
             chat_type: Some(chat_type),
             title: chat.title.clone(),
             username: chat.username.clone(),
+            is_forum: chat.is_forum,
         }),
         ..TelegramMessageDto::default()
     };

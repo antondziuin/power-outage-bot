@@ -31,13 +31,14 @@ use dtek_core::models::{
     ResolvedAddressScheduleSubscriptionStat, ScheduleDeliveryMetric,
     ScheduleDeliveryRecipientSnapshot, ScheduleReminderClaim, ScheduleReminderOccurrence,
     TelegramApiResult, TelegramChatInfo, TelegramChatMemberCountInfo, TelegramChatMemberInfo,
-    TelegramMeInfo,
+    TelegramForumTopicInfo, TelegramMeInfo,
 };
 use dtek_core::schedule::ScheduleDayChanges;
 
 use crate::error::{BotLogicError, BotResult};
 use crate::ports::{
-    AssistantPort, AssistantQueryRequest, BotPorts, BotStateStorePort, DataApiChangeCursor,
+    AssistantPort, AssistantQueryRequest, BotPorts, BotStateStorePort, CommunityForumConfig,
+    DataApiChangeCursor,
     DataApiChangeJob, DataApiChangePage, DataApiPort, DataApiStateStorePort, DayRendererPort,
     EditPhotoMediaRequest, FunnelStage, InlineButton, InteractiveSyncEnqueueOutcome,
     InteractiveSyncJob, ObserveReferenceScheduleRequest, OperationalStoresPort,
@@ -106,6 +107,24 @@ pub enum RecordedTelegramCall {
         chat_id: String,
         message_id: i32,
     },
+    CreateForumTopic {
+        chat_id: String,
+        name: String,
+        icon_color: Option<i32>,
+    },
+    CloseForumTopic {
+        chat_id: String,
+        message_thread_id: i32,
+    },
+    ReopenForumTopic {
+        chat_id: String,
+        message_thread_id: i32,
+    },
+    PinChatMessage {
+        chat_id: String,
+        message_id: i32,
+        disable_notification: bool,
+    },
     AnswerCallback {
         callback_id: String,
         text: Option<String>,
@@ -119,6 +138,7 @@ pub enum RecordedTelegramCall {
 /// Configurable in-memory `TelegramPort`.
 pub struct MockTelegramPort {
     pub next_message_id: AtomicI32,
+    pub next_thread_id: AtomicI32,
     pub bot_user_id: AtomicI64,
     pub calls: Mutex<Vec<RecordedTelegramCall>>,
     pub poll_queue: Mutex<VecDeque<TelegramPollOutcome>>,
@@ -134,6 +154,7 @@ impl Default for MockTelegramPort {
     fn default() -> Self {
         Self {
             next_message_id: AtomicI32::new(100),
+            next_thread_id: AtomicI32::new(10),
             bot_user_id: AtomicI64::new(999_001),
             calls: Mutex::new(Vec::new()),
             poll_queue: Mutex::new(VecDeque::new()),
@@ -241,6 +262,7 @@ impl TelegramPort for MockTelegramPort {
             }),
             title: Some(format!("Chat {chat_id}")),
             username: None,
+            is_forum: None,
             error_text: None,
             status_code: Some(200),
         })
@@ -263,6 +285,8 @@ impl TelegramPort for MockTelegramPort {
         Ok(TelegramChatMemberInfo {
             success: true,
             status: Some("administrator".into()),
+            can_manage_topics: Some(true),
+            can_pin_messages: Some(true),
             error_text: None,
             status_code: Some(200),
         })
@@ -470,6 +494,81 @@ impl TelegramPort for MockTelegramPort {
             chat_id: chat_id.to_string(),
             message_id,
         });
+        Ok(TelegramApiResult::ok(Some(200), None, None))
+    }
+
+    async fn create_forum_topic(
+        &self,
+        _bot_token: &str,
+        chat_id: &str,
+        name: &str,
+        icon_color: Option<i32>,
+        _lane: SendLane,
+    ) -> BotResult<TelegramForumTopicInfo> {
+        self.calls
+            .lock()
+            .push(RecordedTelegramCall::CreateForumTopic {
+                chat_id: chat_id.to_string(),
+                name: name.to_string(),
+                icon_color,
+            });
+        let thread_id = self.next_thread_id.fetch_add(1, Ordering::SeqCst);
+        Ok(TelegramForumTopicInfo {
+            success: true,
+            message_thread_id: Some(thread_id),
+            name: Some(name.to_string()),
+            error_text: None,
+            status_code: Some(200),
+        })
+    }
+
+    async fn close_forum_topic(
+        &self,
+        _bot_token: &str,
+        chat_id: &str,
+        message_thread_id: i32,
+        _lane: SendLane,
+    ) -> BotResult<TelegramApiResult> {
+        self.calls
+            .lock()
+            .push(RecordedTelegramCall::CloseForumTopic {
+                chat_id: chat_id.to_string(),
+                message_thread_id,
+            });
+        Ok(TelegramApiResult::ok(Some(200), None, None))
+    }
+
+    async fn reopen_forum_topic(
+        &self,
+        _bot_token: &str,
+        chat_id: &str,
+        message_thread_id: i32,
+        _lane: SendLane,
+    ) -> BotResult<TelegramApiResult> {
+        self.calls
+            .lock()
+            .push(RecordedTelegramCall::ReopenForumTopic {
+                chat_id: chat_id.to_string(),
+                message_thread_id,
+            });
+        Ok(TelegramApiResult::ok(Some(200), None, None))
+    }
+
+    async fn pin_chat_message(
+        &self,
+        _bot_token: &str,
+        chat_id: &str,
+        message_id: i32,
+        disable_notification: bool,
+        _lane: SendLane,
+    ) -> BotResult<TelegramApiResult> {
+        self.calls
+            .lock()
+            .push(RecordedTelegramCall::PinChatMessage {
+                chat_id: chat_id.to_string(),
+                message_id,
+                disable_notification,
+            });
         Ok(TelegramApiResult::ok(Some(200), None, None))
     }
 
@@ -1644,6 +1743,7 @@ pub struct MockOperationalStoresPort {
     pub delivery_metrics: Mutex<Vec<ScheduleDeliveryMetric>>,
     pub acked_reminders: Mutex<Vec<String>>,
     pub acked_house_outages: Mutex<Vec<String>>,
+    pub community_forum_config: Mutex<Option<CommunityForumConfig>>,
 }
 
 #[async_trait]
@@ -2044,6 +2144,22 @@ impl OperationalStoresPort for MockOperationalStoresPort {
             deferred: false,
             budget_exceeded: false,
         })
+    }
+
+    async fn load_community_forum_config(
+        &self,
+        _db_path: &Path,
+    ) -> BotResult<Option<CommunityForumConfig>> {
+        Ok(self.community_forum_config.lock().clone())
+    }
+
+    async fn save_community_forum_config(
+        &self,
+        _db_path: &Path,
+        config: &CommunityForumConfig,
+    ) -> BotResult<()> {
+        *self.community_forum_config.lock() = Some(config.clone());
+        Ok(())
     }
 }
 

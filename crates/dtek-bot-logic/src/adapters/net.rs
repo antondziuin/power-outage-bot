@@ -18,7 +18,7 @@ use dtek_core::models::{
     DtekDataApiSubscriptionUpdate, DtekDataApiSubscriptionsPage, DtekDataApiTelegramStatusResult,
     DtekDataApiUser, DtekDataApiUserProfile, DtekHouseCandidatesResult, DtekRegionSnapshot,
     DtekStreetCatalogResult, DtekValueCandidatesResult, TelegramApiResult, TelegramChatInfo,
-    TelegramChatMemberCountInfo, TelegramChatMemberInfo, TelegramMeInfo,
+    TelegramChatMemberCountInfo, TelegramChatMemberInfo, TelegramForumTopicInfo, TelegramMeInfo,
 };
 use dtek_net::{
     CatalogPage, CollectorError, CompositeScheduleCollector,
@@ -421,6 +421,90 @@ impl TelegramPort for TelegramClientAdapter {
                 bot_token,
                 chat_id,
                 message_id,
+                map_lane(lane),
+                cancel.token(),
+            )
+            .await
+            .map_err(map_tg_cancel)
+    }
+
+    async fn create_forum_topic(
+        &self,
+        bot_token: &str,
+        chat_id: &str,
+        name: &str,
+        icon_color: Option<i32>,
+        lane: SendLane,
+    ) -> BotResult<TelegramForumTopicInfo> {
+        let cancel = CancelOnDrop::new();
+        self.client
+            .create_forum_topic(
+                bot_token,
+                chat_id,
+                name,
+                icon_color,
+                map_lane(lane),
+                cancel.token(),
+            )
+            .await
+            .map_err(map_tg_cancel)
+    }
+
+    async fn close_forum_topic(
+        &self,
+        bot_token: &str,
+        chat_id: &str,
+        message_thread_id: i32,
+        lane: SendLane,
+    ) -> BotResult<TelegramApiResult> {
+        let cancel = CancelOnDrop::new();
+        self.client
+            .close_forum_topic(
+                bot_token,
+                chat_id,
+                message_thread_id,
+                map_lane(lane),
+                cancel.token(),
+            )
+            .await
+            .map_err(map_tg_cancel)
+    }
+
+    async fn reopen_forum_topic(
+        &self,
+        bot_token: &str,
+        chat_id: &str,
+        message_thread_id: i32,
+        lane: SendLane,
+    ) -> BotResult<TelegramApiResult> {
+        let cancel = CancelOnDrop::new();
+        self.client
+            .reopen_forum_topic(
+                bot_token,
+                chat_id,
+                message_thread_id,
+                map_lane(lane),
+                cancel.token(),
+            )
+            .await
+            .map_err(map_tg_cancel)
+    }
+
+    async fn pin_chat_message(
+        &self,
+        bot_token: &str,
+        chat_id: &str,
+        message_id: i32,
+        disable_notification: bool,
+        lane: SendLane,
+    ) -> BotResult<TelegramApiResult> {
+        let cancel = CancelOnDrop::new();
+        self.client
+            .pin_chat_message(
+                bot_token,
+                chat_id,
+                message_id,
+                disable_notification,
                 map_lane(lane),
                 cancel.token(),
             )

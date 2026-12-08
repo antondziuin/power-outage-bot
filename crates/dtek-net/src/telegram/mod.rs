@@ -24,7 +24,8 @@ pub use types::{
     publication_superseded_result, InlineKeyboardButton, SendLane, TelegramApiResult,
     TelegramCallbackQueryDto, TelegramChatDto, TelegramChatInfo, TelegramChatMemberCountInfo,
     TelegramChatMemberDto, TelegramChatMemberInfo, TelegramChatMemberUpdatedDto,
-    TelegramForumTopicCreatedDto, TelegramForumTopicEditedDto, TelegramHttpResponse,
-    TelegramMeInfo, TelegramMessageDto, TelegramMessageOriginDto, TelegramPollingBackoff,
-    TelegramPollingResult, TelegramUpdateDto, TelegramUserDto, TelegramWebAppDataDto,
+    TelegramForumTopicCreatedDto, TelegramForumTopicEditedDto, TelegramForumTopicInfo,
+    TelegramHttpResponse, TelegramMeInfo, TelegramMessageDto, TelegramMessageOriginDto,
+    TelegramPollingBackoff, TelegramPollingResult, TelegramUpdateDto, TelegramUserDto,
+    TelegramWebAppDataDto,
 };

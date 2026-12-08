@@ -3,6 +3,7 @@
 pub mod assistant_context;
 pub mod bot_data_api_state;
 pub mod bot_state;
+pub mod community_forum;
 pub mod dotnet_compat;
 pub mod dta1;
 pub mod error;
@@ -29,6 +30,9 @@ pub use bot_data_api_state::{
     ReferenceScheduleNoticeClaim, SaveBindingReadinessRequest,
 };
 pub use bot_state::{BotStateSaveStatistics, BotStateSqliteStore};
+pub use community_forum::{
+    CommunityForumConfig, CommunityForumStore, CommunityReleaseAnnouncement,
+};
 pub use dta1::{EncodedAuditPayload, ResolvedAuditPayload};
 pub use error::{StorageError, StorageResult};
 pub use house_outage_notifications::{
