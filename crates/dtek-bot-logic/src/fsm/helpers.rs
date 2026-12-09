@@ -1330,6 +1330,43 @@ pub fn extract_group_keys_from_schedule_json(schedule_json: &str) -> Vec<String>
     };
     let mut seen = HashSet::new();
     let mut groups = Vec::new();
+
+    // Prefer live groups from `fact.data` so retired legacy keys lingering in
+    // `preset.sch_names` or `preset.data` (e.g., DTEK Dnipro/Kyiv `*.2` and `GPV1001.*`)
+    // are not offered in `/setgroup` or group-only setup pickers.
+    if let Ok(root) = serde_json::from_str::<Value>(schedule_json) {
+        if let Some(days_obj) = root
+            .get("fact")
+            .and_then(|f| f.get("data"))
+            .and_then(Value::as_object)
+        {
+            for day_val in days_obj.values() {
+                if let Some(groups_obj) = day_val.as_object() {
+                    for (key, hours) in groups_obj {
+                        if !hours.as_object().is_some_and(|h| !h.is_empty()) {
+                            continue;
+                        }
+                        if let Some(caps) = re.captures(key) {
+                            if let (Some(major), Some(minor)) =
+                                (caps.name("major"), caps.name("minor"))
+                            {
+                                let normalized =
+                                    format!("GPV{}.{}", major.as_str(), minor.as_str());
+                                if seen.insert(normalized.to_ascii_uppercase()) {
+                                    groups.push(normalized);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !groups.is_empty() {
+                groups.sort_by(|a, b| compare_outage_groups(a, b));
+                return groups;
+            }
+        }
+    }
+
     for caps in re.captures_iter(schedule_json) {
         if let (Some(major), Some(minor)) = (caps.name("major"), caps.name("minor")) {
             let key = format!("GPV{}.{}", major.as_str(), minor.as_str());

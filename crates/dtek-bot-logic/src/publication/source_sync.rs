@@ -1441,15 +1441,21 @@ async fn set_subscription_error(
     Ok(())
 }
 
-/// Returns `true` only when the regional schedule is demonstrably populated (`>= 6` valid `GPV*`
-/// groups on at least one scheduled day) AND `group_key` is absent from every scheduled day as well
-/// as from `preset.sch_names` (when present with `>= 6` groups).
+/// Returns `true` only when the regional schedule is demonstrably populated (`>= 12` valid `GPV*`
+/// groups on at least one scheduled day) AND `group_key` is absent from every scheduled day in
+/// `fact.data`.
 ///
-/// Prevents false positives on empty, partial, or degraded upstream payloads.
+/// Intentionally does NOT treat `preset.sch_names` as authoritative proof that a group is still
+/// active: operators such as DTEK Dnipro (`48` preset names vs `18` live `GPV1.1..GPV18.1` groups)
+/// and DTEK Kyiv (`120` preset names vs `60` live `GPV1.1..GPV60.1` groups) retain retired `*.2`
+/// keys inside `preset.sch_names` and `preset.data` after migrating their queue grid.
+/// Requiring `>= 12` populated `GPV*` groups in `fact.data` prevents false positives on empty,
+/// degraded, or partial regional updates (e.g., Ivano-Frankivsk snapshots temporarily publishing
+/// only 6 or 10 of 12 queues).
 #[must_use]
 pub fn is_group_obsolete_in_fact_and_preset(
     fact: &Value,
-    preset: Option<&Value>,
+    _preset: Option<&Value>,
     group_key: &str,
 ) -> bool {
     let wanted = group_key.trim();
@@ -1465,10 +1471,13 @@ pub fn is_group_obsolete_in_fact_and_preset(
             continue;
         };
         let valid_gpv_count = groups_obj
-            .keys()
-            .filter(|k| k.to_ascii_uppercase().starts_with("GPV"))
+            .iter()
+            .filter(|(k, v)| {
+                k.to_ascii_uppercase().starts_with("GPV")
+                    && v.as_object().is_some_and(|hours| !hours.is_empty())
+            })
             .count();
-        if valid_gpv_count >= 6 {
+        if valid_gpv_count >= 12 {
             populated_day_seen = true;
         }
         if groups_obj
@@ -1478,26 +1487,7 @@ pub fn is_group_obsolete_in_fact_and_preset(
             return false;
         }
     }
-    if !populated_day_seen {
-        return false;
-    }
-    if let Some(sch_names) = preset
-        .and_then(|p| p.get("sch_names"))
-        .and_then(Value::as_object)
-    {
-        let valid_preset_count = sch_names
-            .keys()
-            .filter(|k| k.to_ascii_uppercase().starts_with("GPV"))
-            .count();
-        if valid_preset_count >= 6
-            && sch_names
-                .keys()
-                .any(|k| ordinal_ignore_case_eq(k, wanted))
-        {
-            return false;
-        }
-    }
-    true
+    populated_day_seen
 }
 
 async fn auto_migrate_obsolete_address_manual_group(

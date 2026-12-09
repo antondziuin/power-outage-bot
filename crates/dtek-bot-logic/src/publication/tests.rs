@@ -2822,15 +2822,21 @@ async fn obsolete_manual_group_migrates_address_sub_and_notifies_group_only_once
     let now = Utc.with_ymd_and_hms(2026, 6, 1, 10, 0, 0).unwrap();
     let today_ep = local_day_epoch(now.with_timezone(&KYIV_TZ).date_naive(), KYIV_TZ);
 
-    // Build a populated 18-group DTEK Dnipro schedule (GPV1.1..GPV18.1, NO *.2 groups).
+    // Build a populated 18-group DTEK Dnipro schedule (GPV1.1..GPV18.1, NO *.2 groups),
+    // INCLUDING legacy `preset.sch_names` and `preset.data` still listing retired `*.2` groups
+    // just like real DTEK Dnipro / DTEK Kyiv payloads.
     let mut day_groups = serde_json::Map::new();
+    let mut preset_sch_names = serde_json::Map::new();
     let mut hours = serde_json::Map::new();
     for h in 1..=24 {
         hours.insert(h.to_string(), serde_json::Value::String("yes".into()));
     }
     for i in 1..=18 {
         day_groups.insert(format!("GPV{i}.1"), serde_json::Value::Object(hours.clone()));
+        preset_sch_names.insert(format!("GPV{i}.1"), serde_json::Value::String(format!("Група {i}.1")));
+        preset_sch_names.insert(format!("GPV{i}.2"), serde_json::Value::String(format!("Група {i}.2")));
     }
+    preset_sch_names.insert("GPV1001.1".into(), serde_json::Value::String("Група 1001.1".into()));
     let mut data_map = serde_json::Map::new();
     data_map.insert(today_ep.to_string(), serde_json::Value::Object(day_groups));
     let sched_root = serde_json::json!({
@@ -2838,32 +2844,58 @@ async fn obsolete_manual_group_migrates_address_sub_and_notifies_group_only_once
             "today": today_ep,
             "update": "01.06.2026 12:00",
             "data": data_map,
+        },
+        "preset": {
+            "sch_names": preset_sch_names,
         }
     });
 
+    // Must detect obsolete `GPV3.2` even though `preset.sch_names` still retains legacy `*.2` labels.
     assert!(
         crate::publication::source_sync::is_group_obsolete_in_fact_and_preset(
             &sched_root["fact"],
-            None,
+            Some(&sched_root["preset"]),
             "GPV3.2"
         )
     );
     assert!(
         !crate::publication::source_sync::is_group_obsolete_in_fact_and_preset(
             &sched_root["fact"],
-            None,
+            Some(&sched_root["preset"]),
             "GPV18.1"
         )
     );
-    // Partial schedule (< 6 groups) must NEVER trigger obsolete-group detection.
+    // Group picker must prefer live `fact.data` groups (18) over stale `preset.sch_names` (37),
+    // while falling back to `preset` when `fact.data` is empty (e.g., Donetsk).
+    let live_picker_groups =
+        crate::fsm::helpers::extract_group_keys_from_schedule_json(&sched_root.to_string());
+    assert_eq!(live_picker_groups.len(), 18);
+    assert!(!live_picker_groups.iter().any(|g| g.ends_with(".2")));
+    assert!(!live_picker_groups.iter().any(|g| g.starts_with("GPV1001")));
+    let empty_fact_fallback = serde_json::json!({
+        "fact": { "data": {} },
+        "preset": { "sch_names": { "GPV1.1": "1.1", "GPV1.2": "1.2" } }
+    });
+    assert_eq!(
+        crate::fsm::helpers::extract_group_keys_from_schedule_json(&empty_fact_fallback.to_string()),
+        vec!["GPV1.1".to_string(), "GPV1.2".to_string()]
+    );
+
+    // Partial schedule (< 12 groups, e.g., Ivano-Frankivsk omitting queue 1 temporarily) must NEVER
+    // trigger obsolete-group detection.
+    let mut partial_day = serde_json::Map::new();
+    for q in 2..=6 {
+        partial_day.insert(format!("GPV{q}.1"), serde_json::Value::Object(hours.clone()));
+        partial_day.insert(format!("GPV{q}.2"), serde_json::Value::Object(hours.clone()));
+    }
     let partial_fact = serde_json::json!({
-        "data": { today_ep.to_string(): { "GPV1.1": hours } }
+        "data": { today_ep.to_string(): partial_day }
     });
     assert!(
         !crate::publication::source_sync::is_group_obsolete_in_fact_and_preset(
             &partial_fact,
             None,
-            "GPV3.2"
+            "GPV1.1"
         )
     );
 
@@ -2885,9 +2917,22 @@ async fn obsolete_manual_group_migrates_address_sub_and_notifies_group_only_once
     grp_sub.address_label = "Дніпропетровська обл., Група 3.2".into();
     grp_sub.manual_group_key = Some("GPV3.2".into());
     grp_sub.group_key = Some("GPV3.2".into());
+    grp_sub.last_sync_error = Some(
+        "source-unavailable: Schedule data is unavailable for day(s) 1796767200.".into(),
+    );
 
     register_sub(&mut runtime, &addr_sub);
     register_sub(&mut runtime, &grp_sub);
+    // Seed `dnipro` as already stuck in `is_unavailable` (exact production condition).
+    runtime.persistent.source_sync_regions.insert(
+        "dnipro".into(),
+        dtek_core::models::SourceSyncRegionState {
+            is_unavailable: true,
+            failing_subscription_ids: ["S_OBS_GRP".to_string()].into_iter().collect(),
+            last_error: Some("Schedule data is unavailable for day(s) 1796767200.".into()),
+            ..dtek_core::models::SourceSyncRegionState::default()
+        },
+    );
     // Seed a ghost region with 0 subscriptions ("rivne") to test reconcile_source_sync_regions.
     runtime.persistent.source_sync_regions.insert(
         "rivne".into(),
@@ -2937,14 +2982,16 @@ async fn obsolete_manual_group_migrates_address_sub_and_notifies_group_only_once
                 && rows.iter().flatten().any(|b| matches!(b, crate::ports::InlineButton::Callback { text, .. } if text.contains("Обрати нову групу")))
     )));
 
-    // 3) dnipro must NOT be marked unavailable in source_sync_regions.
-    assert!(runtime
+    // 3) dnipro must recover from `is_unavailable = true` back to `false` with empty failing set.
+    let dnipro_region = runtime
         .persistent
         .source_sync_regions
         .get("dnipro")
-        .is_none_or(|r| !r.is_unavailable));
+        .expect("dnipro region state present");
+    assert!(!dnipro_region.is_unavailable);
+    assert!(dnipro_region.failing_subscription_ids.is_empty());
 
-    // 4) Second sync tick must NOT spam owner 902 again.
+    // 4) Second sync tick must NOT spam owner 902 again (admin recovery alert flush is allowed).
     harness.telegram.calls.lock().clear();
     let grp_again = vec![runtime.persistent.subscriptions["S_OBS_GRP"].clone()];
     let enabled2 = handle.enabled_subscriptions_snapshot();
@@ -2952,8 +2999,12 @@ async fn obsolete_manual_group_migrates_address_sub_and_notifies_group_only_once
         .await
         .unwrap();
     assert!(
-        harness.telegram.recorded_calls().is_empty(),
-        "second sync tick must not re-notify owner for already-notified obsolete group"
+        !harness.telegram.recorded_calls().iter().any(|c| match c {
+            RecordedTelegramCall::SendInlineKeyboard { chat_id, .. } => *chat_id == 902,
+            RecordedTelegramCall::SendText { chat_id, .. } => chat_id == "902",
+            _ => false,
+        }),
+        "second sync tick must not re-notify owner 902 for already-notified obsolete group"
     );
 }
 
