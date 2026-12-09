@@ -1015,6 +1015,17 @@ pub async fn sync_subscription_batch(
             }) && manual_group_key.is_none();
 
             if is_retained_or_ref {
+                let prev_err = sub.last_sync_error.clone();
+                record_subscription_source_recovery(ctx, &region_id, sub, prev_err.as_deref());
+                if is_source_sync_error(prev_err.as_deref()) {
+                    sub.updated_at_utc = ctx.now_utc;
+                    let _ = ctx.state.post(StateCommand::SetSyncError {
+                        subscription_id: sub.subscription_id.clone(),
+                        last_sync_error: sub.last_sync_error.clone(),
+                        last_owner_notified_sync_error: sub.last_owner_notified_sync_error.clone(),
+                        clear_owner_notified: false,
+                    });
+                }
                 report.processed += 1;
                 continue;
             }

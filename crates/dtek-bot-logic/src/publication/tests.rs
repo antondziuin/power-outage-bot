@@ -3093,3 +3093,92 @@ async fn reminder_loop_cache_skips_idle_polls_and_refreshes_on_epoch_and_due_win
     );
     assert_eq!(out_due.sent, 1, "due reminder must be delivered on time");
 }
+
+#[tokio::test]
+async fn retained_subscription_recovers_region_source_outage_without_notifying_owner() {
+    let harness = MockBotHarness::new();
+    let ports = harness.ports();
+    let mut cfg = sample_config();
+    cfg.bot.region_sources.insert(
+        "odesa".into(),
+        "https://www.dtek-oem.com.ua/ua/shutdowns".into(),
+    );
+    let (mut runtime, handle) = BotRuntimeState::new();
+    let cooldowns = ChatCooldownTracker::new();
+    let now = Utc.with_ymd_and_hms(2026, 6, 1, 9, 0, 0).unwrap();
+    let today_ep = local_day_epoch(now.with_timezone(&KYIV_TZ).date_naive(), KYIV_TZ);
+    let (_, sched_root) = build_schedule_json(
+        today_ep,
+        None,
+        &[10, 11],
+        &[],
+        None,
+        None,
+        "01.06.2026 09:00",
+    );
+
+    let mut sub = make_subscription("S_RET_1", 901, "901");
+    sub.region_id = "odesa".into();
+    sub.group_key = Some("GPV1.1".into());
+    sub.manual_group_key = None;
+    sub.last_sync_error = Some(format!(
+        "{}Збережений графік регіону застарів; очікуємо оновлення.",
+        crate::outage_text::SOURCE_SYNC_ERROR_PREFIX
+    ));
+    register_sub(&mut runtime, &sub);
+    runtime.persistent.source_sync_regions.insert(
+        "odesa".into(),
+        dtek_core::models::SourceSyncRegionState {
+            is_unavailable: true,
+            unavailable_since_utc: Some(now - Duration::hours(2)),
+            last_error: Some("Збережений графік регіону застарів; очікуємо оновлення.".into()),
+            failing_subscription_ids: ["S_RET_1".to_string()].into_iter().collect(),
+            affected_subscription_ids: ["S_RET_1".to_string()].into_iter().collect(),
+            ..dtek_core::models::SourceSyncRegionState::default()
+        },
+    );
+    runtime.publish_snapshot();
+
+    let mut lookups = HashMap::new();
+    lookups.insert(
+        "S_RET_1".to_string(),
+        DtekAddressLookupResult {
+            success: true,
+            group_key: Some("GPV1.1".into()),
+            disposition: dtek_core::models::DtekAddressLookupDisposition::Retained,
+            ..DtekAddressLookupResult::default()
+        },
+    );
+    harness.collector.snapshots.lock().insert(
+        "odesa".into(),
+        DtekRegionSnapshot::ok(sched_root.to_string(), lookups, None, None),
+    );
+
+    let ctx = PublishContext::new(&ports, &handle, &cfg, &cooldowns, SendLane::Background, now);
+    let enabled = handle.enabled_subscriptions_snapshot();
+    sync_subscription_batch(&ctx, &[sub], &enabled, false, false)
+        .await
+        .unwrap();
+    runtime.drain_commands();
+
+    let region = &runtime.persistent.source_sync_regions["odesa"];
+    assert!(
+        !region.is_unavailable,
+        "retained subscription publishing a fresh regional schedule must recover source_sync_regions"
+    );
+    assert!(region.failing_subscription_ids.is_empty());
+    assert!(
+        region.pending_alerts.iter().any(|a| a.is_recovery),
+        "region recovery alert should be queued for admins"
+    );
+    let updated = &runtime.persistent.subscriptions["S_RET_1"];
+    assert_eq!(updated.last_sync_error, None);
+    assert!(
+        !harness.telegram.recorded_calls().iter().any(|c| matches!(
+            c,
+            RecordedTelegramCall::SendText { chat_id, text, .. }
+                if chat_id == "901" && text.contains("Синхронізацію відновлено")
+        )),
+        "retained subscription must not send owner sync-recovery spam"
+    );
+}
