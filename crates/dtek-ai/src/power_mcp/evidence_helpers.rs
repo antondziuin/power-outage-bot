@@ -245,8 +245,9 @@ pub(crate) fn build_address_suggestions(
             }
         }
         choices.push(AssistantAddressChoice {
-            address: candidate.clone(),
+            address: Some(candidate.clone()),
             label: label.clone(),
+            follow_up: None,
         });
         text.push_str(&format!("\n{}. {label}", i + 1));
     }
@@ -268,6 +269,137 @@ pub(crate) fn build_address_suggestions(
         AssistantAddressChoices {
             prompt,
             options: choices,
+        },
+    ))
+}
+
+/// Region labels offered when a bare group number needs a region to be resolved.
+const REGION_CHOICES: [&str; 6] = [
+    "Київ",
+    "Київська область",
+    "Дніпро та Дніпропетровська область",
+    "Одеса та Одеська область",
+    "Донецька область",
+    "Миколаїв та Миколаївська область",
+];
+
+/// Builds clarification buttons when `resolve_location` found the same settlement in several
+/// regions or sources (`needs_selection`). Clicking re-asks the assistant with the original
+/// question plus the chosen location.
+pub(crate) fn build_location_choices(
+    session: &Conversation,
+    result: &Value,
+    question: &str,
+) -> Option<(String, AssistantAddressChoices)> {
+    let data = try_tool_data(result)?;
+    if data.get("lookup_status").and_then(Value::as_str) != Some("needs_selection") {
+        return None;
+    }
+    let matches = data.get("matches").and_then(Value::as_array)?;
+    if !(2..=6).contains(&matches.len()) {
+        return None;
+    }
+    let text_field = |node: &Value, name: &str| -> Option<String> {
+        let s = node.get(name)?.as_str()?;
+        if s.trim().is_empty() || s.chars().count() > 256 || has_control_chars(s) {
+            return None;
+        }
+        Some(s.trim().to_owned())
+    };
+    let question_prefix: String = question.trim().chars().take(160).collect();
+    let mut options: Vec<AssistantAddressChoice> = Vec::new();
+    for m in matches {
+        if m.get("enabled").and_then(Value::as_bool) == Some(false) {
+            continue;
+        }
+        let source = text_field(m, "source_label").or_else(|| {
+            text_field(m, "source_id").and_then(|id| session.source_catalogue.get(&id).cloned())
+        });
+        let settlement = text_field(m, "settlement");
+        let label = match (settlement.as_deref(), source.as_deref()) {
+            (Some(s), Some(src)) => format!("{s} — {src}"),
+            (Some(s), None) => s.to_owned(),
+            (None, Some(src)) => src.to_owned(),
+            (None, None) => return None,
+        };
+        if options.iter().any(|o| o.label == label) {
+            continue;
+        }
+        let place = match (settlement.as_deref(), source.as_deref()) {
+            (Some(s), Some(src)) => format!("{s}, {src}"),
+            _ => label.clone(),
+        };
+        let follow_up = if question_prefix.is_empty() {
+            place
+        } else {
+            format!("{question_prefix} ({place})")
+        };
+        options.push(AssistantAddressChoice {
+            address: None,
+            label,
+            follow_up: Some(follow_up),
+        });
+    }
+    if options.len() < 2 {
+        return None;
+    }
+    let mut text = String::from("Знайшов кілька варіантів, уточніть, будь ласка:");
+    for (i, o) in options.iter().enumerate() {
+        text.push_str(&format!("\n{}. {}", i + 1, o.label));
+    }
+    text.push_str("\n\nМожна також написати область або вулицю з номером будинку.");
+    let prompt = "Знайшов кілька варіантів — оберіть потрібний або напишіть область чи вулицю з номером будинку."
+        .to_owned();
+    Some((text, AssistantAddressChoices { prompt, options }))
+}
+
+/// Extracts a queue/group number such as `9.1` from a user question.
+pub(crate) fn extract_group_number(question: &str) -> Option<String> {
+    let chars: Vec<char> = question.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i].is_ascii_digit() && (i == 0 || !chars[i - 1].is_alphanumeric()) {
+            let mut j = i;
+            while j < chars.len() && chars[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j - i <= 2 && j + 1 < chars.len() && chars[j] == '.' && chars[j + 1].is_ascii_digit()
+            {
+                let mut k = j + 1;
+                while k < chars.len() && chars[k].is_ascii_digit() {
+                    k += 1;
+                }
+                if k - (j + 1) == 1 && (k == chars.len() || !chars[k].is_alphanumeric()) {
+                    return Some(chars[i..k].iter().collect());
+                }
+            }
+            i = j.max(i + 1);
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+/// Region buttons for a bare group request (e.g. `група 9.1`) that has no region yet.
+pub(crate) fn build_region_choices(question: &str) -> Option<(String, AssistantAddressChoices)> {
+    let group = extract_group_number(question)?;
+    let options: Vec<AssistantAddressChoice> = REGION_CHOICES
+        .iter()
+        .map(|region| AssistantAddressChoice {
+            address: None,
+            label: (*region).to_owned(),
+            follow_up: Some(format!("група {group}, {region}")),
+        })
+        .collect();
+    let text = format!(
+        "Для групи {group} потрібен регіон, бо однакові номери черг є в різних областях. Оберіть потрібний або напишіть адресу."
+    );
+    Some((
+        text.clone(),
+        AssistantAddressChoices {
+            prompt: text,
+            options,
         },
     ))
 }

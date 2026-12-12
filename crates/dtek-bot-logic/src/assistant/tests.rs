@@ -432,8 +432,9 @@ async fn assistant_address_group_choice_proposals_callbacks_and_funnel_events() 
         choices: Some(AssistantAddressChoices {
             prompt: "Знайдено кілька варіантів:".to_string(),
             options: vec![AssistantAddressChoice {
-                address: addr_candidate.clone(),
+                address: Some(addr_candidate.clone()),
                 label: "Київ, Хрещатик, 1".to_string(),
+                follow_up: None,
             }],
         }),
         clear_previous_actions: false,

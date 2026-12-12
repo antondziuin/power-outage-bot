@@ -768,8 +768,8 @@ async fn ambiguous_search_emits_address_choices_and_group_comparison_emits_no_si
         .choices
         .expect("expected address suggestion choices");
     assert_eq!(choices.options.len(), 2);
-    assert_eq!(choices.options[0].address.building, "10");
-    assert_eq!(choices.options[1].address.building, "10А");
+    assert_eq!(choices.options[0].address.as_ref().unwrap().building, "10");
+    assert_eq!(choices.options[1].address.as_ref().unwrap().building, "10А");
 
     // 2. Comparing two groups (4.1 vs 5.2) NEVER emits a single group action button!
     let r_cmp = client
@@ -1590,4 +1590,50 @@ fn transient_read_retry_only_for_unavailable_lookup_or_capacity() {
     assert!(!should_retry_transient_read("search_addresses", &ok));
     let other = json!({"isError": true, "content": [{"type": "text", "text": "denied"}]});
     assert!(!should_retry_transient_read("get_schedule", &other));
+}
+
+#[test]
+fn ambiguous_settlement_produces_clarification_buttons_with_follow_up() {
+    use super::evidence_helpers::build_location_choices;
+    let now = Utc.with_ymd_and_hms(2026, 12, 12, 10, 0, 0).unwrap();
+    let mut session = Conversation::new(now);
+    session
+        .source_catalogue
+        .insert("dtek-dnem".to_owned(), "Дніпро та Дніпропетровська область".to_owned());
+    session
+        .source_catalogue
+        .insert("dtek-krem".to_owned(), "Київська область".to_owned());
+    let result = json!({"structuredContent": {
+        "lookup_status": "needs_selection",
+        "has_more": false,
+        "matches": [
+            {"enabled": true, "source_id": "dtek-dnem", "settlement": "Соснівка"},
+            {"enabled": true, "source_id": "dtek-krem", "settlement": "Соснівка"}
+        ]
+    }});
+    let (text, choices) = build_location_choices(&session, &result, "Соснівка Кольорова 44").unwrap();
+    assert!(text.contains("1. Соснівка — Дніпро та Дніпропетровська область"));
+    assert_eq!(choices.options.len(), 2);
+    assert!(choices.options[0].address.is_none());
+    assert_eq!(
+        choices.options[1].follow_up.as_deref(),
+        Some("Соснівка Кольорова 44 (Соснівка, Київська область)")
+    );
+    // A single match or a non-selection status never yields buttons.
+    let matched = json!({"structuredContent": {"lookup_status": "matched", "matches": [{}, {}]}});
+    assert!(build_location_choices(&session, &matched, "x").is_none());
+}
+
+#[test]
+fn bare_group_number_offers_region_buttons() {
+    use super::evidence_helpers::{build_region_choices, extract_group_number};
+    assert_eq!(extract_group_number("група 9.1 графік").as_deref(), Some("9.1"));
+    assert_eq!(extract_group_number("Де світло в 3.1").as_deref(), Some("3.1"));
+    assert_eq!(extract_group_number("о 12.30 є світло"), None);
+    assert_eq!(extract_group_number("Дашкевича 11"), None);
+    let (text, choices) = build_region_choices("группа 20.1").unwrap();
+    assert!(text.contains("20.1"));
+    assert_eq!(choices.options.len(), 6);
+    assert_eq!(choices.options[0].follow_up.as_deref(), Some("група 20.1, Київ"));
+    assert!(build_region_choices("Привіт").is_none());
 }

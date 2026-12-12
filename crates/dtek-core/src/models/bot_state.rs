@@ -745,8 +745,14 @@ pub struct AssistantGroupCandidate {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AssistantAddressChoice {
-    pub address: AssistantAddressCandidate,
+    /// Concrete address candidate; `None` for clarification-only options (settlement or
+    /// region), which are answered by re-asking the assistant with `follow_up`.
+    #[serde(default)]
+    pub address: Option<AssistantAddressCandidate>,
     pub label: String,
+    /// Text submitted to the assistant when a clarification-only option is clicked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow_up: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

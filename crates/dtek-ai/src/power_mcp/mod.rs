@@ -55,7 +55,8 @@ use self::conversation::{
     normalize_tool_arguments, remember_resolved_location,
 };
 use self::evidence_helpers::{
-    build_address_suggestions, read_address_candidate, read_group_candidate,
+    build_address_suggestions, build_location_choices, build_region_choices,
+    read_address_candidate, read_group_candidate,
     remember_address_candidates, remember_schedule_evidence, remember_selected_source,
     remember_source_catalogue, remember_verified_address_source, requests_select_only_group,
     try_build_address_lookup_reply, try_tool_data, try_verified_power_status_reply,
@@ -1122,6 +1123,7 @@ impl PowerMcpAssistantClient {
                             });
                         if flags.new_group_choice && !explicit_group {
                             answer = "Не вдалося підтвердити графік цієї черги. Уточніть регіон, щоб я перевірив саме потрібний графік.".to_owned();
+                            address_suggestions = build_region_choices(question);
                         } else if address_choice_required
                             && address.is_none()
                             && !flags.new_group_choice
@@ -1179,6 +1181,7 @@ impl PowerMcpAssistantClient {
                         answer = "Зараз не вдалося підтвердити стан відключення для цієї адреси або черги. Фактична наявність світла невідома. Спробуйте перевірити ще раз пізніше.".to_owned();
                     } else if flags.new_group_choice {
                         answer = "Уточніть область або місто для цієї черги, щоб я перевірив потрібний графік. Фактична наявність світла поки невідома.".to_owned();
+                        address_suggestions = build_region_choices(question);
                     } else {
                         answer = "Напишіть населений пункт, вулицю й номер будинку або область і номер черги. Без перевірки цих даних не можу підтвердити стан відключення чи наявність світла.".to_owned();
                     }
@@ -1638,6 +1641,13 @@ impl PowerMcpAssistantClient {
                 }
 
                 remember_source_catalogue(session, name, &result);
+                if name == "resolve_location" && !awaiting_address_choice && !choice_already_confirmed
+                {
+                    if let Some(location_choices) = build_location_choices(session, &result, question)
+                    {
+                        address_suggestions = Some(location_choices);
+                    }
+                }
                 if name == "resolve_location"
                     && remember_resolved_location(session, &result)
                     && flags.contact_request

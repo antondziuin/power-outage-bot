@@ -1025,10 +1025,11 @@ pub async fn try_handle_assistant_choice_callback(
         crate::assistant::AssistantCommandInput {
             chat_id,
             user_id,
-            raw_question: &chosen.label,
+            raw_question: chosen.follow_up.as_deref().unwrap_or(&chosen.label),
             is_implicit_request: false,
-            chosen_address: Some(&chosen.address),
-            offered_choices: Some(&proposal.choices),
+            chosen_address: chosen.address.as_ref(),
+            // Clarification-only options (settlement/region) are consumed by the click.
+            offered_choices: chosen.address.as_ref().map(|_| proposal.choices.as_slice()),
         },
     )
     .await?;
