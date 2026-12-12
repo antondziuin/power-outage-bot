@@ -226,6 +226,9 @@ pub struct AssistantConversationJournal {
     rolling_interval: JournalRollingInterval,
     retained_limit: usize,
     writer: Mutex<Option<WriterHandle>>,
+    /// Latest `ExchangeId` per user, used to join funnel events to the conversation exchange
+    /// they belong to (bot-logic emits funnel events without knowing the exchange id).
+    last_exchange: Mutex<std::collections::HashMap<i64, Uuid>>,
 }
 
 impl AssistantConversationJournal {
@@ -238,6 +241,7 @@ impl AssistantConversationJournal {
             rolling_interval: config.rolling_interval,
             retained_limit,
             writer: Mutex::new(None),
+            last_exchange: Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -257,6 +261,13 @@ impl AssistantConversationJournal {
     ) {
         if !self.enabled {
             return;
+        }
+        {
+            let mut last = self.last_exchange.lock();
+            if last.len() > 10_000 && !last.contains_key(&user_id) {
+                last.clear();
+            }
+            last.insert(user_id, exchange_id);
         }
         #[derive(Serialize)]
         struct MessageProps<'a> {
@@ -308,6 +319,9 @@ impl AssistantConversationJournal {
         if !self.enabled {
             return;
         }
+        let exchange_id = event
+            .exchange_id
+            .or_else(|| self.last_exchange.lock().get(&event.user_id).copied());
         #[derive(Serialize)]
         struct EventProps<'a> {
             #[serde(rename = "EventName")]
@@ -347,7 +361,7 @@ impl AssistantConversationJournal {
             properties: EventProps {
                 event_name: event.stage.as_event_name(),
                 funnel_id: event.funnel_id,
-                exchange_id: event.exchange_id,
+                exchange_id,
                 user_id: event.user_id,
                 chat_id: event.chat_id,
                 action_kind: event.action_kind.map(AssistantActionKind::as_str),
@@ -525,10 +539,8 @@ fn writer_loop(
                             #[cfg(unix)]
                             if !existed {
                                 use std::os::unix::fs::PermissionsExt;
-                                let _ = fs::set_permissions(
-                                    parent,
-                                    fs::Permissions::from_mode(0o700),
-                                );
+                                let _ =
+                                    fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
                             }
                         }
                     }
@@ -734,6 +746,43 @@ mod tests {
             ],
             names
         );
+    }
+
+    #[test]
+    fn funnel_event_without_exchange_id_inherits_latest_exchange_of_same_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("funnel-join.jsonl");
+        let exchange_id = Uuid::new_v4();
+        {
+            let journal = AssistantConversationJournal::new(AssistantConversationJournalConfig {
+                enabled: true,
+                path: Some(path.clone()),
+                data_directory: None,
+                rolling_interval: JournalRollingInterval::Infinite,
+                retained_file_count_limit: 14,
+            });
+            journal.log_message(exchange_id, 7, 7, false, "assistant", "ok");
+            journal.log_event(AssistantFunnelEvent::new(
+                AssistantFunnelStage::ReplyDelivered,
+                7,
+                7,
+            ));
+            journal.log_event(AssistantFunnelEvent::new(
+                AssistantFunnelStage::ReplyDelivered,
+                8,
+                8,
+            ));
+        }
+        let content = fs::read_to_string(&path).unwrap();
+        let lines: Vec<Value> = content
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(
+            exchange_id.to_string(),
+            lines[1]["Properties"]["ExchangeId"].as_str().unwrap()
+        );
+        assert!(lines[2]["Properties"]["ExchangeId"].is_null());
     }
 
     #[test]

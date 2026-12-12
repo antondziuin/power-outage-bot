@@ -1465,6 +1465,23 @@ impl PowerMcpAssistantClient {
                     result = mcp.call(name, &arguments, deadline).await?;
                 }
 
+                // Transient read failures (`lookup_status=unavailable`, capacity reached) are
+                // retried inside the bot so the user is not asked to retry manually.
+                for delay_ms in [400_u64, 900] {
+                    if total_calls + pending_calls >= max_calls
+                        || !should_retry_transient_read(name, &result)
+                    {
+                        break;
+                    }
+                    tokio::select! {
+                        biased;
+                        () = deadline.cancelled() => return Err(AssistantError::Cancelled),
+                        () = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+                    }
+                    total_calls += 1;
+                    result = mcp.call(name, &arguments, deadline).await?;
+                }
+
                 if flags.mixed_statistics_request
                     && matches!(name, "source_building_stats" | "service_overview")
                 {
@@ -2160,6 +2177,35 @@ fn should_retry_scoped_building_statistics(tool: &str, arguments: &Value, result
                 | "The exact read-only cached-house scan could not finish. Retry for one source; no partial count was returned."
         )
     )
+}
+
+/// Detects a transient failure of a read-only address/schedule tool that is safe to retry.
+fn should_retry_transient_read(tool: &str, result: &Value) -> bool {
+    if !matches!(
+        tool,
+        "search_addresses" | "address_preview" | "address_state" | "get_schedule" | "my_addresses"
+    ) {
+        return false;
+    }
+    if result.get("isError").and_then(Value::as_bool) != Some(true) {
+        return false;
+    }
+    if result
+        .get("structuredContent")
+        .and_then(|sc| sc.get("lookup_status"))
+        .and_then(Value::as_str)
+        == Some("unavailable")
+    {
+        return true;
+    }
+    result
+        .get("content")
+        .and_then(Value::as_array)
+        .is_some_and(|items| {
+            items.len() == 1
+                && items[0].get("text").and_then(Value::as_str)
+                    == Some("MCP query capacity reached; retry shortly")
+        })
 }
 
 async fn warm_catalog_street_if_needed(

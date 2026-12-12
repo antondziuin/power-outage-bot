@@ -1571,3 +1571,23 @@ async fn cancellation_mid_turn_leaves_user_conversation_usable() {
         .unwrap();
     assert_eq!(ok, "Швидка відповідь.");
 }
+
+#[test]
+fn transient_read_retry_only_for_unavailable_lookup_or_capacity() {
+    let unavailable =
+        json!({"isError": true, "structuredContent": {"lookup_status": "unavailable"}});
+    assert!(should_retry_transient_read(
+        "search_addresses",
+        &unavailable
+    ));
+    assert!(!should_retry_transient_read(
+        "source_building_stats",
+        &unavailable
+    ));
+    let capacity = json!({"isError": true, "content": [{"type": "text", "text": "MCP query capacity reached; retry shortly"}]});
+    assert!(should_retry_transient_read("address_state", &capacity));
+    let ok = json!({"structuredContent": {"lookup_status": "unavailable"}});
+    assert!(!should_retry_transient_read("search_addresses", &ok));
+    let other = json!({"isError": true, "content": [{"type": "text", "text": "denied"}]});
+    assert!(!should_retry_transient_read("get_schedule", &other));
+}
