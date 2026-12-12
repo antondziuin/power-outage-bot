@@ -273,14 +273,15 @@ pub(crate) fn build_address_suggestions(
     ))
 }
 
-/// Region labels offered when a bare group number needs a region to be resolved.
-const REGION_CHOICES: [&str; 6] = [
-    "Київ",
-    "Київська область",
-    "Дніпро та Дніпропетровська область",
-    "Одеса та Одеська область",
-    "Донецька область",
-    "Миколаїв та Миколаївська область",
+/// Public regions supported by the assistant, in Telegram display order.
+/// IDs are matched against enabled catalogue entries before any schedule is read.
+pub(super) const REGION_CHOICES: [(&str, &str); 6] = [
+    ("dtek-kyiv", "Київ"),
+    ("dtek-kyiv-oblast", "Київська область"),
+    ("dtek-dnipro", "Дніпро та Дніпропетровська область"),
+    ("dtek-odesa", "Одеса та Одеська область"),
+    ("dtek-donetsk", "Донецька область"),
+    ("mykolaiv", "Миколаїв та Миколаївська область"),
 ];
 
 /// Builds clarification buttons when `resolve_location` found the same settlement in several
@@ -353,38 +354,47 @@ pub(crate) fn build_location_choices(
     Some((text, AssistantAddressChoices { prompt, options }))
 }
 
-/// Extracts a queue/group number such as `9.1` from a user question.
-pub(crate) fn extract_group_number(question: &str) -> Option<String> {
-    let chars: Vec<char> = question.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i].is_ascii_digit() && (i == 0 || !chars[i - 1].is_alphanumeric()) {
-            let mut j = i;
-            while j < chars.len() && chars[j].is_ascii_digit() {
-                j += 1;
-            }
-            if j - i <= 2 && j + 1 < chars.len() && chars[j] == '.' && chars[j + 1].is_ascii_digit()
-            {
-                let mut k = j + 1;
-                while k < chars.len() && chars[k].is_ascii_digit() {
-                    k += 1;
-                }
-                if k - (j + 1) == 1 && (k == chars.len() || !chars[k].is_alphanumeric()) {
-                    return Some(chars[i..k].iter().collect());
-                }
-            }
-            i = j.max(i + 1);
-        } else {
-            i += 1;
-        }
+/// The catalogue includes retired preset keys. A group needs actual hourly data
+/// in a published day for this exact source, not just an entry in available_groups.
+pub(super) fn has_published_group(arguments: &Value, result: &Value) -> bool {
+    let Some(group) = read_group_candidate(arguments, result) else {
+        return false;
+    };
+    let Some(data) = try_tool_data(result) else {
+        return false;
+    };
+    if data.pointer("/freshness/is_stale").and_then(Value::as_bool) == Some(true) {
+        return false;
     }
-    None
+    data.get("days")
+        .and_then(Value::as_array)
+        .is_some_and(|days| {
+            days.iter().any(|day| {
+                day.get("groups")
+                    .and_then(|groups| groups.get(&group.group))
+                    .and_then(|entry| entry.get("hours"))
+                    .and_then(Value::as_object)
+                    .is_some_and(|hours| !hours.is_empty())
+            })
+        })
 }
 
-/// Region buttons for a bare group request (e.g. `група 9.1`) that has no region yet.
-pub(crate) fn build_region_choices(question: &str) -> Option<(String, AssistantAddressChoices)> {
-    let group = extract_group_number(question)?;
-    let options: Vec<AssistantAddressChoice> = REGION_CHOICES
+pub(super) fn region_choices_for(
+    group: &str,
+    regions: &[&str],
+) -> (String, AssistantAddressChoices) {
+    let text = match regions {
+        [] => format!(
+            "Не вдалося підтвердити групу {group} в опублікованих графіках. Перевірте номер або напишіть область чи адресу."
+        ),
+        [region] => format!(
+            "Знайшов групу {group} у графіку «{region}». Оберіть цей регіон або напишіть інший регіон чи адресу."
+        ),
+        _ => format!(
+            "У кількох регіонах є графік для групи {group}. Оберіть регіон або напишіть його назву чи адресу."
+        ),
+    };
+    let options = regions
         .iter()
         .map(|region| AssistantAddressChoice {
             address: None,
@@ -392,16 +402,11 @@ pub(crate) fn build_region_choices(question: &str) -> Option<(String, AssistantA
             follow_up: Some(format!("група {group}, {region}")),
         })
         .collect();
-    let text = format!(
-        "Для групи {group} потрібен регіон, бо однакові номери черг є в різних областях. Оберіть потрібний або напишіть адресу."
-    );
-    Some((
-        text.clone(),
-        AssistantAddressChoices {
-            prompt: text,
-            options,
-        },
-    ))
+    let choices = AssistantAddressChoices {
+        prompt: text.clone(),
+        options,
+    };
+    (text, choices)
 }
 
 pub(crate) fn read_group_candidate(

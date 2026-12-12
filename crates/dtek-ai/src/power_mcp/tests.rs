@@ -1597,9 +1597,10 @@ fn ambiguous_settlement_produces_clarification_buttons_with_follow_up() {
     use super::evidence_helpers::build_location_choices;
     let now = Utc.with_ymd_and_hms(2026, 12, 12, 10, 0, 0).unwrap();
     let mut session = Conversation::new(now);
-    session
-        .source_catalogue
-        .insert("dtek-dnem".to_owned(), "Дніпро та Дніпропетровська область".to_owned());
+    session.source_catalogue.insert(
+        "dtek-dnem".to_owned(),
+        "Дніпро та Дніпропетровська область".to_owned(),
+    );
     session
         .source_catalogue
         .insert("dtek-krem".to_owned(), "Київська область".to_owned());
@@ -1611,7 +1612,8 @@ fn ambiguous_settlement_produces_clarification_buttons_with_follow_up() {
             {"enabled": true, "source_id": "dtek-krem", "settlement": "Соснівка"}
         ]
     }});
-    let (text, choices) = build_location_choices(&session, &result, "Соснівка Кольорова 44").unwrap();
+    let (text, choices) =
+        build_location_choices(&session, &result, "Соснівка Кольорова 44").unwrap();
     assert!(text.contains("1. Соснівка — Дніпро та Дніпропетровська область"));
     assert_eq!(choices.options.len(), 2);
     assert!(choices.options[0].address.is_none());
@@ -1625,15 +1627,178 @@ fn ambiguous_settlement_produces_clarification_buttons_with_follow_up() {
 }
 
 #[test]
-fn bare_group_number_offers_region_buttons() {
-    use super::evidence_helpers::{build_region_choices, extract_group_number};
-    assert_eq!(extract_group_number("група 9.1 графік").as_deref(), Some("9.1"));
-    assert_eq!(extract_group_number("Де світло в 3.1").as_deref(), Some("3.1"));
-    assert_eq!(extract_group_number("о 12.30 є світло"), None);
-    assert_eq!(extract_group_number("Дашкевича 11"), None);
-    let (text, choices) = build_region_choices("группа 20.1").unwrap();
-    assert!(text.contains("20.1"));
-    assert_eq!(choices.options.len(), 6);
-    assert_eq!(choices.options[0].follow_up.as_deref(), Some("група 20.1, Київ"));
-    assert!(build_region_choices("Привіт").is_none());
+fn group_buttons_require_hourly_data_for_the_requested_source_and_group() {
+    let args = json!({"source_id": "dtek-kyiv", "group": "9.1"});
+    let mut schedule = sample_group_schedule_result("dtek-kyiv", "GPV9.1", "2026-12-12", &[9]);
+    assert!(has_published_group(&args, &schedule));
+    assert!(!has_published_group(
+        &json!({"source_id": "dtek-kyiv-oblast", "group": "9.1"}),
+        &schedule,
+    ));
+    schedule["structuredContent"]["freshness"] = json!({"is_stale": true});
+    assert!(!has_published_group(&args, &schedule));
+    schedule["structuredContent"]["freshness"] = json!({"is_stale": false});
+    schedule["structuredContent"]["days"][0]["groups"]["GPV9.1"]["hours"] = json!({});
+    assert!(!has_published_group(&args, &schedule));
+    schedule["structuredContent"]["days"] = json!([]);
+    assert!(!has_published_group(&args, &schedule));
+}
+
+async fn clarification_servers(handler: ToolHandler) -> (MockServer, MockServer) {
+    let openai = MockServer::start().await;
+    let power = MockServer::start().await;
+    let mcp = MockMcpResponder::new(
+        json!({ "telegram_id": 123, "read_only": true, "role": "user" }),
+        all_mcp_tools_with_unknown(),
+        handler,
+    );
+    Mock::given(method("POST"))
+        .and(path("/mcp"))
+        .respond_with(mcp)
+        .mount(&power)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path("/mcp"))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&power)
+        .await;
+    (openai, power)
+}
+
+fn clarification_client() -> PowerMcpAssistantClient {
+    let now = Utc.with_ymd_and_hms(2026, 12, 12, 10, 0, 0).unwrap();
+    PowerMcpAssistantClient::for_wiremock_tests(
+        TestClock::new(now),
+        Arc::new(NoopAssistantContextStore),
+    )
+    .unwrap()
+}
+
+fn question(text: &str) -> AssistantReplyRequest {
+    AssistantReplyRequest::new(123, false, text, CancellationToken::new())
+}
+
+#[tokio::test]
+async fn group_9_1_offers_kyiv_city_and_dnipro_and_click_fetches_the_selected_schedule() {
+    let (openai, power) = clarification_servers(Arc::new(|name, args, _| match name {
+        "list_sources" => json!({"structuredContent": {"sources": [
+            {"id": "dtek-kyiv", "enabled": true},
+            {"id": "dtek-kyiv-oblast", "enabled": true},
+            {"id": "dtek-dnipro", "enabled": true},
+            {"id": "dtek-dnipro", "enabled": true},
+            {"id": "dtek-odesa", "enabled": false},
+            {"id": "dtek-donetsk", "enabled": true},
+            {"id": "mykolaiv", "enabled": true}
+        ]}}),
+        "get_schedule" => {
+            let id = args["source_id"].as_str().unwrap();
+            assert_eq!(args["group"], "9.1");
+            match id {
+                "dtek-kyiv" | "dtek-dnipro" => {
+                    sample_group_schedule_result(id, "GPV9.1", "2026-12-12", &[9, 10])
+                }
+                "dtek-kyiv-oblast" => json!({"isError": true}),
+                "dtek-donetsk" => json!({"structuredContent": {"availability": "pending"}}),
+                "mykolaiv" => {
+                    let mut old = sample_group_schedule_result(id, "GPV9.1", "2026-12-12", &[9]);
+                    old["structuredContent"]["days"] = json!([]);
+                    old
+                }
+                _ => panic!("disabled or unexpected source"),
+            }
+        }
+        _ => panic!("unexpected tool {name}"),
+    }))
+    .await;
+    let opts = test_options(&openai, &power);
+    let client = clarification_client();
+    let reply = client
+        .reply_with_address(&opts, question("група 9.1"))
+        .await
+        .unwrap();
+    assert!(reply.group.is_none() && reply.address.is_none());
+    let choices = reply.choices.unwrap();
+    let labels: Vec<_> = choices.options.iter().map(|o| o.label.as_str()).collect();
+    assert_eq!(labels, ["Київ", "Дніпро та Дніпропетровська область"]);
+    assert!(openai.received_requests().await.unwrap().is_empty());
+    let follow_up = choices.options[0].follow_up.as_deref().unwrap();
+    assert_eq!(follow_up, "група 9.1, Київ");
+
+    let oa = MockOpenAiResponder::new(Arc::new(|req, seq| {
+        if seq == 0 {
+            assert!(req["messages"][0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("requested_group"));
+            openai_tool_call(
+                "kyiv",
+                "get_schedule",
+                json!({"source_id":"dtek-kyiv","group":"9.1"}),
+            )
+        } else {
+            openai_text("Графік групи 9.1")
+        }
+    }));
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(oa)
+        .mount(&openai)
+        .await;
+    let selected = client
+        .reply_with_address(&opts, question(follow_up))
+        .await
+        .unwrap();
+    assert_eq!(selected.group.unwrap().source_id, "dtek-kyiv");
+    assert!(selected.choices.is_none());
+    assert!(selected.text.contains("08:00–10:00"), "{}", selected.text);
+}
+
+#[tokio::test]
+async fn group_lookup_failures_never_restore_unverified_buttons() {
+    let (openai, power) = clarification_servers(Arc::new(|_, _, _| json!({"isError": true}))).await;
+    let opts = test_options(&openai, &power);
+    let client = clarification_client();
+    let reply = client
+        .reply_with_address(&opts, question("GPV9.1"))
+        .await
+        .unwrap();
+    assert!(reply.choices.is_none() && reply.group.is_none());
+    assert!(reply.clear_previous_actions);
+    assert!(reply.text.contains("9.1") && reply.text.contains("область"));
+    assert!(!reply.text.contains("Київ"));
+}
+
+#[tokio::test]
+async fn initial_ambiguous_settlement_lookup_is_used_without_a_second_model_lookup() {
+    let (openai, power) = clarification_servers(Arc::new(|name, args, seq| {
+        assert_eq!(name, "resolve_location");
+        if seq == 0 {
+            assert_eq!(args["query"], "Соснівка");
+            return json!({"isError":true, "structuredContent":{
+                "lookup_status":"unavailable", "reason":"read_limit"
+            }});
+        }
+        assert_eq!(seq, 1);
+        assert!(args["query"].as_str().unwrap().starts_with("Соснівка Київська область"));
+        json!({"structuredContent": {
+            "lookup_status": "needs_selection",
+            "matches": [
+                {"source_id":"dtek-dnipro","source_label":"Дніпро та Дніпропетровська область","settlement":"с. Соснівка","enabled":true},
+                {"source_id":"dtek-kyiv-oblast","source_label":"Київська область","settlement":"с. Соснівка","enabled":true}
+            ]
+        }})
+    })).await;
+    let opts = test_options(&openai, &power);
+    let reply = clarification_client()
+        .reply_with_address(&opts, question("Соснівка"))
+        .await
+        .unwrap();
+    let choices = reply.choices.unwrap();
+    assert_eq!(choices.options.len(), 2);
+    assert!(choices.options[1]
+        .follow_up
+        .as_deref()
+        .unwrap()
+        .contains("Київська область"));
+    assert!(openai.received_requests().await.unwrap().is_empty());
 }

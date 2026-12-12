@@ -55,12 +55,12 @@ use self::conversation::{
     normalize_tool_arguments, remember_resolved_location,
 };
 use self::evidence_helpers::{
-    build_address_suggestions, build_location_choices, build_region_choices,
-    read_address_candidate, read_group_candidate,
-    remember_address_candidates, remember_schedule_evidence, remember_selected_source,
-    remember_source_catalogue, remember_verified_address_source, requests_select_only_group,
-    try_build_address_lookup_reply, try_tool_data, try_verified_power_status_reply,
-    try_verified_schedule_reply, ScheduleEvidence,
+    build_address_suggestions, build_location_choices, has_published_group, read_address_candidate,
+    read_group_candidate, region_choices_for, remember_address_candidates,
+    remember_schedule_evidence, remember_selected_source, remember_source_catalogue,
+    remember_verified_address_source, requests_select_only_group, try_build_address_lookup_reply,
+    try_tool_data, try_verified_power_status_reply, try_verified_schedule_reply, ScheduleEvidence,
+    REGION_CHOICES,
 };
 use self::transport::{is_scoped_building_statistics, McpConnection, MAX_RESPONSE_BYTES};
 
@@ -287,6 +287,35 @@ impl Conversation {
             context_path: None,
             aggregate_intent: false,
             own_address_aggregate_intent: false,
+        }
+    }
+
+    fn record_exchange(&mut self, question: &str, answer: &str, options: &OpenAiAssistantOptions) {
+        // The request is already bounded by reply_with_address.
+        self.messages
+            .push(json!({ "role": "user", "content": question }));
+        self.messages
+            .push(json!({ "role": "assistant", "content": answer }));
+        let limit = (options.open_ai_assistant_history_turns.clamp(0, 8) as usize) * 2;
+        self.messages
+            .drain(..self.messages.len().saturating_sub(limit));
+        if limit == 0 {
+            self.clear_structured_state();
+        }
+    }
+
+    fn clarification_reply(
+        &mut self,
+        turn: &TurnContext<'_>,
+        (text, choices): (String, AssistantAddressChoices),
+    ) -> AssistantAddressReply {
+        self.record_exchange(&turn.request.question, &text, turn.options);
+        AssistantAddressReply {
+            text,
+            address: None,
+            group: None,
+            choices: (!choices.options.is_empty()).then_some(choices),
+            clear_previous_actions: true,
         }
     }
 
@@ -807,6 +836,26 @@ impl PowerMcpAssistantClient {
         let access = mcp.call("get_access", &json!({}), deadline).await?;
         verify_access(&access, telegram_user_id, is_admin)?;
 
+        let max_calls = options.open_ai_assistant_max_tool_calls.clamp(1, 20) as usize;
+        let group_budget =
+            if tools.contains_key("list_sources") && tools.contains_key("get_schedule") {
+                max_calls
+            } else {
+                0
+            };
+        // A bare number without a previously selected source cannot identify one region.
+        // Don't let the model guess one (or offer a subscription) before clarification.
+        if flags.new_group_choice
+            && session
+                .selected_source
+                .as_ref()
+                .and_then(|s| s.source_id.as_ref())
+                .is_none()
+        {
+            let choices = verified_region_choices(mcp, session, deadline, group_budget).await?;
+            return Ok(session.clarification_reply(turn, choices));
+        }
+
         let mut resolved_contact_source: Option<String> = None;
         if !flags.technical_request
             && !flags.aggregate_request
@@ -814,13 +863,43 @@ impl PowerMcpAssistantClient {
                 || flags.explicit_contact_location)
             && tools.contains_key("resolve_location")
         {
-            let loc = mcp
+            let mut loc = mcp
                 .call(
                     "resolve_location",
-                    &json!({ "query": truncate_chars(question, 200), "limit": 5 }),
+                    &json!({ "query": truncate_chars(question, 200), "limit": 6 }),
                     deadline,
                 )
                 .await?;
+            // The all-source street catalogue can exceed the MCP read limit.
+            // Retry only a bare settlement, scoped to the supported oblasts. Kyiv city
+            // is a configured source name resolved before scanning street catalogues.
+            if !flags.contact_request
+                && max_calls > 1
+                && !question.to_lowercase().contains("обл")
+                && loc
+                    .pointer("/structuredContent/lookup_status")
+                    .and_then(Value::as_str)
+                    == Some("unavailable")
+                && loc
+                    .pointer("/structuredContent/reason")
+                    .and_then(Value::as_str)
+                    == Some("read_limit")
+            {
+                let scoped = format!("{question} Київська область Дніпропетровська область Одеська область Донецька область Миколаївська область");
+                loc = mcp
+                    .call(
+                        "resolve_location",
+                        &json!({ "query": scoped, "limit": 6 }),
+                        deadline,
+                    )
+                    .await?;
+            }
+            // Keep the initial lookup: the model may never call resolve_location again.
+            if !flags.contact_request && turn.request.chosen_address.is_none() {
+                if let Some(choices) = build_location_choices(session, &loc, question) {
+                    return Ok(session.clarification_reply(turn, choices));
+                }
+            }
             if remember_resolved_location(session, &loc) && flags.explicit_contact_location {
                 resolved_contact_source = session
                     .selected_source
@@ -1053,7 +1132,6 @@ impl PowerMcpAssistantClient {
         }
 
         let max_rounds = options.open_ai_assistant_max_tool_rounds.clamp(1, 8) as usize;
-        let max_calls = options.open_ai_assistant_max_tool_calls.clamp(1, 20) as usize;
         let mut total_calls: usize = 0;
         let tool_defs: Vec<Value> = tools.values().cloned().collect();
 
@@ -1106,6 +1184,15 @@ impl PowerMcpAssistantClient {
                 }
 
                 if flags.new_group_choice {
+                    if !group
+                        .as_ref()
+                        .is_some_and(|g| evidence_helpers::is_explicit_group_request(question, g))
+                    {
+                        let remaining = group_budget.saturating_sub(total_calls);
+                        let choices =
+                            verified_region_choices(mcp, session, deadline, remaining).await?;
+                        return Ok(session.clarification_reply(turn, choices));
+                    }
                     address_suggestions = None;
                 }
 
@@ -1117,32 +1204,17 @@ impl PowerMcpAssistantClient {
                     && !AssistantRequestedDay::is_comparison_or_period_request(question)
                 {
                     if let Some(requested_day) = session.requested_day {
-                        let explicit_group = flags.new_group_choice
-                            && group.as_ref().is_some_and(|g| {
-                                evidence_helpers::is_explicit_group_request(question, g)
-                            });
-                        if flags.new_group_choice && !explicit_group {
-                            answer = "Не вдалося підтвердити графік цієї черги. Уточніть регіон, щоб я перевірив саме потрібний графік.".to_owned();
-                            address_suggestions = build_region_choices(question);
-                        } else if address_choice_required
-                            && address.is_none()
-                            && !flags.new_group_choice
-                        {
+                        if address_choice_required && address.is_none() && !flags.new_group_choice {
                             answer = "Уточніть номер будинку або оберіть потрібну адресу, щоб я перевірив її графік.".to_owned();
-                        } else if let Some(verified) = (!flags.new_group_choice || explicit_group)
-                            .then(|| {
-                                try_verified_schedule_reply(
-                                    &schedule_evidence,
-                                    address.as_ref().or(requested_address.as_ref()),
-                                    group.as_ref(),
-                                    !session.address_origin || explicit_group,
-                                    explicit_group,
-                                    requested_day,
-                                    now,
-                                )
-                            })
-                            .flatten()
-                        {
+                        } else if let Some(verified) = try_verified_schedule_reply(
+                            &schedule_evidence,
+                            address.as_ref().or(requested_address.as_ref()),
+                            group.as_ref(),
+                            !session.address_origin || flags.new_group_choice,
+                            flags.new_group_choice,
+                            requested_day,
+                            now,
+                        ) {
                             answer = verified;
                         } else if session.owned_subscription_id.is_some() && !flags.new_group_choice
                         {
@@ -1161,16 +1233,12 @@ impl PowerMcpAssistantClient {
                     && address_suggestions.is_none()
                     && session.requested_day.map(|d| d.date) == Some(flags.today_date)
                 {
-                    let explicit_group = flags.new_group_choice
-                        && group.as_ref().is_some_and(|g| {
-                            evidence_helpers::is_explicit_group_request(question, g)
-                        });
                     if let Some(power_answer) = try_verified_power_status_reply(
                         &schedule_evidence,
                         address.as_ref().or(requested_address.as_ref()),
                         group.as_ref(),
-                        !session.address_origin || explicit_group,
-                        explicit_group,
+                        !session.address_origin || flags.new_group_choice,
+                        flags.new_group_choice,
                         now,
                     ) {
                         answer = power_answer;
@@ -1179,9 +1247,6 @@ impl PowerMcpAssistantClient {
                         || session.owned_subscription_id.is_some()
                     {
                         answer = "Зараз не вдалося підтвердити стан відключення для цієї адреси або черги. Фактична наявність світла невідома. Спробуйте перевірити ще раз пізніше.".to_owned();
-                    } else if flags.new_group_choice {
-                        answer = "Уточніть область або місто для цієї черги, щоб я перевірив потрібний графік. Фактична наявність світла поки невідома.".to_owned();
-                        address_suggestions = build_region_choices(question);
                     } else {
                         answer = "Напишіть населений пункт, вулицю й номер будинку або область і номер черги. Без перевірки цих даних не можу підтвердити стан відключення чи наявність світла.".to_owned();
                     }
@@ -1201,12 +1266,6 @@ impl PowerMcpAssistantClient {
                 let final_answer = truncate_chars(&formatted, 3400).to_owned();
 
                 if flags.new_group_choice {
-                    if let Some(ref g) = group {
-                        if !evidence_helpers::is_explicit_group_request(question, g) {
-                            group = None;
-                            session.selected_group = None;
-                        }
-                    }
                     address = None;
                     session.active_address = None;
                     session.address_candidates.clear();
@@ -1235,23 +1294,7 @@ impl PowerMcpAssistantClient {
                     session.pending_group = None;
                 }
 
-                session.messages.push(json!({
-                    "role": "user",
-                    "content": truncate_chars(question, max_input)
-                }));
-                session.messages.push(json!({
-                    "role": "assistant",
-                    "content": final_answer
-                }));
-                let max_history =
-                    (options.open_ai_assistant_history_turns.clamp(0, 8) as usize) * 2;
-                if session.messages.len() > max_history {
-                    let excess = session.messages.len() - max_history;
-                    session.messages.drain(0..excess);
-                }
-                if max_history == 0 {
-                    session.clear_structured_state();
-                }
+                session.record_exchange(question, &final_answer, options);
 
                 tracing::info!(
                     role = if is_admin { "admin" } else { "user" },
@@ -1641,9 +1684,12 @@ impl PowerMcpAssistantClient {
                 }
 
                 remember_source_catalogue(session, name, &result);
-                if name == "resolve_location" && !awaiting_address_choice && !choice_already_confirmed
+                if name == "resolve_location"
+                    && !awaiting_address_choice
+                    && !choice_already_confirmed
                 {
-                    if let Some(location_choices) = build_location_choices(session, &result, question)
+                    if let Some(location_choices) =
+                        build_location_choices(session, &result, question)
                     {
                         address_suggestions = Some(location_choices);
                     }
@@ -2027,6 +2073,7 @@ fn prepare_session_intents(session: &mut Conversation, turn: &TurnContext<'_>) -
     let new_group_choice = !aggregate_request && is_new_group_choice(question);
     if new_group_choice {
         session.pending_group = AssistantRequestedDay::read_group_choice(question);
+        session.address_origin = false;
         session.pending_address_query = None;
         session.owned_subscription_id = None;
         if session.requested_day.is_none() {
@@ -2216,6 +2263,62 @@ fn should_retry_transient_read(tool: &str, result: &Value) -> bool {
                 && items[0].get("text").and_then(Value::as_str)
                     == Some("MCP query capacity reached; retry shortly")
         })
+}
+
+/// Only enabled sources with a real day-by-group schedule qualify for a button.
+/// Keep partial results if a provider fails, never fall back to unverified regions.
+async fn verified_region_choices(
+    mcp: &mut McpConnection,
+    session: &mut Conversation,
+    deadline: &CancellationToken,
+    budget: usize,
+) -> Result<(String, AssistantAddressChoices), AssistantError> {
+    let requested = session
+        .pending_group
+        .as_deref()
+        .ok_or(AssistantError::Protocol)?;
+    let upper = requested.to_ascii_uppercase();
+    let group = upper.strip_prefix("GPV").unwrap_or(&upper);
+    session.selected_source = None;
+    session.selected_group = None;
+    let mut regions = Vec::new();
+    if budget > 1 && group.len() <= 40 {
+        let check = async {
+            let listed = mcp.call("list_sources", &json!({}), deadline).await?;
+            let Some(data) = try_tool_data(&listed) else {
+                return Ok(());
+            };
+            let Some(sources) = data.get("sources").and_then(Value::as_array) else {
+                return Ok(());
+            };
+            let enabled = REGION_CHOICES.into_iter().filter(|(id, _)| {
+                sources.iter().any(|src| {
+                    src.get("id").and_then(Value::as_str) == Some(*id)
+                        && src.get("enabled").and_then(Value::as_bool) == Some(true)
+                        && src.get("has_data").and_then(Value::as_bool) != Some(false)
+                })
+            });
+            for (id, label) in enabled.take(budget - 1) {
+                // Without group, get_schedule omits non-standard keys such as 9.1
+                // from days[].groups in regions with many queues.
+                let args = json!({ "source_id": id, "group": group });
+                match mcp.call("get_schedule", &args, deadline).await {
+                    Ok(result) if has_published_group(&args, &result) => regions.push(label),
+                    Err(e @ (AssistantError::Cancelled | AssistantError::McpAccessDenied)) => {
+                        return Err(e);
+                    }
+                    _ => {}
+                }
+            }
+            Ok(())
+        };
+        if let Ok(Err(e @ (AssistantError::Cancelled | AssistantError::McpAccessDenied))) =
+            tokio::time::timeout(Duration::from_secs(8), check).await
+        {
+            return Err(e);
+        }
+    }
+    Ok(region_choices_for(group, &regions))
 }
 
 async fn warm_catalog_street_if_needed(
