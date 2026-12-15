@@ -325,7 +325,7 @@ impl ChangeFeedRunner {
                         rate_limit_retry_secs = Some(retry_after_secs.unwrap_or(60).max(30));
                     }
                 }
-                if job.attempt <= 1 || job.attempt % 10 == 0 {
+                if job.attempt <= 1 {
                     warn!(
                         kind = %kind,
                         version = job.version,
@@ -338,6 +338,13 @@ impl ChangeFeedRunner {
             }
         };
 
+        // One warning per continuously failing version, including Ok(false).
+        // Never log address IDs, owners, or the raw upstream response.
+        if done && job.attempt > 11 {
+            info!(kind = %kind, attempt = job.attempt, "Deferred change processed");
+        } else if !done && job.attempt == 11 {
+            warn!(kind = %kind, attempt = job.attempt, "Change pending after ten retries");
+        }
         if done {
             data_api_store
                 .finish_change(&self.db_path, &self.scope, kind, &job, None)

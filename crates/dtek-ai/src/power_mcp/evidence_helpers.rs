@@ -101,7 +101,7 @@ pub(crate) fn try_build_address_lookup_reply(result: &Value) -> Option<String> {
     }
 }
 
-pub(crate) fn read_address_candidate(data: &Value) -> Option<AssistantAddressCandidate> {
+pub(super) fn read_street(data: &Value) -> Option<(String, String, String)> {
     let obj = data.as_object()?;
     let field = |name: &str, max: usize, allow_empty: bool| -> Option<String> {
         let s = obj.get(name)?.as_str()?;
@@ -114,12 +114,71 @@ pub(crate) fn read_address_candidate(data: &Value) -> Option<AssistantAddressCan
     let source_id = field("source_id", 64, false)?;
     let settlement = field("settlement", 512, true)?;
     let street = field("street", 512, !settlement.trim().is_empty())?;
-    let building = field("building", 512, false)?;
+    Some((source_id, settlement, street))
+}
+
+pub(crate) fn read_address_candidate(data: &Value) -> Option<AssistantAddressCandidate> {
+    let (source_id, settlement, street) = read_street(data)?;
+    let building = data
+        .get("building")?
+        .as_str()
+        .filter(|s| !s.trim().is_empty() && s.chars().count() <= 512 && !has_control_chars(s))?
+        .to_owned();
     Some(AssistantAddressCandidate {
         source_id,
         settlement,
         street,
         building,
+    })
+}
+
+pub fn mentions_building(question: &str, building: &str) -> bool {
+    static BUILDING: std::sync::LazyLock<Option<regex::Regex>> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\b[0-9]+(?:\s*\p{L}\b)?(?:\s*[-/]\s*(?:к\.\s*\d+|[0-9\p{L}]+))*(?:\s*(?:корп(?:ус)?|к)\.?\s*\d+)?\b").ok()
+    });
+    let normalize = |s: &str| {
+        let compact: String = s
+            .to_lowercase()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .map(|c| match c {
+                'a' => 'а',
+                'b' => 'в',
+                'c' => 'с',
+                'e' => 'е',
+                'i' => 'і',
+                'k' => 'к',
+                'm' => 'м',
+                'o' => 'о',
+                'p' => 'р',
+                't' => 'т',
+                'x' => 'х',
+                '-' => '/',
+                other => other,
+            })
+            .collect();
+        let compact = compact
+            .replace("корпус", "к")
+            .replace("корп", "к")
+            .replace("к.", "к");
+        // Keep numeric separators significant, e.g. 15/1 is a different house from 151.
+        if let Some((num, suffix)) = compact.split_once('/') {
+            if suffix.starts_with(char::is_alphabetic) {
+                return format!("{num}{suffix}");
+            }
+        }
+        compact
+    };
+    // Prefer the final house in an address over e.g. the 8 in "вул. 8 Березня".
+    let parsed = super::address_lookup::freeform_query(question);
+    if let Some(number) = super::address_query::split_house(parsed.as_deref().unwrap_or(question)).1
+    {
+        return normalize(number) == normalize(building);
+    }
+    let expected = normalize(building);
+    BUILDING.as_ref().is_some_and(|re| {
+        re.find_iter(question)
+            .any(|m| normalize(m.as_str()) == expected)
     })
 }
 
@@ -131,9 +190,19 @@ pub(crate) fn remember_address_candidates(
 ) -> Option<AssistantAddressCandidate> {
     session.address_candidates.clear();
     let data = try_tool_data(result)?;
+    if matches!(
+        data.get("lookup_status").and_then(Value::as_str),
+        Some("pending" | "unavailable" | "not_found")
+    ) {
+        return None;
+    }
     if tool == "address_preview" {
         let candidate = read_address_candidate(&data)?;
-        if Some(&candidate) != read_address_candidate(arguments).as_ref() {
+        if Some(&candidate) != read_address_candidate(arguments).as_ref()
+            || !state_address_matches(&data, &candidate)
+            || data.get("ambiguous").and_then(Value::as_bool) == Some(true)
+            || data.get("lookup_status").and_then(Value::as_str) == Some("needs_selection")
+        {
             return None;
         }
         session.address_candidates.push(candidate.clone());
@@ -142,10 +211,24 @@ pub(crate) fn remember_address_candidates(
     let matches = data.get("matches").and_then(Value::as_array)?;
     for m in matches.iter().take(10) {
         if let Some(c) = read_address_candidate(m) {
+            if arguments
+                .get("source_id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| id != c.source_id)
+                || m.get("preview")
+                    .is_some_and(|p| !state_address_matches(p, &c))
+            {
+                session.address_candidates.clear();
+                return None;
+            }
             session.address_candidates.push(c);
         }
     }
     if matches.len() != 1
+        || data["catalog_streets"]
+            .as_array()
+            .is_some_and(|rows| !rows.is_empty())
+        || data.get("lookup_status").and_then(Value::as_str) == Some("needs_selection")
         || session.address_candidates.len() != 1
         || data.get("ambiguous").and_then(Value::as_bool) != Some(false)
         || data.get("has_more").and_then(Value::as_bool) != Some(false)
@@ -183,13 +266,16 @@ pub(crate) fn build_address_suggestions(
         Some(s.trim().to_owned())
     };
 
+    let has_exact = shown
+        .iter()
+        .any(|m| m.get("match_kind").and_then(Value::as_str) == Some("exact_normalized"));
     if shown.len() != session.address_candidates.len()
-        || shown
-            .iter()
-            .any(|m| field_text(m, "match_kind").as_deref() == Some("exact_normalized"))
-        || !shown
-            .iter()
-            .any(|m| field_text(m, "match_kind").as_deref() == Some("suggestion"))
+        || shown.iter().any(|m| {
+            !matches!(
+                m.get("match_kind").and_then(Value::as_str),
+                Some("exact_normalized" | "suggestion")
+            )
+        })
     {
         return None;
     }
@@ -223,7 +309,11 @@ pub(crate) fn build_address_suggestions(
     };
 
     let mut choices: Vec<AssistantAddressChoice> = Vec::with_capacity(shown.len());
-    let mut text = format!("Точного збігу не знайшов. Схожі адреси{common_source}:");
+    let mut text = if has_exact {
+        format!("Уточніть адресу{common_source}.")
+    } else {
+        format!("Точного збігу не знайшов. Схожі адреси{common_source}:")
+    };
     for (i, m) in shown.iter().enumerate() {
         let Some(candidate) = session.address_candidates.get(i) else {
             break;
@@ -254,7 +344,11 @@ pub(crate) fn build_address_suggestions(
     text.push_str(more);
     text.push_str("\n\nНапишіть номер потрібної адреси, і я перевірю її графік.");
 
-    let prompt = if choices.len() == 1 {
+    let prompt = if has_exact {
+        format!(
+            "Оберіть потрібну адресу{common_source}. Перевірте тип вулиці й номер будинку.{more}"
+        )
+    } else if choices.len() == 1 {
         format!(
             "Точного збігу не знайшов. Схожа адреса{common_source} — натисніть її, і я перевірю графік.{more}"
         )
@@ -292,6 +386,15 @@ pub(crate) fn build_location_choices(
     result: &Value,
     question: &str,
 ) -> Option<(String, AssistantAddressChoices)> {
+    build_location_choices_with_sources(session, result, question, |_, _, _| {})
+}
+
+pub(super) fn build_location_choices_with_sources(
+    session: &Conversation,
+    result: &Value,
+    question: &str,
+    mut remember_source: impl FnMut(&str, &str, Option<&str>),
+) -> Option<(String, AssistantAddressChoices)> {
     let data = try_tool_data(result)?;
     if data.get("lookup_status").and_then(Value::as_str) != Some("needs_selection") {
         return None;
@@ -313,8 +416,15 @@ pub(crate) fn build_location_choices(
         if m.get("enabled").and_then(Value::as_bool) == Some(false) {
             continue;
         }
+        let id = text_field(m, "source_id");
         let source = text_field(m, "source_label").or_else(|| {
-            text_field(m, "source_id").and_then(|id| session.source_catalogue.get(&id).cloned())
+            let id = id.as_ref()?;
+            session.source_catalogue.get(id).cloned().or_else(|| {
+                REGION_CHOICES
+                    .iter()
+                    .find(|(key, _)| key == id)
+                    .map(|(_, name)| name.to_string())
+            })
         });
         let settlement = text_field(m, "settlement");
         let label = match (settlement.as_deref(), source.as_deref()) {
@@ -335,6 +445,9 @@ pub(crate) fn build_location_choices(
         } else {
             format!("{question_prefix} ({place})")
         };
+        if let Some(id) = id.as_deref() {
+            remember_source(&follow_up, id, settlement.as_deref());
+        }
         options.push(AssistantAddressChoice {
             address: None,
             label,
@@ -357,12 +470,10 @@ pub(crate) fn build_location_choices(
 /// The catalogue includes retired preset keys. A group needs actual hourly data
 /// in a published day for this exact source, not just an entry in available_groups.
 pub(super) fn has_published_group(arguments: &Value, result: &Value) -> bool {
-    let Some(group) = read_group_candidate(arguments, result) else {
-        return false;
-    };
-    let Some(data) = try_tool_data(result) else {
-        return false;
-    };
+    read_group_candidate(arguments, result).is_some()
+}
+
+fn group_has_hours(data: &Value, group: &str) -> bool {
     if data.pointer("/freshness/is_stale").and_then(Value::as_bool) == Some(true) {
         return false;
     }
@@ -371,7 +482,7 @@ pub(super) fn has_published_group(arguments: &Value, result: &Value) -> bool {
         .is_some_and(|days| {
             days.iter().any(|day| {
                 day.get("groups")
-                    .and_then(|groups| groups.get(&group.group))
+                    .and_then(|groups| groups.get(group))
                     .and_then(|entry| entry.get("hours"))
                     .and_then(Value::as_object)
                     .is_some_and(|hours| !hours.is_empty())
@@ -419,7 +530,10 @@ pub(crate) fn read_group_candidate(
     let source_id = data.get("source_id").and_then(Value::as_str)?;
     let selected = data.get("selected_group").and_then(Value::as_str)?;
     let available = data.get("available_groups").and_then(Value::as_array)?;
-    if data.get("availability").and_then(Value::as_str) == Some("pending") {
+    if matches!(
+        data.get("availability").and_then(Value::as_str),
+        Some("pending" | "unavailable" | "stale" | "not_found")
+    ) {
         return None;
     }
     if source_id != requested_source
@@ -441,7 +555,7 @@ pub(crate) fn read_group_candidate(
     } else {
         format!("GPV{requested_group}")
     };
-    if canonical == selected && published.contains(selected) {
+    if canonical == selected && published.contains(selected) && group_has_hours(&data, selected) {
         Some(AssistantGroupCandidate {
             source_id: source_id.to_owned(),
             group: selected.to_owned(),
@@ -502,7 +616,9 @@ pub(crate) fn is_explicit_group_request(question: &str, group: &AssistantGroupCa
     }
     let escaped = regex::escape(key);
     let token = format!(r"(?<![\p{{L}}\p{{N}}.])(?:GPV)?{escaped}(?![\p{{L}}\p{{N}}]|\.\d)");
-    let pat1 = format!(r"(?i)\b(?:груп(?:а|у|і|и|ою)|черг(?:а|у|і|и|ою)|group)\s*(?:№\s*)?{token}");
+    let pat1 = format!(
+        r"(?i)\b(?:груп(?:а|у|і|и|ою|па|пу|пы|пе)|черг(?:а|у|і|и|ою)|черзі|очеред[ьи]|group)\s*(?:[:№]\s*)?{token}"
+    );
     let pat2 = format!(r"(?i)(?<![\p{{L}}\p{{N}}])GPV{escaped}(?![\p{{L}}\p{{N}}]|\.\d)");
     let pat3 = format!(r"(?i)\A(?:(?:а|тепер)\s+)?{token}[?!.]?\z");
     fancy_regex::Regex::new(&pat1)
@@ -724,6 +840,7 @@ pub(crate) fn try_verified_power_status_reply(
     allow_group: bool,
     explicit_group: bool,
     now: DateTime<Utc>,
+    focus: crate::evidence::PowerQuestion,
 ) -> Option<String> {
     let expected_address = if explicit_group {
         None
@@ -772,9 +889,7 @@ pub(crate) fn try_verified_power_status_reply(
     }
     if let Some(sel) = selected {
         if sel.verified {
-            if let Some(answer) =
-                AssistantReplyEvidence::try_build_power_status_reply(&sel.data, now)
-            {
+            if let Some(answer) = AssistantReplyEvidence::power_reply(&sel.data, now, focus) {
                 return Some(answer);
             }
         }

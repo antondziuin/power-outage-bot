@@ -9,9 +9,9 @@ const UNAVAILABLE_SUMMARY: &str = "дані графіка недоступні"
 const NO_OUTAGES_SUMMARY: &str = "відключень за графіком не очікується";
 
 const CHANGE_KINDS: &[(&str, &str)] = &[
-    ("added", "Нове відключення"),
-    ("removed", "Скасоване відключення"),
-    ("changed", "Змінено тип відключення"),
+    ("added", "+ Нове відключення"),
+    ("removed", "− Скасоване відключення"),
+    ("changed", "↔ Змінено тип відключення"),
 ];
 
 /// The change of one half-hour against the previous schedule: `added`, `removed`,
@@ -157,6 +157,35 @@ pub fn change_legend_html(kinds: &BTreeSet<String>) -> String {
     }
     result.push_str("</div>");
     result
+}
+
+/// Combine adjacent half-hours of the same kind, including the final 24:00 edge.
+pub(crate) fn change_ranges(slots: &[String]) -> String {
+    let clock = |h: usize| format!("{:02}:{:02}", h / 2, (h % 2) * 30);
+    let mut html = String::new();
+    let mut start = 0;
+    while start < slots.len().min(48) {
+        let kind = slots[start].as_str();
+        let mut end = start + 1;
+        while end < slots.len().min(48) && slots[end] == kind {
+            end += 1;
+        }
+        let sign = match kind {
+            "added" => "+",
+            "removed" => "−",
+            "changed" => "↔",
+            _ => "",
+        };
+        if !sign.is_empty() {
+            html.push_str(&format!(
+                r#"<span class="delta-time delta-{kind}">{sign} {}–{}</span>"#,
+                clock(start),
+                clock(end)
+            ));
+        }
+        start = end;
+    }
+    html
 }
 
 /// Stable lowercase SHA-256 fingerprint for image cache keys; empty without changes.

@@ -23,7 +23,9 @@ use crate::outage_text::{
     normalize_outage_info_text, OBSOLETE_GROUP_ERROR_PREFIX, SOURCE_SYNC_ERROR_PREFIX,
     STREET_SWAP_FAILURE_ERROR_PREFIX,
 };
-use crate::parsing::{resolve_history_notification_decision, sanitize_for_telegram_html};
+use crate::parsing::{
+    build_manage_target_payload, resolve_history_notification_decision, sanitize_for_telegram_html,
+};
 use crate::ports::{BotPorts, BotRuntimeConfig, InlineButton, SendLane, SendTextRequest};
 use crate::publication::flow::{
     append_daily_change_history_entry, build_outage_info_change_notification,
@@ -37,12 +39,12 @@ use crate::publication::flow::{
 };
 use crate::publication::publish::{
     append_resolved_schedule_audit, apply_blocked_user_transition, apply_caption_refreshes,
-    deliver_missing_chat_owner_notice, handle_telegram_chat_failure,
-    pause_missing_subscription_chat, publish_all_groups_today_and_tomorrow,
-    publish_today_and_tomorrow, ChatCooldownTracker, PublishContext, PublishDayOptions,
+    deliver_missing_chat_owner_notice, handle_telegram_chat_failure, pause_inaccessible_target,
+    publish_all_groups_today_and_tomorrow, publish_today_and_tomorrow, ChatCooldownTracker,
+    PublishContext, PublishDayOptions,
 };
 use crate::state::{
-    is_missing_telegram_chat_error, StateCommand, StateHandle, SubscriptionSyncPatch,
+    telegram_publication_pause_reason, StateCommand, StateHandle, SubscriptionSyncPatch,
     MISSING_TELEGRAM_CHAT_PAUSE_ERROR,
 };
 
@@ -209,6 +211,7 @@ pub struct SyncBatchReport {
     pub completed: bool,
     pub processed: usize,
     pub failed: usize,
+    pub data_api_rate_limited: bool,
     pub notified: usize,
     pub changed_groups: usize,
     pub changed_schedules: usize,
@@ -269,15 +272,19 @@ pub async fn reconcile_missing_subscription_chats(ctx: &PublishContext<'_>) -> B
     let mut handled = 0;
 
     for sub in snap.subscriptions.values() {
-        if sub.enabled && is_saved_missing_telegram_chat_error(sub.last_sync_error.as_deref()) {
-            pause_missing_subscription_chat(ctx, sub).await?;
-            handled += 1;
+        if sub.enabled {
+            if let Some(reason) = saved_pause_reason(sub.last_sync_error.as_deref()) {
+                pause_inaccessible_target(ctx, sub, reason).await?;
+                handled += 1;
+            }
             continue;
         }
-        if !sub.enabled
-            && sub.last_sync_error.as_deref() == Some(MISSING_TELEGRAM_CHAT_PAUSE_ERROR)
-            && sub.last_owner_notified_sync_error.as_deref()
-                != Some(MISSING_TELEGRAM_CHAT_PAUSE_ERROR)
+        if matches!(
+            sub.last_sync_error.as_deref(),
+            Some(
+                MISSING_TELEGRAM_CHAT_PAUSE_ERROR | crate::state::TELEGRAM_CHAT_RIGHTS_PAUSE_ERROR
+            )
+        ) && sub.last_owner_notified_sync_error != sub.last_sync_error
         {
             deliver_missing_chat_owner_notice(ctx, sub).await?;
             handled += 1;
@@ -290,18 +297,17 @@ pub async fn reconcile_missing_subscription_chats(ctx: &PublishContext<'_>) -> B
 /// Checks whether a legacy saved `last_sync_error` matches `"Telegram publish failed for day <epoch>. <missing chat>"`.
 #[must_use]
 pub fn is_saved_missing_telegram_chat_error(error: Option<&str>) -> bool {
-    const PREFIX: &str = "Telegram publish failed for day ";
-    let Some(raw) = error else {
-        return false;
-    };
-    let Some(rest) = raw.strip_prefix(PREFIX) else {
-        return false;
-    };
-    let Some((epoch_str, desc)) = rest.split_once(". ") else {
-        return false;
-    };
-    epoch_str.parse::<i64>().is_ok_and(|e| e > 0)
-        && is_missing_telegram_chat_error(Some(400), Some(desc))
+    saved_pause_reason(error) == Some(MISSING_TELEGRAM_CHAT_PAUSE_ERROR)
+}
+
+fn saved_pause_reason(error: Option<&str>) -> Option<&'static str> {
+    let rest = error?.strip_prefix("Telegram publish failed for day ")?;
+    let (epoch, desc) = rest.split_once(". ")?;
+    if epoch.parse::<i64>().is_ok_and(|e| e > 0) {
+        telegram_publication_pause_reason(Some(400), Some(desc))
+    } else {
+        None
+    }
 }
 
 /// Synchronizes a selected batch of subscriptions grouped by `(region_id, use_api)` (`HostedService.cs:5874-6665`).
@@ -477,6 +483,7 @@ pub async fn sync_subscription_batch(
                 );
                 report.failed += region_group.len();
                 report.completed = false;
+                report.data_api_rate_limited = true;
                 continue;
             }
             for sub in &mut region_group {
@@ -517,7 +524,7 @@ pub async fn sync_subscription_batch(
         let mut manual_relevant_json_by_group: HashMap<String, String> = HashMap::new();
         let batch_started = std::time::Instant::now();
 
-        for sub in &mut region_group {
+        'recipient: for sub in &mut region_group {
             let _publish_guard = ctx
                 .state
                 .lock_subscription_publish(&sub.subscription_id)
@@ -733,16 +740,16 @@ pub async fn sync_subscription_batch(
                 !prev.trim().is_empty() && !ordinal_ignore_case_eq(prev, &effective_group_key)
             });
 
-            let resolved_outage_info = if manual_group_key.is_some() {
+            let resolved_outage_info = if manual_group_key.is_some() || reference_schedule {
                 None
-            } else if lookup.is_some_and(|l| l.success) && !reference_schedule {
+            } else if lookup.is_some_and(|l| l.success) {
                 normalize_outage_info_text(lookup.and_then(|l| l.outage_info.as_deref()))
             } else {
                 previous_outage_info.clone()
             };
-            let resolved_outage_change_key = if manual_group_key.is_some() {
+            let resolved_outage_change_key = if manual_group_key.is_some() || reference_schedule {
                 None
-            } else if lookup.is_some_and(|l| l.success) && !reference_schedule {
+            } else if lookup.is_some_and(|l| l.success) {
                 build_outage_info_change_key(
                     lookup.and_then(|l| l.outage_sub_type.as_deref()),
                     lookup.and_then(|l| l.outage_end_date.as_deref()),
@@ -872,6 +879,9 @@ pub async fn sync_subscription_batch(
                     previous_group_key: previous_group_key.as_deref(),
                     current_group_key: Some(&effective_group_key),
                     publish_no_outages_today_notice,
+                    fresh_outage_info: lookup
+                        .filter(|l| l.success)
+                        .and(resolved_outage_info.as_deref()),
                 },
             )
             .await?;
@@ -960,9 +970,11 @@ pub async fn sync_subscription_batch(
                 }
             }
 
-            if decision.notify_schedule || notify_legacy_outage_info {
+            let mut notified = decision.notify_schedule && pub_res.main_message_published;
+            if notified {
                 report.notified += 1;
             }
+            let mut notices = Vec::new();
 
             let include_address = active_count_by_chat
                 .get(&sub.channel_chat_id.to_ascii_lowercase())
@@ -990,7 +1002,7 @@ pub async fn sync_subscription_batch(
                     now_utc: ctx.now_utc,
                     tz,
                 });
-                notify_subscription_chat(ctx, sub, &msg, reply_to).await?;
+                notices.push((msg, reply_to));
             }
 
             if notify_legacy_outage_info {
@@ -998,12 +1010,56 @@ pub async fn sync_subscription_batch(
                     .notification_reply_message_id
                     .or_else(|| resolve_preferred_schedule_message_id(sub, &day_epochs));
                 let msg = build_outage_info_change_notification(
-                    &sub.address_label,
+                    &super::public_address_label(sub),
                     include_address,
                     previous_outage_info.as_deref(),
                     resolved_outage_info.as_deref(),
                 );
-                notify_subscription_chat(ctx, sub, &msg, reply_to).await?;
+                notices.push((msg, reply_to));
+            }
+
+            for (msg, reply_to) in notices {
+                match notify_subscription_chat(&publish_ctx, sub, expected_rev, msg, reply_to).await
+                {
+                    Ok(NoticeResult::Sent) => {
+                        if !notified {
+                            report.notified += 1;
+                            notified = true;
+                        }
+                    }
+                    Ok(NoticeResult::Superseded) => continue 'recipient,
+                    Ok(NoticeResult::Failed) => {
+                        report.failed += 1;
+                        continue 'recipient;
+                    }
+                    Err(err) if err.is_cancelled() => return Err(err),
+                    Err(err) => {
+                        tracing::warn!(error_type = err.kind_name(), "Subscription notice failed");
+                        report.failed += 1;
+                        continue 'recipient;
+                    }
+                }
+            }
+
+            if !pub_res.caption_refreshes.is_empty() {
+                let post_patch_target = interactive_sync_target(sub);
+                let active_target = if publish_ctx.is_requested_publication_current(
+                    &sub.subscription_id,
+                    &post_patch_target,
+                    expected_rev,
+                ) {
+                    post_patch_target.as_str()
+                } else {
+                    expected_target.as_str()
+                };
+                let _ = apply_caption_refreshes(
+                    &publish_ctx,
+                    sub,
+                    &pub_res.caption_refreshes,
+                    active_target,
+                    expected_rev,
+                )
+                .await?;
             }
 
             let is_retained_or_ref = lookup.is_some_and(|l| {
@@ -1042,27 +1098,6 @@ pub async fn sync_subscription_batch(
                 clear_subscription_sync_error(ctx, &region_id, sub, &recovery_msg).await?;
             }
 
-            if !pub_res.caption_refreshes.is_empty() {
-                let post_patch_target = interactive_sync_target(sub);
-                let active_target = if publish_ctx.is_requested_publication_current(
-                    &sub.subscription_id,
-                    &post_patch_target,
-                    expected_rev,
-                ) {
-                    post_patch_target.as_str()
-                } else {
-                    expected_target.as_str()
-                };
-                let _ = apply_caption_refreshes(
-                    &publish_ctx,
-                    sub,
-                    &pub_res.caption_refreshes,
-                    active_target,
-                    expected_rev,
-                )
-                .await?;
-            }
-
             if manual_group_key.is_some() || lookup.is_some_and(|l| l.success) {
                 report.confirmed.push(ConfirmedRegularPublication {
                     subscription_id: sub.subscription_id.clone(),
@@ -1084,7 +1119,7 @@ pub async fn sync_subscription_batch(
     Ok(report)
 }
 
-fn is_data_api_rate_limited_error(err: &crate::error::BotLogicError) -> bool {
+pub(super) fn is_data_api_rate_limited_error(err: &crate::error::BotLogicError) -> bool {
     matches!(
         err,
         crate::error::BotLogicError::DataApi {
@@ -1310,33 +1345,67 @@ async fn fetch_routed_region_snapshot(
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum NoticeResult {
+    Sent,
+    Superseded,
+    Failed,
+}
+
 async fn notify_subscription_chat(
     ctx: &PublishContext<'_>,
     sub: &ChannelSubscriptionState,
-    message: &str,
+    expected_revision: i64,
+    message: String,
     reply_to_message_id: Option<i32>,
-) -> BotResult<()> {
+) -> BotResult<NoticeResult> {
+    let expected = publication_snapshot_fingerprint(sub);
+    let label = super::public_address_label(sub);
+    // The actor can still be applying this sync's own group change. Accept the
+    // known pre/post-patch fingerprints, but never a different recipient or label.
+    let can_send = || {
+        ctx.is_publication_snapshot_current(&sub.subscription_id, &expected, expected_revision)
+            && ctx
+                .state
+                .latest_subscription_for_publish(&sub.subscription_id)
+                .is_some_and(|current| super::public_address_label(&current) == label)
+    };
     let quiet = ctx.state.is_quiet_chat(&sub.channel_chat_id, ctx.now_utc);
+    let started = std::time::Instant::now();
     let res = ctx
         .ports
         .telegram
-        .send_text(
+        .send_publication_text(
             &ctx.config.bot.bot_token,
             SendTextRequest {
                 chat_id: sub.channel_chat_id.clone(),
-                text: message.to_string(),
+                text: message,
                 lane: ctx.lane,
                 remove_reply_keyboard: false,
                 reply_to_message_id,
                 message_thread_id: sub.message_thread_id,
                 disable_notification: quiet,
             },
+            &can_send,
         )
         .await?;
-    if !res.success {
-        let _ = handle_telegram_chat_failure(ctx, sub, &res).await?;
+    let finished = ctx.now_utc + Duration::from_std(started.elapsed()).unwrap_or_default();
+    if res.success && res.message_id.is_some_and(|id| id > 0) {
+        if let Some(hook) = ctx.regional_quota {
+            hook.record_accepted_send(&sub.channel_chat_id, finished);
+        }
+        return Ok(NoticeResult::Sent);
     }
-    Ok(())
+    if res.status_code == Some(409) && res.error_text.as_deref() == Some("publication_superseded") {
+        return Ok(NoticeResult::Superseded);
+    }
+    if is_rate_limited(&res) {
+        ctx.cooldowns
+            .start_cooldown(&sub.channel_chat_id, &res, finished, None);
+    } else {
+        handle_telegram_chat_failure(ctx, sub, &res).await?;
+    }
+    Ok(NoticeResult::Failed)
 }
 
 // ── Error & SourceSync Bookkeeping (`SourceSync.cs` + `HostedService.cs:7872-8218`) ──
@@ -1577,17 +1646,17 @@ async fn notify_obsolete_group_only_subscription(
         let owner_chat = sub.owner_user_id.to_string();
         let region_name = ctx.config.region_display_name(region_id);
         let text = format!(
-            "⚠️ Оператор оновив графік і схему черг у регіоні {}: {} більше не існує.\n\nПідписка: {} ({})\nОберіть нову чергу через кнопку нижче або команду /setgroup.",
+            "⚠️ {} • {} більше не існує.\n{} ({})\nОберіть нову групу, щоб знову отримувати графік.",
             sanitize_for_telegram_html(&region_name),
             sanitize_for_telegram_html(&old_label),
             sanitize_for_telegram_html(&sub.address_label),
             sanitize_for_telegram_html(&sub.channel_display_name),
         );
-        let group_cb = format!("manage:group_change:{}|0", sub.subscription_id);
-        let rows = vec![
-            vec![InlineButton::callback("⚙️ Обрати нову групу", group_cb)],
-            vec![InlineButton::callback("📋 Мої адреси", "manage:list:0")],
-        ];
+        let target = build_manage_target_payload(&sub.subscription_id, 0);
+        let rows = vec![vec![InlineButton::callback(
+            "🔢 Обрати нову групу",
+            format!("manage:group_change:{target}"),
+        )]];
         let res = ctx
             .ports
             .telegram
@@ -2239,4 +2308,85 @@ async fn notify_admins_about_street_swap_failure(
             .await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod notice_tests {
+    use super::*;
+    use crate::publication::publish::RegionalQuotaHook;
+    use crate::state::BotRuntimeState;
+    use crate::test_doubles::MockBotHarness;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountAcks(AtomicUsize);
+
+    impl RegionalQuotaHook for CountAcks {
+        fn is_at_minute_limit(&self, _: &str, _: DateTime<Utc>) -> bool {
+            false
+        }
+
+        fn record_accepted_send(&self, _: &str, _: DateTime<Utc>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[tokio::test]
+    async fn standalone_notice_guards_visibility_and_only_counts_acknowledged_sends(
+    ) -> BotResult<()> {
+        let harness = MockBotHarness::new();
+        let ports = harness.ports();
+        let mut cfg = BotRuntimeConfig::default();
+        cfg.bot.enabled = true;
+        let (mut runtime, state) = BotRuntimeState::new();
+        let sub = ChannelSubscriptionState {
+            subscription_id: "sub".into(),
+            owner_user_id: 42,
+            enabled: true,
+            channel_chat_id: "-10042".into(),
+            address_label: "Original".into(),
+            ..Default::default()
+        };
+        runtime
+            .persistent
+            .subscriptions
+            .insert("sub".into(), sub.clone());
+        runtime.publish_snapshot();
+        let cooldowns = ChatCooldownTracker::new();
+        let acks = CountAcks(AtomicUsize::new(0));
+        let revision = state.data_api_user_revision(sub.owner_user_id);
+        let ctx = PublishContext::new(
+            &ports,
+            &state,
+            &cfg,
+            &cooldowns,
+            SendLane::Background,
+            Utc::now(),
+        )
+        .with_regional_quota(&acks);
+        let send = || notify_subscription_chat(&ctx, &sub, revision, "notice".into(), None);
+        assert_eq!(send().await?, NoticeResult::Sent);
+        let mut changed = sub.clone();
+        changed.address_label = "New".into();
+        runtime
+            .persistent
+            .subscriptions
+            .insert("sub".into(), changed);
+        runtime.publish_snapshot();
+        assert_eq!(send().await?, NoticeResult::Superseded);
+        assert_eq!(harness.telegram.recorded_calls().len(), 1);
+
+        runtime
+            .persistent
+            .subscriptions
+            .insert("sub".into(), sub.clone());
+        runtime.publish_snapshot();
+        harness
+            .telegram
+            .fail_chats_not_found
+            .lock()
+            .push(sub.channel_chat_id.clone());
+        assert_eq!(send().await?, NoticeResult::Failed);
+        assert_eq!(acks.0.load(Ordering::Relaxed), 1);
+        Ok(())
+    }
 }

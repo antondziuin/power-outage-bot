@@ -192,6 +192,27 @@ fn make_kyiv_api_row(
     }
 }
 
+#[test]
+fn pending_address_metadata_does_not_fail_the_region_or_cancel_an_emergency() {
+    let mut row = make_kyiv_api_row(17, "GPV3.2", true, false);
+    row.telegram_compat = None;
+    let check = |row: &DtekDataApiSubscription| {
+        for lookup in [
+            crate::data_api::to_legacy_lookup(row, None, None, 0, false, test_now()),
+            crate::publication::data_api_subscription_to_lookup(row, None, None, 0, false),
+        ] {
+            assert!(!lookup.success && lookup.is_deferred(), "{lookup:?}");
+            assert!(lookup.outage_info.is_none());
+        }
+    };
+    check(&row);
+    let state = row.state.as_mut().unwrap();
+    state["schedule_applicable"] = json!(false);
+    state["schedule_status"] = json!({"reason":"emergency_without_hourly_schedule"});
+    state["outage"] = json!({"reported":true,"kind":"emergency"});
+    check(&row);
+}
+
 fn make_24h_hours(outage_hour: Option<u32>) -> serde_json::Value {
     let mut map = serde_json::Map::new();
     for h in 1..=24 {
@@ -816,6 +837,37 @@ async fn bootstrap_creates_submits_persists_and_guards_remote_mismatch() -> Test
 // ── 3. Readiness Parity Matrix, Adapter, New Pub Activation & Loop Tick ──────
 
 #[test]
+fn readiness_checks_only_the_published_regional_groups() {
+    let now = test_now();
+    let routing = DataApiRoutingState {
+        bot_id: TEST_BOT_ID,
+        checkpoint: Some(registered_checkpoint(
+            TEST_BOT_ID,
+            now - ChronoDuration::hours(2),
+        )),
+        ..Default::default()
+    };
+    let mut sub = make_kyiv_personal_sub("region", 42, now - ChronoDuration::hours(3));
+    sub.is_all_groups_subscription = true;
+    sub.post_appearance_settings = Some(dtek_core::models::PostAppearanceSettings {
+        selected_group_keys: vec!["GPV3.2".into()],
+        ..Default::default()
+    });
+    let mut region = make_region_schedule("dtek-kyiv", "GPV3.2", Some(17), false);
+    populate_matching_today_day_message(&mut sub, &region, "GPV3.2");
+    let today = test_today_epoch().to_string();
+    region.fact["data"][&today]["GPV1.1"] = make_24h_hours(Some(15));
+    region.preset["sch_names"]["GPV1.1"] = json!("Група 1.1");
+    let check = |region: &DtekDataApiRegionSchedule| {
+        evaluate_publication_readiness(&sub, region, None, &test_config(), &routing, None, now)
+    };
+    let result = check(&region);
+    assert!(result.ready, "{}", result.reason);
+    region.fact["data"][&today]["GPV3.2"] = make_24h_hours(Some(19));
+    assert!(!check(&region).ready);
+}
+
+#[test]
 fn readiness_parity_matrix_covers_all_reason_codes() {
     let cfg = test_config();
     let now = test_now();
@@ -1200,6 +1252,53 @@ fn readiness_parity_matrix_covers_all_reason_codes() {
     );
     assert!(!no_outage_res.ready);
     assert_eq!(no_outage_res.reason, "no_outages_notice_pending");
+}
+
+#[test]
+fn reference_marker_is_personal_and_survives_provider_group_names() -> TestResult {
+    let region = make_region_schedule("dtek-kyiv", "GPV3.2", None, false);
+    let row = make_kyiv_api_row(10, "GPV3.2", true, true);
+    let requests = [DtekAddressLookupRequest {
+        subscription_key: "S1".into(),
+        city: row.settlement.clone(),
+        street: row.street.clone(),
+        house: row.building.clone(),
+    }];
+    let snapshot = to_legacy_region_snapshot(
+        "kyiv",
+        &region,
+        &requests,
+        &HashMap::from([("S1".to_string(), row)]),
+        &RegionSnapshotHints {
+            include_reference_schedules: true,
+            ..Default::default()
+        },
+        test_now(),
+    );
+    let root: serde_json::Value = serde_json::from_str(&snapshot.schedule_json)?;
+    let source: serde_json::Value = serde_json::from_str(
+        snapshot
+            .source_schedule_json
+            .as_deref()
+            .ok_or("missing source schedule")?,
+    )?;
+    assert_eq!(root["referenceOnly"], true);
+    assert!(source.get("referenceOnly").is_none());
+    let caption = ScheduleCaptionBuilder::build(
+        &root,
+        "GPV3.2",
+        test_today_epoch(),
+        None,
+        "",
+        None,
+        None,
+        KYIV_TZ,
+        None,
+    );
+    assert!(caption.reference_only);
+    assert!(caption.caption.contains("Довідковий графік"));
+    assert!(!caption.confirms_no_outages());
+    Ok(())
 }
 
 #[test]
@@ -2169,6 +2268,277 @@ async fn reference_schedule_fallback_notice_requires_24h_unconfirmed_and_dedupli
 
 // ── 7. Shared Address Manage UI & API/MQTT Cabinet Tests ─────────────────────
 
+fn shared_button<'a>(buttons: &'a [Vec<InlineButton>], callback: &str) -> Option<&'a str> {
+    buttons.iter().flatten().find_map(|button| match button {
+        InlineButton::Callback { text, data } if data == callback => Some(text.as_str()),
+        _ => None,
+    })
+}
+
+#[test]
+fn shared_manage_list_returns_to_setup_and_schedules_and_keeps_address_page() {
+    use super::build_shared_manage_list_view;
+
+    let mut user = DtekDataApiUser {
+        enabled: true,
+        address_limit: 7,
+        ..Default::default()
+    };
+    let (text, empty) = build_shared_manage_list_view(&user, &[], 0, None);
+    assert!(text.contains("Нова адреса"));
+    assert_eq!(
+        shared_button(&empty, "manage:add:0"),
+        Some("➕ Нова адреса")
+    );
+    assert!(shared_button(&empty, "manage:new:0").is_some());
+    assert!(shared_button(&empty, "shared:legacy:0").is_none());
+    user.address_count = 7;
+    let addresses = (1..=7)
+        .map(|id| {
+            let mut row = make_kyiv_api_row(id, "GPV3.2", true, false);
+            row.building = id.to_string();
+            row
+        })
+        .collect::<Vec<_>>();
+    let (text, buttons) = build_shared_manage_list_view(&user, &addresses, 90, None);
+    assert!(text.contains("Збережені адреси") && text.contains("7 з 7"));
+    assert!(text.contains("додати чат") && text.contains("Ліміт"));
+    let last_address = shared_button(&buttons, "shared:open:7|1").unwrap_or_default();
+    assert!(last_address.contains("Хрещатик") && last_address.ends_with('7'));
+    assert!(shared_button(&buttons, "shared:list:0").is_some());
+    assert!(shared_button(&buttons, "shared:refresh:1").is_some());
+    assert_eq!(
+        shared_button(&buttons, "manage:schedules:0"),
+        Some(crate::parsing::MAIN_MENU_SCHEDULES_BUTTON)
+    );
+    assert!(shared_button(&buttons, "shared:legacy:0").is_none());
+}
+
+#[test]
+fn shared_manage_card_separates_chat_from_global_controls_without_losing_pages() {
+    use super::build_shared_manage_card_view;
+
+    let mut row = make_kyiv_api_row(10, "GPV3.2", true, false);
+    let (text, empty) = build_shared_manage_card_view(&row, &[], 3, 0, None);
+    assert!(text.contains("Додати чат або канал"));
+    assert_eq!(
+        shared_button(&empty, "shared:bind:10|3"),
+        Some("➕ Додати чат або канал")
+    );
+
+    let mut chats = (1..=7)
+        .map(|id| make_kyiv_personal_sub(&format!("S{id}"), 4242, test_now()))
+        .collect::<Vec<_>>();
+    chats[6].channel_chat_id = "-100456".into();
+    chats[6].channel_display_name = "Будинок".into();
+    chats[6].message_thread_id = Some(33);
+    chats[6].message_thread_name = Some("Новини".into());
+    chats[6].enabled = false;
+    let (text, buttons) = build_shared_manage_card_view(&row, &chats, 3, 8, None);
+    assert!(text.contains("лише його") && text.contains("у всіх чатах"));
+    assert!(text.contains("6 із 7") && text.contains("Сторінка 2 із 2"));
+    let callback = format!(
+        "manage:open:{}",
+        crate::parsing::build_manage_target_payload("S7", 3)
+    );
+    let label = shared_button(&buttons, &callback).unwrap_or_default();
+    assert!(label.contains("⏸") && label.contains("Будинок") && label.contains("Новини"));
+    for data in [
+        "shared:list:3",
+        "shared:open:10|3|0",
+        "shared:pause:10|3|1",
+        "shared:delete:10|3|1",
+        "shared:bind:10|3",
+    ] {
+        assert!(shared_button(&buttons, data).is_some(), "{data}");
+    }
+    row.enabled = false;
+    let (text, buttons) = build_shared_manage_card_view(&row, &chats, 3, 1, None);
+    assert!(text.contains("на паузі в усіх чатах"));
+    assert!(shared_button(&buttons, "shared:resume:10|3|1").is_some());
+    assert!(shared_button(&buttons, "shared:pause:10|3|1").is_none());
+}
+
+#[tokio::test]
+async fn shared_manage_card_never_discloses_an_address_outside_the_owner_chat() -> TestResult {
+    let harness = MockBotHarness::new();
+    let (runtime, _handle) = BotRuntimeState::new();
+    let state = Rc::new(RefCell::new(runtime));
+    let ports = harness.ports();
+    let cfg = test_config();
+    let row = make_kyiv_api_row(10, "GPV3.2", true, false);
+    for chat_id in [-100456, 1234] {
+        let request = super::SharedCardRequest {
+            user_id: 4242,
+            chat_id,
+            list_page: 0,
+            binding_page: 0,
+            edit_message_id: None,
+            notice: None,
+        };
+        assert!(!super::render_shared_address_card(&state, &ports, &cfg, &row, &request).await?);
+    }
+    assert!(harness.telegram.recorded_calls().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn saved_address_reuse_requires_current_owner_and_confirmation() -> TestResult {
+    use crate::fsm::manage::{build_address_edit_quota_view, saved_address_reuse_callback};
+
+    let harness = MockBotHarness::new();
+    let ports = harness.ports();
+    let cfg = test_config();
+    let now = Utc::now();
+    let user_id = 4242;
+    let user = DtekDataApiUser {
+        id: user_id,
+        telegram_id: user_id,
+        enabled: true,
+        address_limit: 1,
+        address_count: 1,
+        ..Default::default()
+    };
+    let mut local = make_kyiv_personal_sub("publication-with-long-id", user_id, test_now());
+    local.house = "9".into();
+    local.address_label = "Київ, вул. Хрещатик, 9".into();
+    let row = make_kyiv_api_row(10, "GPV3.2", true, false);
+    let (mut runtime, _handle) = BotRuntimeState::new();
+    runtime.set_bot_user_id(TEST_BOT_ID);
+    runtime.data_api_checkpoint = Some(registered_checkpoint(TEST_BOT_ID, test_now()));
+    runtime
+        .persistent
+        .subscriptions
+        .insert(local.subscription_id.clone(), local.clone());
+    let state = Rc::new(RefCell::new(runtime));
+    let ui = Rc::new(RefCell::new(SharedManageUiState::default()));
+    harness.data_api.users.lock().insert(user_id, user.clone());
+    harness
+        .data_api
+        .subscriptions
+        .lock()
+        .insert(user_id, vec![row.clone()]);
+
+    let has_button = |data: &str| {
+        harness.telegram.recorded_calls().iter().any(|call| {
+            matches!(call,
+                RecordedTelegramCall::EditInlineKeyboard { rows, chat_id, .. }
+                | RecordedTelegramCall::SendInlineKeyboard { rows, chat_id, .. }
+                if *chat_id == user_id && shared_button(rows, data).is_some()
+            )
+        })
+    };
+    let list = saved_address_reuse_callback(&local, None, 3);
+    let select = saved_address_reuse_callback(&local, Some(row.id), 3);
+    let (_, buttons) = build_address_edit_quota_view(&local, &user, 3);
+    assert!(shared_button(&buttons, &list).is_some());
+    assert!(select.starts_with("shared:rs:~") && select.contains("|10|3|") && select.len() <= 64);
+    let input = SharedCallbackInput {
+        chat_id: user_id,
+        user_id,
+        message_id: 101,
+        callback_id: "list",
+        data: Some(&list),
+        now_utc: now,
+    };
+    assert_eq!(
+        handle_shared_callback(&state, &ui, &ports, &cfg, &input).await?,
+        SharedCallbackOutcome::Handled
+    );
+    assert!(has_button(&select));
+    assert!(state.borrow().persistent.setup_sessions.is_empty());
+
+    // A genuine, previously issued button becomes stale when the target changes.
+    let mut previous = local.clone();
+    previous.house = "8".into();
+    let stale = saved_address_reuse_callback(&previous, Some(row.id), 3);
+    assert_ne!(stale, select);
+    for (callback_id, chat_id, data) in [
+        ("stale", user_id, &stale),
+        ("foreign", -100456, &select),
+        ("deleted", user_id, &select),
+    ] {
+        if callback_id == "deleted" {
+            harness
+                .data_api
+                .subscriptions
+                .lock()
+                .insert(user_id, Vec::new());
+        }
+        let request = SharedCallbackInput {
+            callback_id,
+            chat_id,
+            data: Some(data),
+            ..input.clone()
+        };
+        assert_eq!(
+            handle_shared_callback(&state, &ui, &ports, &cfg, &request).await?,
+            SharedCallbackOutcome::Handled
+        );
+        let s = state.borrow();
+        assert!(s.persistent.setup_sessions.is_empty(), "{callback_id}");
+        assert_eq!(
+            json!(s.persistent.subscriptions[&local.subscription_id]),
+            json!(local)
+        );
+        assert!(s.data_api_saved_bindings.is_empty());
+    }
+
+    harness
+        .data_api
+        .subscriptions
+        .lock()
+        .insert(user_id, vec![row.clone()]);
+    let request = SharedCallbackInput {
+        callback_id: "pick",
+        data: Some(&select),
+        ..input
+    };
+    let result = handle_shared_callback(&state, &ui, &ports, &cfg, &request).await?;
+    assert!(
+        matches!(result, SharedCallbackOutcome::BindSessionStarted {
+        subscription_id, needs_line_choice: true, ..
+    } if subscription_id == row.id),
+        "{result:?}"
+    );
+    // Even this one-line address needs a separate confirmation in edit mode.
+    crate::fsm::continue_shared_bind_session(&state, &ports, &cfg, user_id, true).await?;
+    let revision = state.borrow().persistent.setup_sessions[&user_id.to_string()].setup_view_revision;
+    let confirm = format!("setup:group_confirm:ok|r{revision}");
+    assert!(has_button(&confirm));
+    let message_id = {
+        let s = state.borrow();
+        let session = &s.persistent.setup_sessions[&user_id.to_string()];
+        assert_eq!(session.editing_subscription_id, local.subscription_id);
+        assert_eq!(session.binding_shared_address_id, row.id);
+        assert_eq!(session.manage_return_list_page, 3);
+        assert_eq!(
+            json!(s.persistent.subscriptions[&local.subscription_id]),
+            json!(local)
+        );
+        assert!(s.data_api_saved_bindings.is_empty());
+        session
+            .setup_wizard_message_id
+            .ok_or("missing confirmation message")?
+    };
+    crate::fsm::handle_setup_callback(
+        &state, &ports, &cfg, user_id, user_id, message_id, "confirm", &confirm,
+    )
+    .await?;
+    let s = state.borrow();
+    assert!(s.persistent.setup_sessions.is_empty());
+    assert_eq!(s.persistent.subscriptions.len(), 1);
+    let edited = &s.persistent.subscriptions[&local.subscription_id];
+    assert_eq!(edited.channel_chat_id, local.channel_chat_id);
+    assert_eq!(edited.house, row.building);
+    assert_eq!(
+        s.data_api_saved_bindings[&local.subscription_id].user_subscription_id,
+        row.id
+    );
+    assert_eq!(harness.data_api.subscriptions.lock()[&user_id].len(), 1);
+    Ok(())
+}
+
 #[tokio::test]
 async fn shared_manage_cabinet_list_pause_resume_delete_bind_and_legacy() -> TestResult {
     let harness = MockBotHarness::new();
@@ -2278,6 +2648,19 @@ async fn shared_manage_cabinet_list_pause_resume_delete_bind_and_legacy() -> Tes
         )
         .await?
     );
+
+    assert!(harness
+        .telegram
+        .recorded_calls()
+        .iter()
+        .any(|call| matches!(
+            call,
+            RecordedTelegramCall::SendInlineKeyboard { text, rows, .. }
+                if text.contains("Збережені адреси")
+                    && shared_button(rows, "manage:schedules:0")
+                        == Some(crate::parsing::MAIN_MENU_SCHEDULE_BUTTON)
+                    && shared_button(rows, "manage:new:0").is_some()
+        )));
 
     // 3. shared:open:10|0 renders address card with linked local chat
     let open_res = handle_shared_callback(

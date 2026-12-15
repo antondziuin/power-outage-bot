@@ -39,6 +39,35 @@ test('Recommendations never replace a draft implicitly and always retain the sub
   assert.equal(page.api.snapshot().step, 1);
 });
 
+test('A regional wizard only suggests bases offered by the current subscription catalog', async () => {
+  const available = new Set(['standard', 'compact']);
+  const page = guide({ hasPreset: id => available.has(id) });
+  const goal = page.element('Goal');
+  goal.options = ['simple', 'dense', 'overview'].map(value => ({ value }));
+  page.api.refresh();
+  assert.equal(goal.options[0].hidden, true);
+  assert.equal(goal.options[0].disabled, true);
+  assert.equal(goal.value, 'dense');
+  assert.match(page.element('Recommendation').textContent, /Компактний/);
+  await page.click('UseBase');
+  assert.equal(page.calls[0][1], 'compact');
+
+  available.clear();
+  page.api.refresh();
+  assert.equal(page.element('UseBase').disabled, true);
+  assert.equal(goal.disabled, true);
+  assert.equal(page.element('Next').disabled, false);
+  await page.click('UseBase');
+  assert.equal(page.calls.length, 1);
+
+  available.add('minimal');
+  page.api.refresh();
+  assert.equal(goal.disabled, false);
+  assert.equal(goal.options[0].hidden, false);
+  assert.equal(goal.value, 'simple');
+  assert.equal(page.element('UseBase').disabled, false);
+});
+
 test('An inline guide keeps the subscription scope and sends a palette as one batch without changing text', async () => {
   const page = guide({ fixedScope: true });
   page.state.scope = 'region'; page.api.refresh();
@@ -79,14 +108,36 @@ test('An invalid size is reported without blocking the text, and cannot be skipp
   assert.match(page.element('Status').textContent, /12 до 36/);
   page.api.refresh();
   assert.equal(page.element('Size').value, '7', 'A refresh must not overwrite the value being corrected.');
+  page.element('Size').focus = () => { page.element('Size').focused = true; };
+  assert.equal(page.api.validate(), false);
+  assert.equal(page.element('Size').focused, true);
   await page.click('Next');
   assert.equal(page.api.snapshot().step, 2);
   assert.match(page.element('Status').textContent, /12 до 36/);
   page.element('Size').value = '18'; page.element('Size').handlers.input();
   assert.equal(page.calls.at(-1)[1].Size, '18');
+  assert.equal(page.api.validate(), true);
   assert.equal(page.element('Status').textContent, '');
   await page.click('Next');
   assert.equal(page.api.snapshot().step, 3);
+});
+
+test('Correcting an invalid size cannot redo a title undone outside the wizard', () => {
+  const page = guide();
+  page.api.open(2);
+  page.element('Heading').value = 'Змінений заголовок';
+  page.element('Heading').handlers.input();
+  page.element('Size').value = '5';
+  page.element('Size').handlers.input();
+  page.state.heading = 'Заголовок після скасування';
+  page.state.footer = 'Новий підпис';
+  page.api.refresh();
+  assert.equal(page.element('Size').value, '5');
+  assert.equal(page.element('Heading').value, page.state.heading);
+  assert.equal(page.element('Footer').value, page.state.footer);
+  page.element('Size').value = '18';
+  page.element('Size').handlers.input();
+  assert.deepEqual({ ...page.calls.at(-1)[1] }, { Size: '18' });
 });
 
 test('Text the editor rejects stays in the field with the reason shown', async () => {

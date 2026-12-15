@@ -55,7 +55,7 @@
             + '<div id="propertyTextRow" class="property-section" hidden><label for="propertyText">Текст напису</label><textarea id="propertyText" rows="2" maxlength="2000" spellcheck="false" aria-describedby="propertyTextError"></textarea>' + errorMarkup('propertyText') + '</div><div id="propertyTextFragments" class="property-section" hidden></div>'
             + '<fieldset class="property-section"><legend>Текст</legend><div class="property-font"><div class="property-label-row"><label for="propertyFontFamily">Шрифт</label>' + resetMarkup('fontFamily') + '</div><select id="propertyFontFamily">'
             + FONT_OPTIONS.map(([value, label]) => '<option value="' + value.replace(/"/g, '&quot;') + '">' + label + '</option>').join('')
-            + '</select></div><p class="property-hint" id="propertyFontNote" hidden>Шрифт діє на весь блок. Розмір, колір і накреслення в кожної частини графіка свої: клацніть клітинку, підпис чи напис, щоб змінити саме їх.</p><div class="property-grid" id="propertyTypeGrid">' + numberMarkup('fontSize', 'Розмір, px') + '<div class="property-field"><div class="property-label-row"><label for="propertyFontWeight">Насиченість</label>' + resetMarkup('fontWeight') + '</div><select id="propertyFontWeight">'
+            + '</select></div><p class="property-hint" id="propertyFontNote" hidden>Шрифт спільний. Для зміни розміру чи кольору виберіть потрібний напис.</p><div class="property-grid" id="propertyTypeGrid">' + numberMarkup('fontSize', 'Розмір, px') + '<div class="property-field"><div class="property-label-row"><label for="propertyFontWeight">Насиченість</label>' + resetMarkup('fontWeight') + '</div><select id="propertyFontWeight">'
             + [['100','Тонкий'],['200','Дуже легкий'],['300','Легкий'],['400','Звичайний'],['500','Середній'],['600','Напівжирний'],['700','Жирний'],['800','Дуже жирний'],['900','Наджирний']].map(([value,label])=>'<option value="'+value+'">'+label+'</option>').join('')
             + '</select></div></div><div class="property-format-row" id="propertyFormatRow"><div class="property-button-group" role="group" aria-label="Накреслення"><button type="button" id="propertyItalic" class="property-format italic" aria-label="Курсив" title="Курсив" aria-pressed="false">К</button>' + resetMarkup('fontStyle') + '<button type="button" id="propertyUnderline" class="property-format underline" aria-label="Підкреслення" title="Підкреслення" aria-pressed="false">П</button>' + resetMarkup('textDecoration') + '</div>'
             + '<div class="property-button-group" role="group" aria-label="Вирівнювання тексту"><button type="button" id="propertyAlignLeft" class="property-format" title="Ліворуч" aria-label="Вирівняти ліворуч" aria-pressed="false"><span class="alignment-icon left" aria-hidden="true"></span></button><button type="button" id="propertyAlignCenter" class="property-format" title="По центру" aria-label="Вирівняти по центру" aria-pressed="false"><span class="alignment-icon center" aria-hidden="true"></span></button><button type="button" id="propertyAlignRight" class="property-format" title="Праворуч" aria-label="Вирівняти праворуч" aria-pressed="false"><span class="alignment-icon right" aria-hidden="true"></span></button>' + resetMarkup('textAlign') + '</div></div>'
@@ -170,7 +170,7 @@
                 clearFragments(); fragmentSignature = signature;
                 if (show) {
                     const hint = document.createElement('p'); hint.className = 'property-hint';
-                    hint.textContent = 'Частини тексту показано у порядку макета. Вкладене оформлення між ними зберігається.';
+                    hint.textContent = 'Оформлення частин тексту збережеться.';
                     $('propertyTextFragments').appendChild(hint);
                     values.forEach((value, position) => {
                         const id = 'propertyTextFragment-' + value.index, wrapper = document.createElement('div'), label = document.createElement('label');
@@ -237,7 +237,7 @@
             fields.propertyMoveUp.disabled = !next.canMoveUp; fields.propertyMoveDown.disabled = !next.canMoveDown;
             fields.propertyDuplicate.disabled = !next.canDuplicate; fields.propertyDelete.disabled = !next.canDelete;
             fields.propertyNote.hidden = next.kind !== 'slot' && !(structural && !next.canDelete);
-            fields.propertyNote.textContent = next.kind === 'slot' ? 'Ці елементи бот малює з графіка сам: їх можна оформити, але не видалити.'
+            fields.propertyNote.textContent = next.kind === 'slot' ? 'Клітинки заповнює бот. Можна змінити лише вигляд.'
                 : 'У цьому блоці розміщено графік, тому його не можна видалити.';
             fields.propertySlotLegend.textContent = structural ? 'Розмір і відступи' : 'Клітинки';
             fields.propertyBackgroundLabel.textContent = next.kind === 'block' ? 'Колір тла блока' : next.kind === 'text' ? 'Колір тла напису' : 'Колір клітинок';
@@ -245,6 +245,7 @@
             fields.propertyGapRow.hidden = next.kind !== 'slot';
             fields.propertyBoxSpacing.hidden = !structural;
             fields.propertiesTitle.textContent = next.label || (next.kind === 'slot' ? 'Погодинний графік' : next.kind === 'global' ? 'Загальні властивості' : 'Текст');
+            fields.propertiesKind.hidden = fields.propertiesTitle.textContent === fields.propertiesKind.textContent;
             fields.propertyScopeRow.hidden = next.kind !== 'slot' || !next.state;
             fields.propertySlotDimensions.hidden = next.canEditDimensions === false;
             // The block that holds the schedule: every part the bot draws inside it sets its own size, weight,

@@ -25,6 +25,8 @@ use crate::data_api::adapter::read_setup_address_lines;
 use crate::data_api::routing::{data_api_enabled, DataApiRoutingState};
 use crate::error::{BotLogicError, BotResult};
 use crate::fingerprints::{data_api_settlement, sha256_lower};
+use crate::fsm::helpers::find_owned_subscription_by_selector;
+use crate::fsm::manage::saved_address_reuse_callback;
 use crate::labels::{
     button_text_length, clean_button_text, fit_address_button_label, fit_button_label,
     fit_chat_button_label, BUTTON_LABEL_MAX_LENGTH,
@@ -32,6 +34,7 @@ use crate::labels::{
 use crate::outage_text::try_extract_group_number;
 use crate::parsing::{
     build_manage_target_payload, sanitize_for_telegram_html, try_parse_manage_callback_data,
+    MAIN_MENU_SAVED_BUTTON, MAIN_MENU_SCHEDULES_BUTTON, MAIN_MENU_SCHEDULE_BUTTON,
 };
 use crate::ports::{
     BotPorts, BotRuntimeConfig, DataApiPort, InlineButton, SendLane, SendTextRequest,
@@ -320,7 +323,10 @@ pub async fn send_api_cabinet(
 
     let mut footer_row = Vec::new();
     if api_enabled {
-        footer_row.push(InlineButton::callback("📋 Адреси", "shared:list:0"));
+        footer_row.push(InlineButton::callback(
+            MAIN_MENU_SAVED_BUTTON,
+            "shared:list:0",
+        ));
     }
     footer_row.push(InlineButton::callback("🏠 Головне меню", "manage:menu:0"));
 
@@ -371,6 +377,20 @@ pub async fn render_shared_addresses_list(
     };
 
     let page = requested_page.max(0);
+    let schedules_label = if state
+        .borrow()
+        .persistent
+        .subscriptions
+        .values()
+        .filter(|sub| sub.owner_user_id == user_id)
+        .take(2)
+        .count()
+        == 1
+    {
+        MAIN_MENU_SCHEDULE_BUTTON
+    } else {
+        MAIN_MENU_SCHEDULES_BUTTON
+    };
     let connection_payload = format!(
         "{}\n{}",
         config.data_api.base_url, config.data_api.service_token
@@ -384,8 +404,8 @@ pub async fn render_shared_addresses_list(
             .is_some_and(|(key, until)| key == &connection_scope && *until > now_utc)
     };
     if is_rate_limited {
-        let loading_text = "Адреси\n\n⏳ Завантажуємо актуальний список адрес. Повторимо запит автоматично — список з’явиться тут, щойно отримаємо відповідь.";
-        let footer = shared_manage_footer(page);
+        let loading_text = "⏳ Забагато запитів. Зачекайте трохи й натисніть «Оновити».";
+        let footer = shared_manage_footer(page, schedules_label);
         return send_or_edit_inline_keyboard(
             ports,
             config,
@@ -399,7 +419,8 @@ pub async fn render_shared_addresses_list(
 
     match load_all_user_subscriptions(api.as_ref(), user_id).await {
         Ok((user, addresses)) => {
-            let (text, buttons) = build_shared_manage_list_view(&user, &addresses, page, notice);
+            let (text, buttons) =
+                shared_list_view(&user, &addresses, page, notice, schedules_label);
             send_or_edit_inline_keyboard(ports, config, chat_id, edit_message_id, &text, &buttons)
                 .await
         }
@@ -423,11 +444,11 @@ pub async fn render_shared_addresses_list(
                 );
             }
             let text = if is_retryable_manage_list_error(&err) {
-                "Адреси\n\n⏳ Завантажуємо актуальний список адрес. Повторимо запит автоматично — список з’явиться тут, щойно отримаємо відповідь."
+                "⏳ Список адрес тимчасово недоступний. Спробуйте «Оновити» трохи пізніше."
             } else {
                 manage_list_failure_text(&err)
             };
-            let footer = shared_manage_footer(page);
+            let footer = shared_manage_footer(page, schedules_label);
             send_or_edit_inline_keyboard(ports, config, chat_id, edit_message_id, text, &footer)
                 .await
         }
@@ -451,6 +472,9 @@ pub async fn render_shared_address_card(
         edit_message_id,
         notice,
     } = *req;
+    if user_id <= 0 || chat_id != user_id {
+        return Ok(false);
+    }
     let publications = {
         let runtime = state.borrow();
         let routing = DataApiRoutingState::from_runtime(&runtime, config);
@@ -472,6 +496,105 @@ pub async fn render_shared_address_card(
     let (text, buttons) =
         build_shared_manage_card_view(row, &publications, list_page, binding_page, notice);
     send_or_edit_inline_keyboard(ports, config, chat_id, edit_message_id, &text, &buttons).await
+}
+
+// Address reuse edits one publication, unlike a plain shared:bind which adds a chat.
+// Validate the exact owner, selector and settings revision before listing any addresses.
+fn reuse_target(
+    state: &BotRuntimeState,
+    owner: i64,
+    action: &str,
+    payload: &str,
+) -> Option<(ChannelSubscriptionState, i32, Option<i64>, i32)> {
+    let parts: Vec<_> = payload.split('|').collect();
+    let (selector, page, address, offset) = match (action, parts.as_slice()) {
+        ("rl", [sel, page, _]) => (sel, page, None, 0),
+        ("rl", [sel, page, _, offset]) => (sel, page, None, offset.parse::<i32>().ok()?),
+        ("rs", [sel, address, page, _]) => (sel, page, Some(address.parse::<i64>().ok()?), 0),
+        _ => return None,
+    };
+    let page = page.parse::<i32>().ok()?;
+    if page < 0 || offset < 0 || address.is_some_and(|id| id <= 0) {
+        return None;
+    }
+    let local = find_owned_subscription_by_selector(state, owner, selector)?;
+    let mut expected = saved_address_reuse_callback(&local, address, page);
+    if offset > 0 {
+        expected.push_str(&format!("|{offset}"));
+    }
+    (expected == format!("shared:{action}:{payload}")).then_some((local, page, address, offset))
+}
+
+pub(crate) async fn show_reusable_addresses(
+    ports: &BotPorts,
+    config: &BotRuntimeConfig,
+    local: &ChannelSubscriptionState,
+    return_page: i32,
+    offset: i32,
+    message_id: Option<i32>,
+) -> BotResult<()> {
+    let Some(api) = ports.data_api.as_ref() else {
+        return Ok(());
+    };
+    let owner = local.owner_user_id;
+    let mut buttons = Vec::new();
+    let mut text =
+        "Оберіть збережену адресу для цього чату.\nПеред зміною перевірте групу.".to_string();
+    let size = SHARED_MANAGE_PAGE_SIZE as i32;
+    let list = saved_address_reuse_callback(local, None, return_page);
+    match api.get_subscriptions(owner, offset, size).await {
+        Ok(page) if page.user.enabled => {
+            for row in &page.subscriptions {
+                let data = saved_address_reuse_callback(local, Some(row.id), return_page);
+                if row.id <= 0 || data.len() > 64 {
+                    continue;
+                }
+                let icon = if row.enabled { "📍" } else { "⏸" };
+                let address = fit_address_button_label(
+                    Some(&row.settlement),
+                    Some(&row.street),
+                    Some(&row.building),
+                    BUTTON_LABEL_MAX_LENGTH,
+                );
+                buttons.push(vec![InlineButton::callback(
+                    format!("{icon} {address}"),
+                    data,
+                )]);
+            }
+            if buttons.is_empty() {
+                text = "На цій сторінці немає доступних адрес.".into();
+            }
+            let mut nav = Vec::new();
+            if offset > 0 {
+                let prev = (offset - size).max(0);
+                let data = if prev == 0 {
+                    list.clone()
+                } else {
+                    format!("{list}|{prev}")
+                };
+                nav.push(InlineButton::callback("⬅️ Попередні", data));
+            }
+            if let Some(next) = page.next_offset.filter(|&n| n > offset) {
+                nav.push(InlineButton::callback("Наступні ➡️", format!("{list}|{next}")));
+            }
+            if !nav.is_empty() {
+                buttons.push(nav);
+            }
+        }
+        Ok(_) => text = "Обліковий запис вимкнено. Адресу не змінено.".into(),
+        Err(BotLogicError::Cancelled) => return Err(BotLogicError::Cancelled),
+        Err(_) => {
+            text = "Не вдалося завантажити адреси. Спробуйте ще раз.".into();
+            buttons.push(vec![InlineButton::callback("🔄 Повторити", list)]);
+        }
+    }
+    let back = build_manage_target_payload(&local.subscription_id, return_page);
+    buttons.push(vec![InlineButton::callback(
+        "⬅️ До налаштувань",
+        format!("manage:open:{back}"),
+    )]);
+    send_or_edit_inline_keyboard(ports, config, owner, message_id, &text, &buttons).await?;
+    Ok(())
 }
 
 /// Handles `shared:*` inline button callbacks (list, refresh, open, pause/resume + confirmation,
@@ -603,7 +726,28 @@ pub async fn handle_shared_callback(
         config.data_api.base_url, config.data_api.service_token
     );
 
-    let (subscription_id, list_page, binding_page) = if confirmed_action {
+    let mut editing = None;
+    let (subscription_id, list_page, binding_page) = if matches!(action.as_str(), "rl" | "rs") {
+        let target = reuse_target(&state.borrow(), user_id, &action, payload);
+        let Some((local, page, selected, offset)) = target else {
+            send_or_edit_inline_keyboard(
+                ports,
+                config,
+                user_id,
+                edit_message_id,
+                "Підключення змінилося. Відкрийте графік ще раз через /schedule.",
+                &[vec![InlineButton::callback("📅 Мої графіки", "manage:schedules:0")]],
+            )
+            .await?;
+            return Ok(SharedCallbackOutcome::Handled);
+        };
+        let Some(selected) = selected else {
+            show_reusable_addresses(ports, config, &local, page, offset, edit_message_id).await?;
+            return Ok(SharedCallbackOutcome::Handled);
+        };
+        editing = Some(local);
+        (selected, page, 0)
+    } else if confirmed_action {
         let maybe_conf = ui_state.borrow_mut().take_valid_confirmation(
             user_id,
             &action,
@@ -767,11 +911,8 @@ pub async fn handle_shared_callback(
                 }
             }
             invalidate_user_cache(state, ui_state, user_id);
-            let notice = if resume {
-                "Адресу увімкнено. Окремі паузи чатів збережено."
-            } else {
-                "Адресу призупинено в усіх чатах."
-            };
+            // The card already states an address-wide pause.
+            let notice = resume.then_some("Адресу увімкнено. Окремі паузи чатів збережено.");
             let _ = render_shared_address_card(
                 state,
                 ports,
@@ -783,7 +924,7 @@ pub async fn handle_shared_callback(
                     list_page,
                     binding_page,
                     edit_message_id,
-                    notice: Some(notice),
+                    notice,
                 },
             )
             .await?;
@@ -901,7 +1042,35 @@ pub async fn handle_shared_callback(
             )
             .await?;
         }
-        "bind" => {
+        "bind" | "rs" => {
+            if let Some(local) = editing.as_ref() {
+                let available = match api.get_user(user_id).await {
+                    Ok(user) => user.enabled && row.id == subscription_id,
+                    Err(BotLogicError::Cancelled) => return Err(BotLogicError::Cancelled),
+                    Err(_) => false,
+                };
+                if !available || !row.enabled {
+                    let text = if !row.enabled {
+                        "Адреса на паузі. Відновіть її у «Збережені адреси» або оберіть іншу."
+                    } else {
+                        "Не вдалося перевірити адресу. Підключення не змінено."
+                    };
+                    let back = saved_address_reuse_callback(local, None, list_page);
+                    send_or_edit_inline_keyboard(
+                        ports,
+                        config,
+                        user_id,
+                        edit_message_id,
+                        text,
+                        &[
+                            vec![InlineButton::callback("📋 Обрати іншу адресу", back)],
+                            vec![InlineButton::callback(MAIN_MENU_SAVED_BUTTON, "shared:list:0")],
+                        ],
+                    )
+                    .await?;
+                    return Ok(SharedCallbackOutcome::Handled);
+                }
+            }
             let region_id = config
                 .bot
                 .region_sources
@@ -928,7 +1097,8 @@ pub async fn handle_shared_callback(
             };
 
             let lines = read_setup_address_lines(Some(&row));
-            let needs_line_choice = lines.len() > 1;
+            // Reuse must pass through the owner's confirmation even for one line.
+            let needs_line_choice = editing.is_some() || lines.len() > 1;
             let mut session = SetupSessionState {
                 user_id,
                 chat_id,
@@ -948,6 +1118,10 @@ pub async fn handle_shared_callback(
                 updated_at_utc: now_utc,
                 ..SetupSessionState::default()
             };
+            if let Some(local) = editing {
+                session.editing_subscription_id = local.subscription_id;
+                session.editing_channel_chat_id = local.channel_chat_id;
+            }
             if let [only_line] = lines.as_slice() {
                 session.setup_line_id = only_line.id.clone();
                 session.setup_line_label = only_line.label.clone();
@@ -1099,23 +1273,41 @@ pub fn build_shared_manage_list_view(
     requested_page: i32,
     notice: Option<&str>,
 ) -> (String, Vec<Vec<InlineButton>>) {
-    let mut text = String::from("Адреси\n");
+    shared_list_view(
+        user,
+        addresses,
+        requested_page,
+        notice,
+        MAIN_MENU_SCHEDULES_BUTTON,
+    )
+}
+
+fn shared_list_view(
+    user: &DtekDataApiUser,
+    addresses: &[DtekDataApiSubscription],
+    requested_page: i32,
+    notice: Option<&str>,
+    schedules_label: &str,
+) -> (String, Vec<Vec<InlineButton>>) {
+    let mut text = format!(
+        "{MAIN_MENU_SAVED_BUTTON} · {} з {}\n",
+        user.address_count, user.address_limit
+    );
     if let Some(n) = notice.filter(|s| !s.trim().is_empty()) {
         text.push_str(&sanitize_for_telegram_html(n));
         text.push('\n');
     }
-    text.push_str(&format!(
-        "\nВикористано: {}/{}.\n",
-        user.address_count, user.address_limit
-    ));
-    if user.address_count > 0 && user.address_count >= user.address_limit {
-        text.push_str("Призупинені адреси також займають місце.\n");
-    }
     if !user.enabled {
-        text.push_str("Обліковий запис вимкнено адміністратором.\n");
-    }
-    if addresses.is_empty() {
-        text.push_str("\nУ вас немає збережених адрес.\n");
+        text.push_str("\nОбліковий запис вимкнено адміністратором.\n");
+    } else if addresses.is_empty() {
+        text.push_str("\nТут ще немає адрес. Натисніть «Нова адреса», щоб додати першу.\n");
+    } else {
+        text.push_str(
+            "\nВиберіть адресу, щоб додати чат чи канал або керувати всіма її графіками.\n",
+        );
+        if user.address_count > 0 && user.address_count >= user.address_limit {
+            text.push_str("\nЛіміт адрес вичерпано. Адреси на паузі теж враховуються.\n");
+        }
     }
 
     let pages = addresses.len().div_ceil(SHARED_MANAGE_PAGE_SIZE).max(1);
@@ -1125,12 +1317,28 @@ pub fn build_shared_manage_list_view(
 
     let mut buttons: Vec<Vec<InlineButton>> = Vec::new();
     for row in addresses.iter().skip(start).take(end.saturating_sub(start)) {
-        let icon = if row.enabled && row.monitoring_active {
-            "✅ "
-        } else {
+        let icon = if !row.enabled {
             "⏸ "
+        } else if !row.monitoring_active {
+            "⚠️ "
+        } else {
+            "📍 "
         };
-        let label = format!("{icon}{}", shared_address_button_text(row));
+        // Two aliases such as "Дім" must not leave the user guessing which
+        // address a button opens, even when the other address is on a later page.
+        let title = shared_address_button_text(row);
+        let ambiguous = addresses
+            .iter()
+            .any(|other| other.id != row.id && shared_address_button_text(other) == title);
+        let title = if ambiguous {
+            fit_button_label(
+                Some(&shared_provider_address_text(row)),
+                BUTTON_LABEL_MAX_LENGTH,
+            )
+        } else {
+            title
+        };
+        let label = format!("{icon}{title}");
         buttons.push(vec![InlineButton::callback(
             label,
             format!("shared:open:{}|{page}", row.id),
@@ -1158,7 +1366,7 @@ pub fn build_shared_manage_list_view(
         buttons.push(nav);
     }
 
-    buttons.extend(shared_manage_footer(page as i32));
+    buttons.extend(shared_manage_footer(page as i32, schedules_label));
     (text.trim().to_string(), buttons)
 }
 
@@ -1183,108 +1391,56 @@ pub fn build_shared_manage_card_view(
     let start = binding_page * SHARED_MANAGE_PAGE_SIZE;
     let end = (start + SHARED_MANAGE_PAGE_SIZE).min(publications.len());
 
-    struct PageChatRow<'a> {
-        publication: &'a ChannelSubscriptionState,
-        is_private: bool,
-        label: String,
-        topic: Option<String>,
-        hint: String,
-    }
-
-    let page_chats: Vec<PageChatRow<'_>> = publications
-        .iter()
-        .skip(start)
-        .take(end.saturating_sub(start))
-        .map(|pub_item| {
-            let (is_private, label, topic) = shared_publication_target(pub_item);
-            PageChatRow {
-                publication: pub_item,
-                is_private,
-                label,
-                topic,
-                hint: publication_button_hint(pub_item, publications),
-            }
-        })
-        .collect();
-
+    let page_chats = &publications[start..end];
     let address = shared_provider_address_text(row);
-    let mut text = String::from("Налаштування адреси\n");
+    let mut text = String::new();
     if let Some(n) = notice.filter(|s| !s.trim().is_empty()) {
         text.push_str(&sanitize_for_telegram_html(n));
         text.push('\n');
     }
-    text.push('\n');
 
     if row.label.trim().is_empty() || is_shared_address_label_redundant(row) {
         text.push_str(&format!("📍 {}\n", sanitize_for_telegram_html(&address)));
     } else {
         text.push_str(&format!("📍 {}\n", sanitize_for_telegram_html(&row.label)));
-        text.push_str(&format!(
-            "Адреса: {}\n",
-            sanitize_for_telegram_html(&address)
-        ));
+        text.push_str(&sanitize_for_telegram_html(&address));
+        text.push('\n');
     }
 
     if !row.enabled {
-        text.push_str("Стан: ⏸ призупинено в усіх чатах\n");
-    } else if row.monitoring_active {
-        text.push_str("Стан: ✅ увімкнено\n");
-    } else {
-        text.push_str("Стан: ⚠️ збір даних адреси призупинено. Зверніться до адміністратора.\n");
+        text.push_str("⏸ Адреса на паузі в усіх чатах.\n");
+    } else if !row.monitoring_active {
+        text.push_str("⚠️ Збір даних призупинено. Зверніться до адміністратора.\n");
     }
-
     if row
         .catalog_presence
         .as_ref()
         .is_some_and(|p| p.status == "missing")
     {
-        text.push_str("⚠️ Вулиця зараз відсутня в довіднику постачальника. Адресу та останні дані збережено.\n");
+        text.push_str("⚠️ Вулиці немає в довіднику оператора. Останні дані збережено.\n");
     }
 
-    text.push('\n');
     if publications.is_empty() {
-        text.push_str("Графіки для цієї адреси ще не надсилаються. Додайте канал, групу або сповіщення в боті кнопкою нижче.\n");
+        text.push_str(
+            "\nЩоб отримувати графік у боті, групі чи каналі, натисніть «Додати чат або канал».\n",
+        );
     } else {
-        text.push_str(&format!(
-            "Куди надсилаються графіки (активно {active_publications} із {}):\n",
-            publications.len()
-        ));
-        for PageChatRow {
-            publication,
-            is_private,
-            label,
-            topic,
-            hint,
-        } in &page_chats
-        {
-            let state_icon = if publication.enabled && address_active {
-                "✅ "
-            } else {
-                "⏸ "
-            };
-            let target_icon = if *is_private { "👤 " } else { "📣 " };
-            let target_text = match topic {
-                Some(t) => format!(
-                    "{} / {}",
-                    clean_button_text(Some(label)),
-                    clean_button_text(Some(t))
-                ),
-                None => clean_button_text(Some(label)),
-            };
-            text.push_str(state_icon);
-            text.push_str(target_icon);
-            text.push_str(&sanitize_for_telegram_html(&target_text));
-            if !hint.is_empty() {
-                text.push_str(" · ");
-                text.push_str(&sanitize_for_telegram_html(hint));
-            }
-            text.push('\n');
+        if address_active && active_publications == 0 {
+            text.push_str("\nУсі чати на паузі. Виберіть чат, щоб відновити надсилання.\n");
+        } else {
+            text.push_str(&format!(
+                "\nАктивні підключення — {active_publications} із {}.\n",
+                publications.len()
+            ));
         }
         if pages > 1 {
             text.push_str(&format!("Сторінка {} із {pages}.\n", binding_page + 1));
         }
-        if address_active && active_publications == 0 {
-            text.push_str("\nУсі чати на паузі. Оберіть чат нижче, щоб відновити надсилання.\n");
+        text.push_str("\n⚙️ Виберіть чат, щоб змінити лише його налаштування.\n");
+        if row.enabled {
+            text.push_str("Пауза й видалення адреси діють у всіх чатах.\n");
+        } else {
+            text.push_str("Відновлення адреси збереже паузи окремих чатів.\n");
         }
     }
 
@@ -1298,19 +1454,12 @@ pub fn build_shared_manage_card_view(
     let mut buttons: Vec<Vec<InlineButton>> = Vec::new();
     if !row.enabled {
         buttons.push(vec![InlineButton::callback(
-            "▶️ Увімкнути адресу",
+            "▶️ Відновити адресу",
             format!("shared:resume:{address_target}"),
         )]);
     }
 
-    for PageChatRow {
-        publication,
-        label,
-        topic,
-        hint,
-        ..
-    } in &page_chats
-    {
+    for publication in page_chats {
         let callback = format!(
             "manage:open:{}",
             build_manage_target_payload(&publication.subscription_id, safe_list_page)
@@ -1318,21 +1467,22 @@ pub fn build_shared_manage_card_view(
         if callback.len() > 64 {
             continue;
         }
-        let btn_text = if hint.is_empty() {
-            format!(
-                "⚙️ {}",
-                fit_chat_button_label(Some(label), topic.as_deref(), BUTTON_LABEL_MAX_LENGTH)
-            )
+        let (label, topic) = shared_publication_target(publication);
+        let hint = publication_button_hint(publication, publications);
+        let paused = if publication.enabled { "" } else { "⏸ " };
+        let suffix = if hint.is_empty() {
+            String::new()
         } else {
-            let budget = BUTTON_LABEL_MAX_LENGTH
-                .saturating_sub(button_text_length(hint) + 3)
-                .max(6);
-            format!(
-                "⚙️ {} · {hint}",
-                fit_chat_button_label(Some(label), topic.as_deref(), budget)
-            )
+            format!(" · {hint}")
         };
-        buttons.push(vec![InlineButton::callback(btn_text, callback)]);
+        let budget = BUTTON_LABEL_MAX_LENGTH
+            .saturating_sub(button_text_length(&suffix) + button_text_length(paused))
+            .max(6);
+        let chat = fit_chat_button_label(Some(&label), topic.as_deref(), budget);
+        buttons.push(vec![InlineButton::callback(
+            format!("⚙️ {paused}{chat}{suffix}"),
+            callback,
+        )]);
     }
 
     if pages > 1 {
@@ -1361,20 +1511,19 @@ pub fn build_shared_manage_card_view(
     }
 
     buttons.push(vec![InlineButton::callback(
-        "➕ Додати канал, групу чи бот",
+        "➕ Додати чат або канал",
         format!("shared:bind:{}|{safe_list_page}", row.id),
     )]);
     if row.enabled {
-        buttons.push(vec![
-            InlineButton::callback("⏸ Пауза всюди", format!("shared:pause:{address_target}")),
-            InlineButton::callback("🗑 Видалити", format!("shared:delete:{address_target}")),
-        ]);
-    } else {
         buttons.push(vec![InlineButton::callback(
-            "🗑 Видалити адресу",
-            format!("shared:delete:{address_target}"),
+            "⏸ Пауза для всіх чатів",
+            format!("shared:pause:{address_target}"),
         )]);
     }
+    buttons.push(vec![InlineButton::callback(
+        "🗑 Видалити адресу",
+        format!("shared:delete:{address_target}"),
+    )]);
     buttons.push(vec![
         InlineButton::callback("⬅️ До адрес", format!("shared:list:{safe_list_page}")),
         InlineButton::callback("🏠 Головне меню", "manage:menu:0"),
@@ -1452,15 +1601,21 @@ pub fn publication_button_hint(
     fit_button_label(Some(&hint), PUBLICATION_HINT_MAX_LENGTH)
 }
 
-fn shared_manage_footer(page: i32) -> Vec<Vec<InlineButton>> {
+fn shared_manage_footer(page: i32, schedules_label: &str) -> Vec<Vec<InlineButton>> {
     let p = page.max(0);
     vec![
         vec![
-            InlineButton::callback("➕ Додати адресу", "manage:add:0"),
+            InlineButton::callback("➕ Нова адреса", "manage:add:0"),
             InlineButton::callback("🔄 Оновити", format!("shared:refresh:{p}")),
         ],
-        vec![InlineButton::callback("📣 Канали/групи", "shared:legacy:0")],
-        vec![InlineButton::callback("🏠 Головне меню", "manage:menu:0")],
+        vec![InlineButton::callback(
+            schedules_label,
+            "manage:schedules:0",
+        )],
+        vec![
+            InlineButton::callback("⬅️ До додавання", "manage:new:0"),
+            InlineButton::callback("🏠 Головне меню", "manage:menu:0"),
+        ],
     ]
 }
 
@@ -1477,9 +1632,7 @@ fn shared_address_button_text(row: &DtekDataApiSubscription) -> String {
     }
 }
 
-fn shared_publication_target(
-    publication: &ChannelSubscriptionState,
-) -> (bool, String, Option<String>) {
+fn shared_publication_target(publication: &ChannelSubscriptionState) -> (String, Option<String>) {
     let is_private = publication
         .channel_chat_id
         .trim()
@@ -1487,7 +1640,7 @@ fn shared_publication_target(
         .ok()
         .is_some_and(|id| id > 0);
     let label = if is_private {
-        "Сповіщення в боті".to_string()
+        "Особисто мені".to_string()
     } else if publication.channel_display_name.is_empty() {
         publication.channel_chat_id.clone()
     } else {
@@ -1502,7 +1655,7 @@ fn shared_publication_target(
                 .clone()
                 .unwrap_or_else(|| id.to_string())
         });
-    (is_private, label, topic)
+    (label, topic)
 }
 
 fn is_shared_address_label_redundant(row: &DtekDataApiSubscription) -> bool {
@@ -1689,11 +1842,11 @@ fn manage_list_failure_text(err: &BotLogicError) -> &'static str {
         BotLogicError::DataApi {
             status_code: Some(404),
             ..
-        } => "Адреси\n\nУ вас ще немає збережених адрес. Натисніть «Додати адресу», щоб почати.",
+        } => "📍 Збережені адреси\n\nНатисніть «Нова адреса», щоб додати першу.",
         BotLogicError::DataApi { classification, .. } if classification == "user_disabled" => {
             "Ваш обліковий запис вимкнено адміністратором."
         }
-        _ => "Адреси\n\nНемає доступу до списку адрес. Спробуйте відкрити його пізніше або зверніться до адміністратора.",
+        _ => "📍 Збережені адреси\n\nНемає доступу до списку. Спробуйте ще раз або зверніться до адміністратора.",
     }
 }
 

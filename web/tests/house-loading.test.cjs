@@ -177,3 +177,19 @@ test('An old in-flight street response cannot display houses or schedule a check
   assert.equal(client.button.hidden, true);
   assert.equal(client.timers.size, 0);
 });
+
+test('A stale request for the same street cannot clear the active house-loading guard', async () => {
+  const waiting = [];
+  const client = browser(() => new Promise(done => waiting.push(done)));
+  const oldRequest = client.load();
+  client.clear();
+  const active = client.load();
+  waiting[0](success(['10']));
+  await oldRequest;
+  assert.equal(client.state.houseCatalogLoading, true);
+  await client.load();
+  assert.equal(client.requests.length, 2);
+  waiting[1](success(['15']));
+  await active;
+  assert.deepEqual([...client.state.houseCatalog], ['15']);
+});

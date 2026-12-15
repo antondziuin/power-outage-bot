@@ -25,10 +25,14 @@ use crate::assistant::{
     mode::{handle_assistant_command, leave_assistant_mode_for_navigation},
     send_private_text_safe, AssistantRuntime,
 };
-use crate::error::BotResult;
+use crate::error::{BotLogicError, BotResult};
 use crate::fingerprints::data_api_settlement;
+use crate::fsm::helpers::retire_inline_controls;
 use crate::outage_text::{build_address_label, build_manual_group_label};
-use crate::parsing::{sanitize_for_telegram_html, try_normalize_manual_group_key};
+use crate::parsing::{
+    build_manage_target_payload, sanitize_for_telegram_html, try_normalize_manual_group_key,
+    MAIN_MENU_GROUP_BUTTON, MAIN_MENU_SAVED_BUTTON,
+};
 use crate::ports::{BotPorts, BotRuntimeConfig, FunnelStage, InlineButton, SendLane};
 use crate::state::{StateCommand, StateHandle};
 
@@ -118,14 +122,15 @@ pub fn resolve_assistant_address_region(
     config
         .bot
         .region_sources
-        .keys()
-        .find(|region| {
-            source_id_for_region(region) == Some(address.source_id.as_str())
+        .iter()
+        .find(|(region, source_url)| {
+            !source_url.trim().is_empty()
+                && source_id_for_region(region) == Some(address.source_id.as_str())
                 && data_api_settlement(region, &address.settlement) == address.settlement
                 && (!config.requires_city(region) || !address.settlement.trim().is_empty())
                 && (!address.street.trim().is_empty() || config.requires_city(region))
         })
-        .cloned()
+        .map(|(region, _)| region.clone())
 }
 
 /// Validates and maps an assistant group candidate to a configured region ID.
@@ -189,6 +194,9 @@ pub async fn deliver_assistant_reply(
     let assistant = ctx.assistant;
     let ports = ctx.ports;
     let config = ctx.config;
+    if user_id <= 0 || chat_id != user_id {
+        return Ok(false);
+    }
     if reply.clear_previous_actions {
         assistant.borrow_mut().clear_proposals(user_id);
     }
@@ -229,6 +237,31 @@ pub async fn deliver_assistant_reply(
     Ok(delivered)
 }
 
+/// Invalid suggestions may lead to manual correction, never to a prefilled setup.
+async fn send_correction(
+    ports: &BotPorts,
+    config: &BotRuntimeConfig,
+    chat_id: i64,
+    text: &str,
+    button: InlineButton,
+) -> BotResult<(bool, String)> {
+    let result = ports
+        .telegram
+        .send_inline_keyboard(
+            &config.bot.bot_token,
+            chat_id,
+            text,
+            &[vec![button]],
+            SendLane::Interactive,
+        )
+        .await?;
+    let sent = result.success
+        || send_private_text_safe(ports, config, chat_id, text)
+            .await?
+            .success;
+    Ok((sent, Uuid::new_v4().to_string()))
+}
+
 async fn send_assistant_address_reply(
     assistant: &Rc<RefCell<AssistantRuntime>>,
     ports: &BotPorts,
@@ -241,14 +274,16 @@ async fn send_assistant_address_reply(
     let now = Utc::now();
     assistant.borrow_mut().prune_expired_proposals(now);
 
-    if chat_id != user_id
-        || user_id <= 0
-        || resolve_assistant_address_region(address, config).is_none()
-    {
-        let ok = send_private_text_safe(ports, config, chat_id, text)
-            .await?
-            .success;
-        return Ok((ok, Uuid::new_v4().to_string()));
+    if resolve_assistant_address_region(address, config).is_none() {
+        assistant.borrow_mut().clear_proposals(user_id);
+        return send_correction(
+            ports,
+            config,
+            chat_id,
+            text,
+            InlineButton::callback("✏️ Уточнити адресу", "manage:add:0"),
+        )
+        .await;
     }
 
     let funnel_id = {
@@ -269,7 +304,7 @@ async fn send_assistant_address_reply(
             format!("{ASSISTANT_ADDR_CALLBACK_PREFIX}private:{token}"),
         )],
         vec![InlineButton::callback(
-            "📣 Додати у групу/канал",
+            "📣 У канал чи групу",
             format!("{ASSISTANT_ADDR_CALLBACK_PREFIX}channel:{token}"),
         )],
     ];
@@ -329,12 +364,16 @@ async fn send_assistant_group_reply(
     let now = Utc::now();
     assistant.borrow_mut().prune_expired_proposals(now);
 
-    if chat_id != user_id || user_id <= 0 || resolve_assistant_group_region(group, config).is_none()
-    {
-        let ok = send_private_text_safe(ports, config, chat_id, text)
-            .await?
-            .success;
-        return Ok((ok, Uuid::new_v4().to_string()));
+    if resolve_assistant_group_region(group, config).is_none() {
+        assistant.borrow_mut().clear_proposals(user_id);
+        return send_correction(
+            ports,
+            config,
+            chat_id,
+            text,
+            InlineButton::callback("🔢 Обрати групу", "manage:known_group:0"),
+        )
+        .await;
     }
 
     let funnel_id = {
@@ -355,7 +394,7 @@ async fn send_assistant_group_reply(
             format!("{ASSISTANT_GRP_CALLBACK_PREFIX}private:{token}"),
         )],
         vec![InlineButton::callback(
-            "📣 Додати у групу/канал",
+            "📣 У канал чи групу",
             format!("{ASSISTANT_GRP_CALLBACK_PREFIX}channel:{token}"),
         )],
     ];
@@ -438,7 +477,7 @@ async fn send_assistant_choice_reply(
         .enumerate()
         .map(|(index, choice)| {
             vec![InlineButton::callback(
-                shorten_assistant_choice_label(&choice.label),
+                shorten_assistant_choice_label(&format!("{}. {}", index + 1, choice.label)),
                 format!("{ASSISTANT_CHOICE_CALLBACK_PREFIX}{token}:{index}"),
             )]
         })
@@ -461,6 +500,13 @@ async fn send_assistant_choice_reply(
         )
         .await?;
 
+    // The plain-text fallback also offers a numbered list. Bind typed
+    // selections to the message Telegram actually accepted.
+    let res = if res.success {
+        res
+    } else {
+        send_private_text_safe(ports, config, chat_id, fallback_text).await?
+    };
     if res.success {
         if let Some(mid) = res.message_id.filter(|&id| id > 0) {
             assistant.borrow_mut().choice_proposals.insert(
@@ -474,14 +520,8 @@ async fn send_assistant_choice_reply(
                 },
             );
         }
-        return Ok(true);
     }
-
-    Ok(
-        send_private_text_safe(ports, config, chat_id, fallback_text)
-            .await?
-            .success,
-    )
+    Ok(res.success)
 }
 
 /// Unified dispatcher handling `asst:addr:*`, `asst:grp:*`, `asst:choice:*`
@@ -513,6 +553,180 @@ pub async fn try_handle_assistant_callback(
     }
 
     Ok(AssistantCallbackOutcome::NotMatched)
+}
+
+/// Check the canonical key against the same catalog at proposal click and final
+/// confirmation. An unavailable catalog must not be confused with a retired group.
+pub(crate) async fn assistant_group_is_active(
+    ports: &BotPorts,
+    config: &BotRuntimeConfig,
+    region: &str,
+    group_key: &str,
+) -> Option<bool> {
+    if try_normalize_manual_group_key(group_key).as_deref() != Some(group_key) {
+        return Some(false);
+    }
+    let groups = if config.data_api_configured() {
+        let source_id = source_id_for_region(region)?;
+        let api = ports.data_api.as_ref()?;
+        api.invalidate_region_cache(source_id);
+        let row = api.get_region(source_id).await.ok()?;
+        if row.source_id != source_id || row.is_stale {
+            return None;
+        }
+        dtek_core::schedule::active_group_keys(source_id, &row.fact, &row.preset)
+    } else {
+        crate::fsm::setup_wizard::load_region_group_candidates(ports, config, region).await
+    };
+    (!groups.is_empty()).then(|| groups.iter().any(|g| g == group_key))
+}
+
+enum AddressAccess {
+    New,
+    Existing(Box<DtekDataApiSubscription>),
+    Full(i32, i32),
+    Disabled,
+    Unavailable,
+}
+
+async fn address_access(
+    ctx: crate::assistant::AssistantContext<'_>,
+    user_id: i64,
+    address: &AssistantAddressCandidate,
+) -> AddressAccess {
+    if !ctx.config.data_api_configured() {
+        return AddressAccess::New;
+    }
+    let Some(api) = &ctx.ports.data_api else {
+        return AddressAccess::Unavailable;
+    };
+    let mut offset = 0;
+    loop {
+        let page = match api.get_subscriptions(user_id, offset, 100).await {
+            Ok(page) if page.user.telegram_id == user_id => page,
+            // A first-time user gets an account on explicit wizard confirmation.
+            Err(BotLogicError::DataApi {
+                status_code: Some(404),
+                ..
+            }) if offset == 0 => {
+                return AddressAccess::New;
+            }
+            _ => return AddressAccess::Unavailable,
+        };
+        if !page.user.enabled {
+            return AddressAccess::Disabled;
+        }
+        if let Some(row) = page.subscriptions.into_iter().find(|row| {
+            row.source_id == address.source_id
+                && row.settlement == address.settlement
+                && row.street == address.street
+                && row.building == address.building
+        }) {
+            return if row.id > 0 {
+                AddressAccess::Existing(Box::new(row))
+            } else {
+                AddressAccess::Unavailable
+            };
+        }
+        if let Some(next) = page.next_offset {
+            if next <= offset || next >= page.total {
+                return AddressAccess::Unavailable;
+            }
+            offset = next;
+            continue;
+        }
+        let used = page.user.address_count.max(page.total);
+        return if used >= page.user.address_limit {
+            AddressAccess::Full(used, page.user.address_limit)
+        } else {
+            AddressAccess::New
+        };
+    }
+}
+
+async fn offer_alternatives(
+    ctx: crate::assistant::AssistantContext<'_>,
+    req: crate::assistant::AssistantCallbackRequest<'_>,
+    text: &str,
+    rows: &[Vec<InlineButton>],
+) -> BotResult<AssistantCallbackOutcome> {
+    let result = ctx
+        .ports
+        .telegram
+        .send_inline_keyboard(
+            &ctx.config.bot.bot_token,
+            req.chat_id,
+            text,
+            rows,
+            SendLane::Interactive,
+        )
+        .await?;
+    if result.success {
+        ctx.assistant.borrow_mut().clear_proposals(req.user_id);
+        retire_inline_controls(ctx.ports, ctx.config, req.chat_id, req.callback_message_id).await;
+    } else {
+        send_private_text_safe(ctx.ports, ctx.config, req.chat_id, text).await?;
+    }
+    Ok(AssistantCallbackOutcome::Handled)
+}
+
+/// Bind callbacks only to a confirmation Telegram actually accepted. A failed
+/// send must leave the offer usable and must never create a phantom wizard.
+async fn open_confirmation(
+    ctx: crate::assistant::AssistantContext<'_>,
+    req: crate::assistant::AssistantCallbackRequest<'_>,
+    mut session: SetupSessionState,
+    text: &str,
+    rows: &[Vec<InlineButton>],
+) -> BotResult<AssistantCallbackOutcome> {
+    let user_id = req.user_id;
+    if ctx
+        .state
+        .borrow()
+        .persistent
+        .setup_sessions
+        .contains_key(&user_id.to_string())
+    {
+        return Ok(AssistantCallbackOutcome::Handled);
+    }
+    if ctx.state.borrow().is_assistant_mode_enabled(user_id) {
+        let target = if session.assistant_address_target == "private" {
+            "🔔 Налаштування сповіщень для цього чату"
+        } else {
+            "📣 Налаштування сповіщень для каналу чи групи"
+        };
+        crate::fsm::send_main_menu(ctx.state, ctx.ports, ctx.config, req.chat_id, target).await?;
+    }
+    let rendered = ctx
+        .ports
+        .telegram
+        .send_inline_keyboard(
+            &ctx.config.bot.bot_token,
+            req.chat_id,
+            text,
+            rows,
+            SendLane::Interactive,
+        )
+        .await?;
+    let Some(mid) = rendered.message_id.filter(|&id| rendered.success && id > 0) else {
+        send_private_text_safe(
+            ctx.ports,
+            ctx.config,
+            req.chat_id,
+            "Не вдалося показати підтвердження. Натисніть кнопку під відповіддю ще раз.",
+        )
+        .await?;
+        return Ok(AssistantCallbackOutcome::Handled);
+    };
+    session.setup_wizard_message_id = Some(mid);
+    ctx.state.borrow_mut().upsert_setup_session(session.clone());
+    leave_assistant_mode_for_navigation(ctx.state, ctx.assistant, ctx.ports, user_id).await?;
+    retire_inline_controls(ctx.ports, ctx.config, req.chat_id, req.callback_message_id).await;
+    if session.group_only_setup {
+        Ok(AssistantCallbackOutcome::StartGroupConfirmation { session })
+    } else {
+        Ok(AssistantCallbackOutcome::StartAddressConfirmation { session })
+    }
 }
 
 /// Handles clicks on `asst:addr:<private|channel>:<token>` (and legacy `assistant_address:*`).
@@ -611,56 +825,65 @@ pub async fn try_handle_assistant_address_callback(
         None,
         true,
     );
-    assistant.borrow_mut().clear_proposals(user_id);
-    answer_callback_safe(
-        ports,
-        config,
-        callback_id,
-        Some("Перевірте адресу та групу."),
-    )
-    .await;
-    let _ = leave_assistant_mode_for_navigation(state, assistant, ports, user_id).await?;
-
-    let mut owned_address: Option<DtekDataApiSubscription> = None;
-    if config.data_api_configured() {
-        if let Some(ref api) = ports.data_api {
-            if let Ok(page) = api.get_subscriptions(user_id, 0, 100).await {
-                owned_address = page.subscriptions.into_iter().find(|row| {
-                    row.source_id == proposal.address.source_id
-                        && row.settlement == proposal.address.settlement
-                        && row.street == proposal.address.street
-                        && row.building == proposal.address.building
-                });
-                if owned_address.is_none()
-                    && page.user.address_limit > 0
-                    && page.total >= page.user.address_limit
-                {
-                    let msg = format!(
-                        "Досягнуто ліміт збережених адрес ({}/{}). Видаліть одну зі старих адрес у «Мої адреси», щоб додати нову.",
-                        page.total, page.user.address_limit
-                    );
-                    let _ = send_private_text_safe(ports, config, chat_id, &msg).await?;
-                    return Ok(AssistantCallbackOutcome::Handled);
-                }
+    answer_callback_safe(ports, config, callback_id, Some("Перевіряю адресу…")).await;
+    let owned_address = match address_access(ctx, user_id, &proposal.address).await {
+        AddressAccess::Existing(row) if !row.enabled || !row.monitoring_active => {
+            if leave_assistant_mode_for_navigation(state, assistant, ports, user_id).await? {
+                crate::fsm::send_main_menu(state, ports, config, chat_id, MAIN_MENU_SAVED_BUTTON)
+                    .await?;
             }
-        }
-    }
-
-    if let Some(ref owned) = owned_address {
-        if !owned.enabled || !owned.monitoring_active {
-            let notice = if !owned.enabled {
-                "Сповіщення ще не підключено: адресу призупинено для всіх чатів. Натисніть «Увімкнути адресу», потім знову напишіть її помічнику та оберіть спосіб сповіщень."
+            retire_inline_controls(ports, config, chat_id, callback_message_id).await;
+            let notice = if !row.enabled {
+                "Цю адресу призупинено для всіх чатів. Увімкніть її та оберіть чат."
             } else {
-                "Сповіщення ще не підключено: збір даних цієї адреси призупинено адміністратором. Зверніться до адміністратора; після відновлення збору можна підключити сповіщення."
+                "Збір даних цієї адреси призупинено. Зверніться до адміністратора."
             };
             return Ok(AssistantCallbackOutcome::OwnedAddressPaused {
-                address: owned.clone(),
-                notice: notice.to_string(),
+                address: *row,
+                notice: notice.to_owned(),
             });
         }
-    }
+        AddressAccess::Existing(row) => Some(*row),
+        AddressAccess::New => None,
+        AddressAccess::Full(used, limit) => {
+            let text = format!(
+                "Збережено {used} із {limit} адрес. Оберіть збережену адресу або підключіть графік за групою. Для цього не потрібне вільне місце."
+            );
+            return offer_alternatives(
+                ctx,
+                req,
+                &text,
+                &[
+                    vec![InlineButton::callback(
+                        MAIN_MENU_SAVED_BUTTON,
+                        "shared:list:0",
+                    )],
+                    vec![InlineButton::callback(
+                        MAIN_MENU_GROUP_BUTTON,
+                        "manage:known_group:0",
+                    )],
+                ],
+            )
+            .await;
+        }
+        AddressAccess::Disabled => {
+            send_private_text_safe(ports, config, chat_id,
+                "Додавання адрес для вашого облікового запису вимкнено. Зверніться до адміністратора.").await?;
+            return Ok(AssistantCallbackOutcome::Handled);
+        }
+        AddressAccess::Unavailable => {
+            send_private_text_safe(
+                ports,
+                config,
+                chat_id,
+                "Не вдалося перевірити збережені адреси. Спробуйте ще раз за хвилину.",
+            )
+            .await?;
+            return Ok(AssistantCallbackOutcome::Handled);
+        }
+    };
 
-    let mut session = SetupSessionState {
+    let session = SetupSessionState {
         user_id,
         chat_id,
         region_id: Some(region.clone()),
@@ -672,13 +895,8 @@ pub async fn try_handle_assistant_address_callback(
         assistant_address_target: target_mode.to_string(),
         assistant_funnel_id: Some(proposal.funnel_id.clone()),
         binding_shared_address_id: owned_address.as_ref().map_or(0, |a| a.id),
-        setup_wizard_message_id: Some(proposal.message_id),
-        updated_at_utc: Utc::now(),
         ..SetupSessionState::default()
     };
-
-    let session_key = user_id.to_string();
-    state.borrow_mut().upsert_setup_session(session.clone());
 
     let region_label = config.region_display_name(&region);
     let addr_label = build_address_label(
@@ -687,56 +905,55 @@ pub async fn try_handle_assistant_address_callback(
         &proposal.address.street,
         &proposal.address.building,
     );
-    let confirm_text = format!(
-        "Перевірте адресу:\n🏠 {}\n\nПідтвердити цю адресу?",
-        sanitize_for_telegram_html(&addr_label)
-    );
+    let question = if owned_address.is_some() {
+        "Використати збережену адресу?"
+    } else {
+        "Перевірте адресу"
+    };
+    let confirm_text = format!("{question}\n🏠 {}", sanitize_for_telegram_html(&addr_label));
     let rows = vec![
         vec![InlineButton::callback(
             "✅ Підтвердити адресу",
             "setup:confirm:ok",
         )],
-        vec![InlineButton::callback("❌ Скасувати", "setup:cancel:1")],
+        vec![
+            InlineButton::callback("Змінити будинок", "setup:confirm:house"),
+            InlineButton::callback(
+                if proposal.address.street.is_empty() {
+                    "Змінити місто"
+                } else {
+                    "Змінити вулицю"
+                },
+                "setup:confirm:street",
+            ),
+        ],
+        vec![InlineButton::callback("Скасувати", "setup:cancel:1")],
     ];
-    let rendered = ports
-        .telegram
-        .send_inline_keyboard(
-            &config.bot.bot_token,
-            chat_id,
-            &confirm_text,
-            &rows,
-            SendLane::Interactive,
-        )
-        .await?;
+    open_confirmation(ctx, req, session, &confirm_text, &rows).await
+}
 
-    if !rendered.success {
-        {
-            let mut st = state.borrow_mut();
-            st.persistent.setup_sessions.remove(&session_key);
-            st.state_dirty = true;
-        }
-        let _ = send_private_text_safe(
-            ports,
-            config,
-            chat_id,
-            "Не вдалося відкрити підтвердження адреси. Запитайте адресу помічника ще раз.",
-        )
-        .await?;
-        return Ok(AssistantCallbackOutcome::Handled);
-    }
-
-    if let Some(new_mid) = rendered.message_id.filter(|&id| id > 0) {
-        session.setup_wizard_message_id = Some(new_mid);
-        session.house_keyboard_message_id = None;
-        let mut st = state.borrow_mut();
-        if let Some(live) = st.persistent.setup_sessions.get_mut(&session_key) {
-            live.setup_wizard_message_id = Some(new_mid);
-            live.house_keyboard_message_id = None;
-            st.state_dirty = true;
-        }
-    }
-
-    Ok(AssistantCallbackOutcome::StartAddressConfirmation { session })
+pub(crate) fn group_confirmation(
+    config: &BotRuntimeConfig,
+    region: &str,
+    group_key: &str,
+    target_mode: &str,
+) -> (String, Vec<Vec<InlineButton>>) {
+    let (question, confirm) = if target_mode == "private" {
+        ("Підключити графік у цьому чаті?", "🔔 Підключити тут")
+    } else {
+        ("Підключити графік у канал чи групу?", "Далі до вибору чату")
+    };
+    let confirm_text = format!(
+        "{question}\n📍 {}\n🔌 {}\n\nБез адреси бот не відстежує зміну групи будинку.",
+        sanitize_for_telegram_html(&config.region_display_name(region)),
+        sanitize_for_telegram_html(&build_manual_group_label(group_key))
+    );
+    let rows = vec![
+        vec![InlineButton::callback(confirm, "setup:group:1")],
+        vec![InlineButton::callback("Змінити групу", "setup:back:now")],
+        vec![InlineButton::callback("Скасувати", "setup:cancel:1")],
+    ];
+    (confirm_text, rows)
 }
 
 /// Handles clicks on `asst:grp:<private|channel>:<token>` (and legacy `assistant_group:*`).
@@ -835,17 +1052,61 @@ pub async fn try_handle_assistant_group_callback(
         None,
         true,
     );
-    assistant.borrow_mut().clear_proposals(user_id);
-    answer_callback_safe(
-        ports,
-        config,
-        callback_id,
-        Some("Підтвердьте регіон та групу."),
-    )
-    .await;
-    let _ = leave_assistant_mode_for_navigation(state, assistant, ports, user_id).await?;
+    answer_callback_safe(ports, config, callback_id, Some("Перевіряю групу…")).await;
+    let group_key = &proposal.group.group;
+    match assistant_group_is_active(ports, config, &region, group_key).await {
+        Some(true) => {}
+        Some(false) => {
+            return offer_alternatives(ctx, req,
+                "Цієї групи вже немає в актуальному графіку. Оберіть іншу групу або перевірте адресу.",
+                &[
+                    vec![InlineButton::callback("🔢 Обрати групу", "manage:known_group:0")],
+                    vec![InlineButton::callback("🏠 За адресою", "manage:add:0")],
+                ],
+            ).await;
+        }
+        None => {
+            send_private_text_safe(
+                ports,
+                config,
+                chat_id,
+                "Не вдалося перевірити актуальні групи. Повторіть вибір під відповіддю за хвилину.",
+            )
+            .await?;
+            return Ok(AssistantCallbackOutcome::Handled);
+        }
+    }
 
-    let mut session = SetupSessionState {
+    if target_mode == "private" {
+        let existing = {
+            let st = state.borrow();
+            st.persistent
+                .subscriptions
+                .values()
+                .find(|sub| {
+                    sub.owner_user_id == user_id
+                        && sub.channel_chat_id == chat_id.to_string()
+                        && sub.message_thread_id.is_none()
+                        && sub.region_id == region
+                        && sub.is_group_only()
+                        && sub.manual_group_key.as_ref() == Some(group_key)
+                })
+                .map(|sub| build_manage_target_payload(&sub.subscription_id, 0))
+        };
+        if let Some(target) = existing {
+            return offer_alternatives(
+                ctx,
+                req,
+                "Цей графік уже додано в особистий чат.",
+                &[vec![InlineButton::callback(
+                    "⚙️ Налаштування графіка",
+                    format!("manage:open:{target}"),
+                )]],
+            )
+            .await;
+        }
+    }
+    let session = SetupSessionState {
         user_id,
         chat_id,
         region_id: Some(region.clone()),
@@ -855,68 +1116,14 @@ pub async fn try_handle_assistant_group_callback(
         group_only_setup: true,
         use_chat_fallback_mode: true,
         step: SetupStep::AwaitGroupOnly,
-        setup_manual_group_key: proposal.group.group.clone(),
-        group_candidates: vec![proposal.group.group.clone()],
+        setup_manual_group_key: group_key.clone(),
+        group_candidates: vec![group_key.clone()],
         assistant_address_target: target_mode.to_string(),
-        setup_wizard_message_id: Some(proposal.message_id),
         assistant_funnel_id: Some(proposal.funnel_id.clone()),
-        updated_at_utc: Utc::now(),
         ..SetupSessionState::default()
     };
-
-    state.borrow_mut().upsert_setup_session(session.clone());
-
-    let confirm_text = format!(
-        "Регіон: {}\n{}\n\nПідключити сповіщення за цією групою?\n⚠️ Підписка без адреси не отримує сповіщення про зміну групи.",
-        sanitize_for_telegram_html(&config.region_display_name(&region)),
-        sanitize_for_telegram_html(&build_manual_group_label(&proposal.group.group))
-    );
-    let rows = vec![
-        vec![InlineButton::callback(
-            "✅ Підтвердити групу",
-            "setup:group:1",
-        )],
-        vec![InlineButton::callback("❌ Скасувати", "setup:cancel:1")],
-    ];
-    let rendered = ports
-        .telegram
-        .send_inline_keyboard(
-            &config.bot.bot_token,
-            chat_id,
-            &confirm_text,
-            &rows,
-            SendLane::Interactive,
-        )
-        .await?;
-
-    if !rendered.success {
-        {
-            let mut st = state.borrow_mut();
-            st.persistent.setup_sessions.remove(&session_key);
-            st.state_dirty = true;
-        }
-        let _ = send_private_text_safe(
-            ports,
-            config,
-            chat_id,
-            "Не вдалося відкрити підтвердження. Запитайте графік групи помічника ще раз.",
-        )
-        .await?;
-        return Ok(AssistantCallbackOutcome::Handled);
-    }
-
-    if let Some(new_mid) = rendered.message_id.filter(|&id| id > 0) {
-        session.setup_wizard_message_id = Some(new_mid);
-        session.house_keyboard_message_id = None;
-        let mut st = state.borrow_mut();
-        if let Some(live) = st.persistent.setup_sessions.get_mut(&session_key) {
-            live.setup_wizard_message_id = Some(new_mid);
-            live.house_keyboard_message_id = None;
-            st.state_dirty = true;
-        }
-    }
-
-    Ok(AssistantCallbackOutcome::StartGroupConfirmation { session })
+    let (confirm_text, rows) = group_confirmation(config, &region, group_key, target_mode);
+    open_confirmation(ctx, req, session, &confirm_text, &rows).await
 }
 
 /// Handles clicks on `asst:choice:<token>:<index>` (and legacy `assistant_choice:*`).
@@ -1008,22 +1215,33 @@ pub async fn try_handle_assistant_choice_callback(
         return Ok(AssistantCallbackOutcome::Handled);
     }
 
-    assistant.borrow_mut().choice_proposals.remove(&user_id);
     answer_callback_safe(ports, config, callback_id, Some("Перевіряю адресу…")).await;
-    let _ = ports
-        .telegram
-        .remove_inline_keyboard(
-            &config.bot.bot_token,
-            chat_id,
-            proposal.message_id,
-            SendLane::Interactive,
-        )
-        .await;
+    resolve_choice(ctx, user_id, &proposal, &chosen).await?;
+    Ok(AssistantCallbackOutcome::Handled)
+}
 
+pub(super) async fn resolve_choice(
+    ctx: crate::assistant::AssistantContext<'_>,
+    user_id: i64,
+    proposal: &AssistantChoiceProposal,
+    chosen: &AssistantAddressChoice,
+) -> BotResult<()> {
+    // Telegram's callback acknowledgement yields control. A newer query or
+    // navigation may already have superseded this set of choices.
+    let active = || {
+        ctx.assistant
+            .borrow()
+            .choice_proposals
+            .get(&user_id)
+            .is_some_and(|current| current.token == proposal.token)
+    };
+    if !active() || proposal.expires_at_utc <= Utc::now() {
+        return Ok(());
+    }
     let _ = handle_assistant_command(
         ctx,
         crate::assistant::AssistantCommandInput {
-            chat_id,
+            chat_id: proposal.chat_id,
             user_id,
             raw_question: chosen.follow_up.as_deref().unwrap_or(&chosen.label),
             is_implicit_request: false,
@@ -1034,7 +1252,12 @@ pub async fn try_handle_assistant_choice_callback(
     )
     .await?;
 
-    Ok(AssistantCallbackOutcome::Handled)
+    // Keep the keyboard usable on a temporary error. A successful lookup
+    // replaces the choices or explicitly invalidates the previous actions.
+    if !active() {
+        retire_inline_controls(ctx.ports, ctx.config, proposal.chat_id, proposal.message_id).await;
+    }
+    Ok(())
 }
 
 /// Durably records `FunnelStage::FirstDelivery` once after Telegram accepts a subscription's first post.
@@ -1106,11 +1329,14 @@ pub async fn validate_assistant_address_target(
     let mut allowed = session.user_id > 0 && session.chat_id == session.user_id;
     let ttype = target_type.unwrap_or("").trim().to_ascii_lowercase();
     if ttype == "private" {
-        allowed &= target_id.trim() == session.user_id.to_string();
-    } else if matches!(
-        ttype.as_str(),
-        "channel" | "group" | "supergroup" | "private_group" | "private_supergroup"
-    ) {
+        allowed &= session.assistant_address_target == "private"
+            && target_id.trim() == session.user_id.to_string();
+    } else if session.assistant_address_target == "channel"
+        && matches!(
+            ttype.as_str(),
+            "channel" | "group" | "supergroup" | "private_group" | "private_supergroup"
+        )
+    {
         let member = ports
             .telegram
             .get_chat_member(&config.bot.bot_token, target_id, session.user_id)
@@ -1133,7 +1359,11 @@ pub async fn validate_assistant_address_target(
         ports,
         config,
         session.chat_id,
-        "Підключити групу або канал може лише їхній адміністратор. Особисті сповіщення доступні у вашому чаті з ботом.",
+        if session.assistant_address_target == "private" {
+            "Ви обрали особисті сповіщення. Вони доступні лише у вашому чаті з ботом."
+        } else {
+            "Ви обрали канал чи групу. Підключити чат може лише його адміністратор."
+        },
     )
     .await?;
     Ok(false)
@@ -1155,4 +1385,317 @@ fn generate_proposal_token() -> String {
     let mut bytes = [0u8; 16];
     rand::thread_rng().fill_bytes(&mut bytes);
     hex::encode(bytes)
+}
+
+#[cfg(test)]
+mod setup_tests {
+    use super::*;
+    use crate::assistant::{AssistantCallbackRequest, AssistantContext};
+    use crate::state::BotRuntimeState;
+    use crate::test_doubles::{MockBotHarness, RecordedTelegramCall};
+    use dtek_core::models::{DtekDataApiRegionSchedule, DtekDataApiUser};
+    use serde_json::json;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn config() -> BotRuntimeConfig {
+        let mut config = BotRuntimeConfig::default();
+        config.data_api.enabled = true;
+        config.data_api.base_url = "https://example.invalid".into();
+        config.data_api.service_token = "fixture".into();
+        config
+            .bot
+            .region_sources
+            .insert("kyiv".into(), "https://example.invalid/kyiv".into());
+        config.bot.regions_without_city = vec!["kyiv".into()];
+        config
+    }
+
+    fn req(data: &str) -> AssistantCallbackRequest<'_> {
+        AssistantCallbackRequest {
+            chat_id: 42,
+            user_id: 42,
+            chat_type: Some("private"),
+            callback_id: "cb",
+            callback_message_id: 77,
+            callback_data: Some(data),
+        }
+    }
+
+    fn full_account(harness: &MockBotHarness) {
+        harness.data_api.users.lock().insert(
+            42,
+            DtekDataApiUser {
+                telegram_id: 42,
+                enabled: true,
+                address_count: 5,
+                address_limit: 5,
+                ..Default::default()
+            },
+        );
+        harness.data_api.subscriptions.lock().insert(
+            42,
+            (1..=5)
+                .map(|id| DtekDataApiSubscription {
+                    id,
+                    source_id: "dtek-kyiv".into(),
+                    street: "Хрещатик".into(),
+                    building: id.to_string(),
+                    enabled: true,
+                    monitoring_active: true,
+                    ..Default::default()
+                })
+                .collect(),
+        );
+    }
+
+    fn address(building: &str) -> AssistantAddressProposal {
+        AssistantAddressProposal {
+            token: "token".into(),
+            chat_id: 42,
+            message_id: 77,
+            address: AssistantAddressCandidate {
+                source_id: "dtek-kyiv".into(),
+                settlement: String::new(),
+                street: "Хрещатик".into(),
+                building: building.into(),
+            },
+            expires_at_utc: Utc::now() + Duration::minutes(1),
+            funnel_id: "test".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_suggestion_can_be_corrected_only_in_the_owners_chat() -> TestResult {
+        let harness = MockBotHarness::new();
+        let state = Rc::new(RefCell::new(BotRuntimeState::new().0));
+        let assistant = Rc::new(RefCell::new(AssistantRuntime::default()));
+        let ctx = AssistantContext {
+            state: &state,
+            assistant: &assistant,
+            ports: &harness.ports(),
+            config: &config(),
+        };
+        assistant
+            .borrow_mut()
+            .address_proposals
+            .insert(42, address("1"));
+        let reply = AssistantAddressReply {
+            text: "Уточніть будинок".into(),
+            address: Some(address("").address),
+            group: None,
+            choices: None,
+            clear_previous_actions: false,
+        };
+        assert!(!deliver_assistant_reply(ctx, 43, 42, &reply.text, &reply, None).await?);
+        assert!(harness.telegram.recorded_calls().is_empty());
+        assert!(deliver_assistant_reply(ctx, 42, 42, &reply.text, &reply, None).await?);
+        assert!(assistant.borrow().address_proposals.is_empty());
+        assert!(harness
+            .telegram
+            .recorded_calls()
+            .iter()
+            .any(|call| matches!(
+                call, RecordedTelegramCall::SendInlineKeyboard {rows, ..}
+                    if rows.iter().flatten().any(|btn| matches!(btn,
+                    InlineButton::Callback {data, ..} if data == "manage:add:0"))
+            )));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn full_account_reuses_the_owned_address_and_restores_navigation() -> TestResult {
+        let harness = MockBotHarness::new();
+        full_account(&harness);
+        let state = Rc::new(RefCell::new(BotRuntimeState::new().0));
+        let assistant = Rc::new(RefCell::new(AssistantRuntime::default()));
+        let ctx = AssistantContext {
+            state: &state,
+            assistant: &assistant,
+            ports: &harness.ports(),
+            config: &config(),
+        };
+        let click = req("asst:addr:private:token");
+        assistant
+            .borrow_mut()
+            .address_proposals
+            .insert(42, address("6"));
+        try_handle_assistant_callback(ctx, click).await?;
+        assert!(state.borrow().persistent.setup_sessions.is_empty());
+        assert!(harness.telegram.recorded_calls().iter().any(|call| matches!(
+            call, RecordedTelegramCall::SendInlineKeyboard {text, rows, ..}
+            if text.contains("5 із 5") && rows.iter().flatten().any(|btn| matches!(btn, InlineButton::Callback{data, ..} if data == "manage:known_group:0"))
+        )));
+        state.borrow_mut().set_assistant_mode_enabled(42, true);
+        assistant
+            .borrow_mut()
+            .address_proposals
+            .insert(42, address("5"));
+        assert!(matches!(try_handle_assistant_callback(ctx, click).await?,
+            AssistantCallbackOutcome::StartAddressConfirmation{session} if session.binding_shared_address_id == 5
+                && session.setup_line_id.is_empty() && session.setup_manual_group_key.is_empty()
+        ));
+        assert!(!state.borrow().is_assistant_mode_enabled(42));
+        assert!(harness.telegram.recorded_calls().iter().any(|call| matches!(
+            call, RecordedTelegramCall::SendReplyKeyboard{buttons, ..}
+                if buttons == &crate::fsm::build_main_menu_buttons(&state.borrow(), ctx.config, 42)
+        )));
+        assert_eq!(harness.data_api.subscriptions.lock()[&42].len(), 5);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_delivery_and_paused_address_do_not_start_a_wizard() -> TestResult {
+        let harness = MockBotHarness::new();
+        full_account(&harness);
+        let state = Rc::new(RefCell::new(BotRuntimeState::new().0));
+        let assistant = Rc::new(RefCell::new(AssistantRuntime::default()));
+        let ctx = AssistantContext {
+            state: &state,
+            assistant: &assistant,
+            ports: &harness.ports(),
+            config: &config(),
+        };
+        let click = req("asst:addr:private:token");
+        assistant
+            .borrow_mut()
+            .address_proposals
+            .insert(42, address("1"));
+        harness.telegram.fail_chats_403.lock().push("42".into());
+        try_handle_assistant_callback(ctx, click).await?;
+        assert!(state.borrow().persistent.setup_sessions.is_empty());
+        assert!(assistant.borrow().address_proposals.contains_key(&42));
+        harness.telegram.fail_chats_403.lock().clear();
+        harness
+            .data_api
+            .users
+            .lock()
+            .get_mut(&42)
+            .ok_or("missing user fixture")?
+            .enabled = false;
+        try_handle_assistant_callback(ctx, click).await?;
+        assert!(state.borrow().persistent.setup_sessions.is_empty());
+        harness
+            .data_api
+            .users
+            .lock()
+            .get_mut(&42)
+            .ok_or("missing user fixture")?
+            .enabled = true;
+        harness
+            .data_api
+            .subscriptions
+            .lock()
+            .get_mut(&42)
+            .ok_or("missing user fixture")?[0]
+            .enabled = false;
+        assert!(matches!(
+            try_handle_assistant_callback(ctx, click).await?,
+            AssistantCallbackOutcome::OwnedAddressPaused { .. }
+        ));
+        assert!(state.borrow().persistent.setup_sessions.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn group_click_checks_the_active_catalog_and_owner_without_using_an_address_slot(
+    ) -> TestResult {
+        let harness = MockBotHarness::new();
+        full_account(&harness);
+        let state = Rc::new(RefCell::new(BotRuntimeState::new().0));
+        let assistant = Rc::new(RefCell::new(AssistantRuntime::default()));
+        let ctx = AssistantContext {
+            state: &state,
+            assistant: &assistant,
+            ports: &harness.ports(),
+            config: &config(),
+        };
+        let click = req("asst:grp:private:token");
+        let proposal = AssistantGroupProposal {
+            token: "token".into(),
+            chat_id: 42,
+            message_id: 77,
+            group: AssistantGroupCandidate {
+                source_id: "dtek-kyiv".into(),
+                group: "GPV3.2".into(),
+            },
+            expires_at_utc: Utc::now() + Duration::minutes(1),
+            funnel_id: "test".into(),
+        };
+        assistant
+            .borrow_mut()
+            .group_proposals
+            .insert(42, proposal.clone());
+        try_handle_assistant_callback(
+            ctx,
+            AssistantCallbackRequest {
+                chat_id: 43,
+                ..click
+            },
+        )
+        .await?;
+        assert!(harness.data_api.get_region_calls.lock().is_empty());
+        try_handle_assistant_callback(ctx, click).await?;
+        assert!(assistant.borrow().group_proposals.contains_key(&42));
+        let mut region = DtekDataApiRegionSchedule {
+            source_id: "dtek-kyiv".into(),
+            fact: json!({"data":{"1735689600":{"GPV13.2":{"1":"yes"}}}}),
+            preset: json!({"sch_names":{"GPV3.2":"Група 3.2"}}),
+            ..Default::default()
+        };
+        harness
+            .data_api
+            .regions
+            .lock()
+            .insert("dtek-kyiv".into(), region.clone());
+        try_handle_assistant_callback(ctx, click).await?;
+        assert!(state.borrow().persistent.setup_sessions.is_empty());
+        assert!(!assistant.borrow().group_proposals.contains_key(&42));
+        region.fact["data"]["1735689600"]["GPV3.2"] = json!({"1":"yes"});
+        harness
+            .data_api
+            .regions
+            .lock()
+            .insert("dtek-kyiv".into(), region);
+        assistant
+            .borrow_mut()
+            .group_proposals
+            .insert(42, proposal.clone());
+        state.borrow_mut().persistent.subscriptions.insert(
+            "local".into(),
+            ChannelSubscriptionState {
+                subscription_id: "local".into(),
+                owner_user_id: 42,
+                channel_chat_id: "42".into(),
+                region_id: "kyiv".into(),
+                manual_group_key: Some("GPV3.2".into()),
+                ..Default::default()
+            },
+        );
+        try_handle_assistant_callback(ctx, click).await?;
+        assert!(state.borrow().persistent.setup_sessions.is_empty());
+        assert!(harness.telegram.recorded_calls().iter().any(|call| matches!(
+            call, RecordedTelegramCall::SendInlineKeyboard{rows, ..} if rows.iter().flatten().any(|btn| matches!(btn,
+            InlineButton::Callback {data, ..} if data == "manage:open:local|0"))
+        )));
+        assistant.borrow_mut().group_proposals.insert(42, proposal);
+        let outcome = try_handle_assistant_callback(ctx, req("asst:grp:channel:token")).await?;
+        let AssistantCallbackOutcome::StartGroupConfirmation { session } = outcome else {
+            return Err("expected a group confirmation".into());
+        };
+        assert!(session.group_only_setup);
+        assert_eq!(session.binding_shared_address_id, 0);
+        assert!(
+            !validate_assistant_address_target(
+                ctx.ports,
+                ctx.config,
+                &session,
+                "42",
+                Some("private")
+            )
+            .await?
+        );
+        assert_eq!(harness.data_api.subscriptions.lock()[&42].len(), 5);
+        Ok(())
+    }
 }

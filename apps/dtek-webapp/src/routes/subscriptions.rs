@@ -371,14 +371,11 @@ pub async fn post_settings(State(state): State<Arc<WebAppState>>, req: Request) 
         state
             .template_backend
             .unsuitable_for(&catalog, &info, group_keys.as_ref().map(Vec::len));
-    let unsuitable_set: HashSet<&str> = unsuitable.iter().map(String::as_str).collect();
+    // The picker can reduce the region to twelve groups without another request.
 
     let image_templates: Vec<_> = catalog
         .into_iter()
-        .filter(|preset| {
-            !unsuitable_set.contains(preset.id.as_str())
-                && !state.template_backend.is_retired(&preset.id, &info)
-        })
+        .filter(|preset| !state.template_backend.is_retired(&preset.id, &info))
         .collect();
 
     json_ok(&json!({
@@ -388,6 +385,7 @@ pub async fn post_settings(State(state): State<Arc<WebAppState>>, req: Request) 
         "groupLabel": info.group_label,
         "regionId": info.region_id,
         "isAllGroupsSubscription": info.is_all_groups_subscription,
+        "isGroupOnlySubscription": info.is_group_only_subscription,
         "groupKeys": group_keys,
         "unsuitableImageTemplates": unsuitable,
         "settings": info.settings,

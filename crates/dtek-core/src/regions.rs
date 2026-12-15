@@ -99,6 +99,13 @@ pub fn is_oe_region(region_id: Option<&str>) -> bool {
     try_get_oe_region(region_id).is_some()
 }
 
+/// These operators keep retired queue numbers in the preset even after changing
+/// their actual grid. An empty daily feed must not resurrect those numbers.
+#[must_use]
+pub fn needs_published_groups(source_id: &str) -> bool {
+    matches!(source_id, "dtek-kyiv" | "dtek-dnipro")
+}
+
 /// Maps a worker region identifier to its central DTEK Data API `source_id`
 /// (matching `DtekDataApiClient.SourceIdForRegion`).
 pub fn source_id_for_region(region_id: &str) -> Option<&'static str> {

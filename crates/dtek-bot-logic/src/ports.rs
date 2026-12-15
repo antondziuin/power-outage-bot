@@ -133,6 +133,9 @@ pub struct EditPhotoMediaRequest {
 /// Telegram Bot API transport port (`dtek-net`).
 #[async_trait]
 pub trait TelegramPort: Send + Sync {
+    async fn download_voice(&self, _bot_token: &str, _file_id: &str) -> Option<Vec<u8>> {
+        None
+    }
     async fn poll_updates(
         &self,
         bot_token: &str,
@@ -164,6 +167,18 @@ pub trait TelegramPort: Send + Sync {
         bot_token: &str,
         request: SendTextRequest,
     ) -> BotResult<TelegramApiResult>;
+
+    async fn send_publication_text(
+        &self,
+        bot_token: &str,
+        request: SendTextRequest,
+        can_send: &(dyn Fn() -> bool + Send + Sync),
+    ) -> BotResult<TelegramApiResult> {
+        if !can_send() {
+            return Ok(dtek_net::telegram::publication_superseded_result());
+        }
+        self.send_text(bot_token, request).await
+    }
 
     async fn send_reply_keyboard(
         &self,
@@ -208,11 +223,50 @@ pub trait TelegramPort: Send + Sync {
         request: SendPhotoRequest,
     ) -> BotResult<TelegramApiResult>;
 
+    /// A publication can be invalidated while waiting for a chat or a transport permit.
+    async fn send_publication_photo(
+        &self,
+        bot_token: &str,
+        request: SendPhotoRequest,
+        can_send: &(dyn Fn() -> bool + Send + Sync),
+    ) -> BotResult<TelegramApiResult> {
+        if !can_send() {
+            return Ok(dtek_net::telegram::publication_superseded_result());
+        }
+        self.send_photo(bot_token, request).await
+    }
+
     async fn edit_photo_media(
         &self,
         bot_token: &str,
         request: EditPhotoMediaRequest,
     ) -> BotResult<TelegramApiResult>;
+
+    async fn edit_publication_photo(
+        &self,
+        bot_token: &str,
+        request: EditPhotoMediaRequest,
+        can_send: &(dyn Fn() -> bool + Send + Sync),
+    ) -> BotResult<TelegramApiResult> {
+        if !can_send() {
+            return Ok(dtek_net::telegram::publication_superseded_result());
+        }
+        self.edit_photo_media(bot_token, request).await
+    }
+
+    async fn edit_schedule_message(
+        &self,
+        bot_token: &str,
+        edit: dtek_net::telegram::ScheduleMessageEdit<'_>,
+        lane: SendLane,
+        can_send: &(dyn Fn() -> bool + Send + Sync),
+    ) -> BotResult<TelegramApiResult> {
+        if !can_send() {
+            return Ok(dtek_net::telegram::publication_superseded_result());
+        }
+        self.edit_message_caption(bot_token, edit.chat_id, edit.message_id, edit.body, lane)
+            .await
+    }
 
     async fn edit_message_caption(
         &self,
@@ -375,6 +429,15 @@ pub trait DataApiPort: Send + Sync {
         subscription_id: i64,
     ) -> BotResult<DtekDataApiSubscription>;
 
+    /// Required immediately before committing an address-specific notification.
+    async fn get_subscription_fresh(
+        &self,
+        telegram_id: i64,
+        subscription_id: i64,
+    ) -> BotResult<DtekDataApiSubscription> {
+        self.get_subscription(telegram_id, subscription_id).await
+    }
+
     async fn create_subscription(
         &self,
         telegram_id: i64,
@@ -401,6 +464,18 @@ pub trait DataApiPort: Send + Sync {
         telegram_id: i64,
         blocked: bool,
     ) -> BotResult<DtekDataApiTelegramStatusResult>;
+
+    /// Read the building before the user confirms a new address. A preview
+    /// must never create a shared subscription or consume an address slot.
+    async fn get_setup_address_state(
+        &self,
+        _source_id: &str,
+        _settlement: &str,
+        _street: &str,
+        _building: &str,
+    ) -> BotResult<Option<DtekDataApiSubscription>> {
+        Ok(None)
+    }
 
     async fn get_region(&self, source_id: &str) -> BotResult<DtekDataApiRegionSchedule>;
 
@@ -514,6 +589,16 @@ pub trait ScheduleCollectorPort: Send + Sync {
 /// Schedule PNG renderer port (`dtek-render` `chrome-headless-shell` CDP only, ADR-003).
 #[async_trait]
 pub trait DayRendererPort: Send + Sync {
+    /// None lets a text-only renderer fall back to a caption correction.
+    async fn render_withdrawal(
+        &self,
+        _day: chrono::NaiveDate,
+        _options: &TelegramChannelOutageBotOptions,
+        _base: &Path,
+    ) -> BotResult<Option<Vec<u8>>> {
+        Ok(None)
+    }
+
     async fn warm_up(
         &self,
         options: &TelegramChannelOutageBotOptions,
@@ -897,6 +982,36 @@ pub trait DataApiStateStorePort: Send + Sync {
 /// WebApp inbox, and resolved-schedule audit DB).
 #[async_trait]
 pub trait OperationalStoresPort: Send + Sync {
+    /// Aggregate metadata only. Unavailable diagnostics must not imply an empty queue.
+    async fn queue_notice(
+        &self,
+        _path: &Path,
+        _scope: &str,
+        _recipient: &str,
+        _at: DateTime<Utc>,
+        _rejected: Option<dtek_storage::queue_alerts::Notice>,
+    ) -> BotResult<Option<dtek_storage::queue_alerts::Notice>> {
+        Ok(None)
+    }
+
+    async fn record_setup_progress(
+        &self,
+        _path: &Path,
+        _id: &str,
+        _stage: dtek_storage::setup_attempts::Progress,
+        _at: DateTime<Utc>,
+    ) -> BotResult<()> {
+        Ok(())
+    }
+
+    async fn queue_health(
+        &self,
+        _path: &Path,
+        _now: DateTime<Utc>,
+    ) -> BotResult<Option<QueueHealth>> {
+        Ok(None)
+    }
+
     // ── Interactive Sync Queue ──
     async fn enqueue_interactive_sync(
         &self,
@@ -926,6 +1041,16 @@ pub trait OperationalStoresPort: Send + Sync {
         now_utc: DateTime<Utc>,
     ) -> BotResult<Option<ScheduleReminderClaim>>;
 
+    /// Promote a checked claim to the longer uncertain-delivery window.
+    async fn mark_reminder_sending(
+        &self,
+        _db_path: &Path,
+        _claim: &ScheduleReminderClaim,
+        _now_utc: DateTime<Utc>,
+    ) -> BotResult<bool> {
+        Ok(true)
+    }
+
     async fn acknowledge_reminder(
         &self,
         db_path: &Path,
@@ -940,6 +1065,14 @@ pub trait OperationalStoresPort: Send + Sync {
     ) -> BotResult<()>;
 
     // ── House Outage Notifications ──
+    async fn due_house_outages(
+        &self,
+        _db_path: &Path,
+        _now: DateTime<Utc>,
+    ) -> BotResult<Vec<(String, String)>> {
+        Ok(Vec::new())
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "Matches C# service port method signature directly"
@@ -963,10 +1096,17 @@ pub trait OperationalStoresPort: Send + Sync {
         now_utc: DateTime<Utc>,
     ) -> BotResult<HouseOutageTargetReservationResult>;
 
+    fn notice_expiry_store(
+        &self,
+    ) -> Option<&dtek_storage::house_outage_notifications::HouseOutageNotificationStore> {
+        None
+    }
+
     async fn acknowledge_house_outage(
         &self,
         db_path: &Path,
         claim: &HouseOutageNotificationClaim,
+        expiry: Option<dtek_storage::house_outage_notifications::NoticeExpiry>,
     ) -> BotResult<()>;
 
     async fn acknowledge_house_outage_sibling(
@@ -983,11 +1123,104 @@ pub trait OperationalStoresPort: Send + Sync {
     ) -> BotResult<()>;
 
     // ── Delivery Metrics & Diagnostics ──
+    async fn save_delivery_pass(
+        &self,
+        db_path: &Path,
+        metric: &ScheduleDeliveryMetric,
+        changed: &[ScheduleDeliveryRecipientSnapshot],
+        _fingerprint: &str,
+    ) -> BotResult<()> {
+        self.save_delivery_checkpoint(db_path, metric, changed)
+            .await
+    }
+
+    async fn load_delivery_recovery(
+        &self,
+        _db_path: &Path,
+        _source: &str,
+    ) -> BotResult<Option<dtek_core::models::DeliveryRecovery>> {
+        Ok(None)
+    }
+
+    async fn load_delivery_overview(
+        &self,
+        db_path: &Path,
+    ) -> BotResult<Vec<ScheduleDeliveryMetric>> {
+        self.load_recent_delivery_metrics(db_path, usize::MAX).await
+    }
+
+    async fn load_delivery_history(
+        &self,
+        db_path: &Path,
+        source: &str,
+        page: usize,
+        size: usize,
+    ) -> BotResult<dtek_core::models::DeliveryHistoryPage> {
+        let mut rows = self
+            .load_recent_delivery_metrics(db_path, usize::MAX)
+            .await?;
+        rows.retain(|m| m.source_key == source);
+        let total = rows.len();
+        let offset = dtek_core::models::delivery_page_offset(total, page, size);
+        Ok(dtek_core::models::DeliveryHistoryPage {
+            total,
+            rows: rows.into_iter().skip(offset).take(size).collect(),
+        })
+    }
+
+    async fn load_delivery_update(
+        &self,
+        db_path: &Path,
+        id: &str,
+    ) -> BotResult<Option<(ScheduleDeliveryMetric, usize)>> {
+        let history = self
+            .load_recent_delivery_metrics(db_path, usize::MAX)
+            .await?;
+        Ok(history.iter().find(|m| m.update_id == id).map(|m| {
+            let pos = history
+                .iter()
+                .take_while(|other| other.update_id != id)
+                .filter(|other| other.source_key == m.source_key)
+                .count();
+            (m.clone(), pos)
+        }))
+    }
+
+    async fn load_delivery_page(
+        &self,
+        db_path: &Path,
+        metric: &ScheduleDeliveryMetric,
+        all: bool,
+        page: usize,
+        size: usize,
+    ) -> BotResult<dtek_core::models::DeliveryRecipientsPage> {
+        let rows = self
+            .load_delivery_diagnostics(db_path, &metric.source_key, &metric.update_id)
+            .await?;
+        Ok(dtek_core::models::DeliveryRecipientsPage::paged(
+            rows,
+            metric.detected_at_utc,
+            all,
+            page,
+            size,
+        ))
+    }
+
     async fn save_delivery_metric(
         &self,
         db_path: &Path,
         metric: &ScheduleDeliveryMetric,
     ) -> BotResult<()>;
+
+    /// Persist a pass and its recipient deltas together. Summary-only ports remain usable.
+    async fn save_delivery_checkpoint(
+        &self,
+        db_path: &Path,
+        metric: &ScheduleDeliveryMetric,
+        _changed: &[ScheduleDeliveryRecipientSnapshot],
+    ) -> BotResult<()> {
+        self.save_delivery_metric(db_path, metric).await
+    }
 
     async fn load_recent_delivery_metrics(
         &self,
@@ -1133,6 +1366,9 @@ pub struct AssistantQueryRequest {
     pub is_admin: bool,
     pub include_all_users_context: bool,
     pub subscriptions_summary: String,
+    /// Owned, enabled addresses for private lookup disambiguation only.
+    pub address_hints: Vec<AssistantAddressCandidate>,
+    pub group_hints: Vec<dtek_core::models::AssistantGroupCandidate>,
     pub chosen_address: Option<AssistantAddressCandidate>,
 }
 
@@ -1149,6 +1385,12 @@ pub enum FunnelStage {
 /// AI assistant & OpenAI routing/wizard port (`dtek-ai`).
 #[async_trait]
 pub trait AssistantPort: Send + Sync {
+    fn voice_enabled(&self) -> bool {
+        false
+    }
+    async fn transcribe_voice(&self, _audio: &[u8]) -> Option<String> {
+        None
+    }
     async fn ask_assistant(
         &self,
         request: AssistantQueryRequest,
@@ -1343,3 +1585,13 @@ pub struct BotPorts {
 
 /// Convenience alias for `BTreeMap` of day messages.
 pub type DayMessagesMap = BTreeMap<String, DayMessageState>;
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct QueueHealth {
+    pub setup: Option<dtek_storage::setup_attempts::SetupTotals>,
+    pub pending: i64,
+    pub max_attempts: i64,
+    pub oldest_ready_secs: i64,
+    pub lost_access: i64,
+    pub overdue_house: i64,
+}

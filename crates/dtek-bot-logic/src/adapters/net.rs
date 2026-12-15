@@ -114,6 +114,9 @@ impl TelegramClientAdapter {
 
 #[async_trait]
 impl TelegramPort for TelegramClientAdapter {
+    async fn download_voice(&self, bot_token: &str, file_id: &str) -> Option<Vec<u8>> {
+        self.client.download_voice(bot_token, file_id).await
+    }
     async fn poll_updates(
         &self,
         bot_token: &str,
@@ -189,9 +192,19 @@ impl TelegramPort for TelegramClientAdapter {
         bot_token: &str,
         request: SendTextRequest,
     ) -> BotResult<TelegramApiResult> {
+        self.send_publication_text(bot_token, request, &|| true)
+            .await
+    }
+
+    async fn send_publication_text(
+        &self,
+        bot_token: &str,
+        request: SendTextRequest,
+        can_send: &(dyn Fn() -> bool + Send + Sync),
+    ) -> BotResult<TelegramApiResult> {
         let cancel = CancelOnDrop::new();
         self.client
-            .send_text_message(
+            .send_text_checked(
                 bot_token,
                 &request.chat_id,
                 &request.text,
@@ -203,6 +216,7 @@ impl TelegramPort for TelegramClientAdapter {
                 },
                 map_lane(request.lane),
                 cancel.token(),
+                Some(can_send),
             )
             .await
             .map_err(map_tg_cancel)
@@ -330,14 +344,51 @@ impl TelegramPort for TelegramClientAdapter {
             .map_err(map_tg_cancel)
     }
 
+    async fn send_publication_photo(
+        &self,
+        bot_token: &str,
+        request: SendPhotoRequest,
+        can_send: &(dyn Fn() -> bool + Send + Sync),
+    ) -> BotResult<TelegramApiResult> {
+        let cancel = CancelOnDrop::new();
+        self.client
+            .send_publication_photo(
+                bot_token,
+                NetSendPhotoRequest {
+                    chat_id: &request.chat_id,
+                    image_bytes: &request.png_bytes,
+                    caption: &request.caption,
+                    file_name: &request.file_name,
+                    reply_to_message_id: request.reply_to_message_id,
+                    message_thread_id: request.message_thread_id,
+                    disable_notification: request.disable_notification.then_some(true),
+                },
+                map_lane(request.lane),
+                |_| std::future::ready(Ok(can_send())),
+                cancel.token(),
+            )
+            .await
+            .map_err(map_tg_cancel)
+    }
+
     async fn edit_photo_media(
         &self,
         bot_token: &str,
         request: crate::ports::EditPhotoMediaRequest,
     ) -> BotResult<TelegramApiResult> {
+        self.edit_publication_photo(bot_token, request, &|| true)
+            .await
+    }
+
+    async fn edit_publication_photo(
+        &self,
+        bot_token: &str,
+        request: crate::ports::EditPhotoMediaRequest,
+        can_send: &(dyn Fn() -> bool + Send + Sync),
+    ) -> BotResult<TelegramApiResult> {
         let cancel = CancelOnDrop::new();
         self.client
-            .edit_photo(
+            .edit_photo_checked(
                 bot_token,
                 EditPhotoRequest {
                     chat_id: &request.chat_id,
@@ -348,7 +399,22 @@ impl TelegramPort for TelegramClientAdapter {
                 },
                 map_lane(request.lane),
                 cancel.token(),
+                can_send,
             )
+            .await
+            .map_err(map_tg_cancel)
+    }
+
+    async fn edit_schedule_message(
+        &self,
+        bot_token: &str,
+        edit: dtek_net::telegram::ScheduleMessageEdit<'_>,
+        lane: SendLane,
+        can_send: &(dyn Fn() -> bool + Send + Sync),
+    ) -> BotResult<TelegramApiResult> {
+        let cancel = CancelOnDrop::new();
+        self.client
+            .edit_schedule_message(bot_token, edit, map_lane(lane), cancel.token(), can_send)
             .await
             .map_err(map_tg_cancel)
     }
@@ -782,6 +848,20 @@ impl DataApiPort for DataApiClientAdapter {
         Ok(sub)
     }
 
+    async fn get_subscription_fresh(
+        &self,
+        telegram_id: i64,
+        subscription_id: i64,
+    ) -> BotResult<DtekDataApiSubscription> {
+        // Never repopulate the shared cache from a final pre-send check. An
+        // invalidation may race the response.
+        let cancel = CancelOnDrop::new();
+        self.client
+            .get_subscription(telegram_id, subscription_id, cancel.token())
+            .await
+            .map_err(map_data_api_err)
+    }
+
     async fn create_subscription(
         &self,
         telegram_id: i64,
@@ -855,6 +935,20 @@ impl DataApiPort for DataApiClientAdapter {
             .map_err(map_data_api_err)?;
         self.invalidate_subscription_cache(telegram_id, None);
         Ok(res)
+    }
+
+    async fn get_setup_address_state(
+        &self,
+        source_id: &str,
+        settlement: &str,
+        street: &str,
+        building: &str,
+    ) -> BotResult<Option<DtekDataApiSubscription>> {
+        let cancel = CancelOnDrop::new();
+        self.client
+            .get_setup_address_state(source_id, settlement, street, building, cancel.token())
+            .await
+            .map_err(map_data_api_err)
     }
 
     async fn get_region(&self, source_id: &str) -> BotResult<DtekDataApiRegionSchedule> {
@@ -1069,7 +1163,9 @@ impl CompositeScheduleCollectorAdapter {
         let mykolaiv = MykolaivClient::create(Some(coordinator))
             .map_err(|err| BotLogicError::Collector(err.to_string()))?;
         Ok(Self {
-            collector: Arc::new(CompositeScheduleCollector::new(mykolaiv)),
+            collector: Arc::new(CompositeScheduleCollector::new(
+                mykolaiv.with_tomorrow_confirmation(),
+            )),
         })
     }
 

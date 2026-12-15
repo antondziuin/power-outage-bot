@@ -20,30 +20,33 @@ use crate::fsm::helpers::{
     publication_button_hint, queue_interactive_sync, remember_owner_notified_sync_error,
     resolve_subscription_group_text_for_ui, send_interactive_sync_notice,
     send_or_edit_inline_keyboard, send_private_text_safe, try_build_topic_display_text,
-    try_resolve_owned_subscription_key, LOCAL_PUBLICATION_NOTICE, MANAGE_LIST_PAGE_SIZE,
+    try_resolve_owned_subscription_key, MANAGE_LIST_PAGE_SIZE,
 };
 use crate::fsm::manage::{
     enable_automatic_group, render_legacy_manage_list, render_manage_chat_actions,
 };
 use crate::fsm::navigation::{
-    delete_setup_webapp_prompt, navigate_to_manage_list, navigate_to_settings,
-    retire_post_appearance_launches, return_to_main_menu, send_main_menu,
+    delete_setup_webapp_prompt, has_saved_addresses_screen, navigate_to_add,
+    navigate_to_manage_list, navigate_to_settings, retire_post_appearance_launches,
+    return_to_main_menu, schedule_count, send_main_menu, show_navigation_screen,
 };
 use crate::fsm::setup_wizard::{get_active_setup_callback_message_id, start_setup};
-use crate::outage_text::{
-    build_manual_group_label, is_source_sync_error, SOURCE_UNAVAILABLE_OWNER_NOTICE,
-};
+use crate::fsm::schedule_view::{issue_for, overview_address};
+use crate::outage_text::build_manual_group_label;
 use crate::parsing::{
     build_manage_target_payload, sanitize_for_telegram_html, try_normalize_manual_group_key,
-    MAIN_MENU_ASSISTANT_BUTTON, MAIN_MENU_MANAGE_BUTTON, MAIN_MENU_SETTINGS_BUTTON,
+    MAIN_MENU_NEW_BUTTON, MAIN_MENU_SCHEDULES_BUTTON, MAIN_MENU_SCHEDULE_BUTTON,
 };
 use crate::ports::{BotPorts, BotRuntimeConfig, InlineButton};
 use crate::state::BotRuntimeState;
 
-const START_WELCOME_TEXT: &str =
-    "Вітаю! Допоможу отримувати графіки відключень за вашою адресою.\n\n\
-Натисніть «⚙️ Налаштування» → «Нове підключення». Майстер проведе вас крок за кроком.\n\n\
-Уже налаштували? Ваші збережені адреси — у розділі «📋 Мої адреси».";
+fn start_text(count: usize) -> &'static str {
+    match count {
+        0 => "Повідомлятиму про відключення світла.\n\nДодайте адресу, щоб знайти свою групу, або виберіть її за номером.",
+        1 => "Натисніть «📅 Мій графік», щоб переглянути відключення або змінити сповіщення.",
+        _ => "У «📅 Мої графіки» виберіть адресу й чат, щоб переглянути відключення або змінити сповіщення.",
+    }
+}
 
 /// Sends the user's current subscription status summary (`/status`, `HostedService.cs:9164-9222`).
 pub async fn send_status(
@@ -71,79 +74,54 @@ pub async fn send_status(
         return Ok(());
     }
 
-    let mut body = String::from("Надсилання графіків:\n\n");
+    let mut text = String::from("📊 Стан надсилання");
     for item in &items {
-        let group_text = resolve_subscription_group_text_for_ui(item, "невідомо");
-        let icon = if item.enabled { "✅" } else { "⏸" };
-        let display_name = build_manage_chat_display_name(item);
-        body.push_str(&format!(
-            "{icon} {}\n",
-            sanitize_for_telegram_html(&display_name)
-        ));
-        if let Some(topic_text) = try_build_topic_display_text(item) {
-            body.push_str(&format!(
-                "  Тема: {}\n",
-                sanitize_for_telegram_html(&topic_text)
-            ));
+        let issue = issue_for(item);
+        let icon = if !item.enabled {
+            "⏸"
+        } else if issue.is_some() {
+            "⚠️"
+        } else {
+            "✅"
+        };
+        let group = resolve_subscription_group_text_for_ui(item, "групу ще не визначено");
+        let address = overview_address(item);
+        let chat = build_manage_chat_display_name(item);
+        let mut entry = format!("\n\n{icon} {address} · {group}\n{chat}");
+        if let Some(topic) = try_build_topic_display_text(item) {
+            entry.push_str(&format!(" · {topic}"));
         }
-        body.push_str(&format!(
-            "  адреса: {}\n",
-            sanitize_for_telegram_html(&item.address_label)
-        ));
-        body.push_str(&format!(
-            "  група: {}\n",
-            sanitize_for_telegram_html(&group_text)
-        ));
-        if let Some(err) = item
-            .last_sync_error
-            .as_deref()
-            .map(str::trim)
-            .filter(|e| !e.is_empty())
-        {
-            if is_source_sync_error(Some(err)) {
-                body.push_str(&format!("  {SOURCE_UNAVAILABLE_OWNER_NOTICE}\n"));
-            } else {
-                body.push_str(&format!("  помилка: {}\n", sanitize_for_telegram_html(err)));
-            }
+        if let Some(explanation) = issue {
+            entry.push_str(&format!("\n{explanation}"));
         }
-        body.push('\n');
+        let escaped = sanitize_for_telegram_html(&entry);
+        // Keep the message within Telegram's limit without splitting an HTML entity.
+        if text.encode_utf16().count() + escaped.encode_utf16().count() > 3900 {
+            text.push_str("\n\nПовний список доступний у «Мої графіки».");
+            break;
+        }
+        text.push_str(&escaped);
     }
-
-    let mut text = crate::admin::truncate_diagnostic_text(body.trim(), 3900);
-    if text.chars().count() < 3800 {
-        text.push_str("\n\nКеруйте надсиланням у «Канали/групи» (/channels).");
-    }
+    text.push_str("\n\nПереглянути графіки й налаштувати надсилання\n/schedule");
 
     let _ = send_private_text_safe(state, ports, config, chat_id, &text, false).await?;
     Ok(())
 }
 
-/// Sends the help message with the main menu keyboard (`/help`, `HostedService.cs:9866-9922`).
-pub async fn send_help(
-    state: &Rc<RefCell<BotRuntimeState>>,
-    ports: &BotPorts,
-    config: &BotRuntimeConfig,
-    chat_id: i64,
-    user_id: i64,
-) -> BotResult<()> {
-    let advanced_menu_enabled = state.borrow().is_advanced_menu_enabled(user_id);
-    let mut lines: Vec<String> = vec![
+fn help_text(state: &BotRuntimeState, config: &BotRuntimeConfig, user_id: i64) -> String {
+    let mut lines = vec![
         "❓ Допомога".to_string(),
         String::new(),
-        "Щоб почати, натисніть «⚙️ Налаштування» → «Нове підключення».".to_string(),
-        "1. Оберіть свою адресу.".to_string(),
-        "2. Вкажіть, куди надсилати графіки: сюди, у групу або канал.".to_string(),
-        "3. Оберіть сповіщення та підтвердьте налаштування.".to_string(),
+        start_text(schedule_count(state, user_id)).to_string(),
         String::new(),
-        format!("{MAIN_MENU_MANAGE_BUTTON} — ваші збережені адреси."),
-        format!("{MAIN_MENU_SETTINGS_BUTTON} — нові підключення та зміна вже налаштованих."),
-        format!("{MAIN_MENU_ASSISTANT_BUTTON} — відкрийте й пишіть питання звичайними повідомленнями: графіки, історія та допомога з вашими адресами."),
+        "📣 Для групи чи каналу додайте графік і виберіть чат під час налаштування.".to_string(),
+        "🤖 Помічник відповідає на питання про відключення й допомагає з налаштуванням."
+            .to_string(),
         String::new(),
-        "Графіки надходитимуть автоматично. Команди запам’ятовувати не потрібно.".to_string(),
-        "/cancel — вийти з незавершеного налаштування.".to_string(),
+        "/cancel — скасувати поточне налаштування.".to_string(),
     ];
 
-    if advanced_menu_enabled {
+    if state.is_advanced_menu_enabled(user_id) {
         lines.push(String::new());
         lines.push("Додаткові команди:".to_string());
         lines.push("/status — стан підписок.".to_string());
@@ -173,13 +151,62 @@ pub async fn send_help(
                     .to_string(),
             );
         }
-    } else {
-        lines.push(String::new());
-        lines.push("Додаткові дії — у «Налаштування» → «Додаткові можливості».".to_string());
     }
+    lines.join("\n")
+}
 
-    let text = lines.join("\n");
-    let _ = send_main_menu(state, ports, config, chat_id, &text).await?;
+pub async fn send_help(
+    state: &Rc<RefCell<BotRuntimeState>>,
+    ports: &BotPorts,
+    config: &BotRuntimeConfig,
+    chat_id: i64,
+    user_id: i64,
+) -> BotResult<()> {
+    let text = help_text(&state.borrow(), config, user_id);
+    return_to_main_menu(state, ports, config, chat_id, user_id, 0, &text).await?;
+    Ok(())
+}
+
+pub(super) async fn show_help_screen(
+    state: &Rc<RefCell<BotRuntimeState>>,
+    ports: &BotPorts,
+    config: &BotRuntimeConfig,
+    chat_id: i64,
+    user_id: i64,
+    edit_message_id: Option<i32>,
+) -> BotResult<()> {
+    let text = help_text(&state.borrow(), config, user_id);
+    let mut rows = Vec::new();
+    let count = schedule_count(&state.borrow(), user_id);
+    if count > 0 {
+        rows.push(vec![InlineButton::callback(
+            if count == 1 {
+                MAIN_MENU_SCHEDULE_BUTTON
+            } else {
+                MAIN_MENU_SCHEDULES_BUTTON
+            },
+            "manage:schedules:0",
+        )]);
+    }
+    rows.push(vec![InlineButton::callback(
+        MAIN_MENU_NEW_BUTTON,
+        "manage:new:0",
+    )]);
+    rows.push(vec![
+        InlineButton::callback("⬅️ Ще", "manage:settings:0"),
+        InlineButton::callback("🏠 Головне меню", "manage:menu:0"),
+    ]);
+    show_navigation_screen(
+        state,
+        ports,
+        config,
+        chat_id,
+        user_id,
+        edit_message_id,
+        &text,
+        &rows,
+    )
+    .await?;
     Ok(())
 }
 
@@ -248,7 +275,7 @@ async fn send_owned_chats_list(
             }
         }
         rows.push(vec![
-            InlineButton::callback("📣 Канали/групи", "manage:list:0"),
+            InlineButton::callback(MAIN_MENU_SCHEDULES_BUTTON, "manage:schedules:0"),
             InlineButton::callback("🏠 Головне меню", "manage:menu:0"),
         ]);
         if send_or_edit_inline_keyboard(state, ports, config, chat_id, None, &text, &rows).await? {
@@ -279,7 +306,7 @@ async fn handle_edit_command(
             ports,
             config,
             chat_id,
-            "Немає підключень для зміни адреси. Відкрийте «Канали/групи» (/channels), щоб налаштувати надсилання.",
+            "Графіків поки немає. Додайте перший через /add.",
             false,
         )
         .await?;
@@ -332,7 +359,7 @@ async fn handle_edit_command(
             ports,
             config,
             chat_id,
-            "Не вдалося знайти вашу адресу. Перевірте id у /status або відкрийте /manage.",
+            "Не вдалося знайти вашу адресу. Виберіть графік через /schedule.",
             false,
         )
         .await?;
@@ -385,7 +412,7 @@ async fn handle_setgroup_command(
             ports,
             config,
             chat_id,
-            "Немає підключень для зміни групи. Відкрийте «Канали/групи» (/channels), щоб налаштувати надсилання.",
+            "Графіків поки немає. Додайте перший через /add.",
             false,
         )
         .await?;
@@ -467,7 +494,7 @@ async fn handle_setgroup_command(
             ports,
             config,
             chat_id,
-            "Не вдалося знайти вашу адресу. Перевірте id у /status або відкрийте /manage.",
+            "Не вдалося знайти вашу адресу. Виберіть графік через /schedule.",
             false,
         )
         .await?;
@@ -519,7 +546,9 @@ async fn handle_setgroup_command(
                 );
             }
             remember_owner_notified_sync_error(sub);
-            sub.last_sync_error = None;
+            if !super::schedule_view::access_issue(sub) {
+                sub.last_sync_error = None;
+            }
             sub.updated_at_utc = Utc::now();
             s.state_dirty = true;
             s.publish_snapshot();
@@ -591,11 +620,15 @@ pub async fn handle_private_command(
         "/menu"
             | "/start"
             | "/settings"
+            | "/add"
             | "/setup"
+            | "/group"
             | "/edit"
             | "/setgroup"
             | "/cancel"
             | "/status"
+            | "/schedule"
+            | "/issues"
             | "/manage"
             | "/channels"
             | "/sync"
@@ -619,25 +652,26 @@ pub async fn handle_private_command(
 
     match normalized.as_str() {
         "/menu" => {
-            let _ = return_to_main_menu(state, ports, config, chat_id, user_id, 0, "Головне меню:")
-                .await?;
+            let _ =
+                return_to_main_menu(state, ports, config, chat_id, user_id, 0, "🏠 Головне меню")
+                    .await?;
             Ok(true)
         }
         "/start" => {
-            let _ = return_to_main_menu(
-                state,
-                ports,
-                config,
-                chat_id,
-                user_id,
-                0,
-                START_WELCOME_TEXT,
-            )
-            .await?;
+            let text = start_text(schedule_count(&state.borrow(), user_id));
+            let _ = return_to_main_menu(state, ports, config, chat_id, user_id, 0, text).await?;
+            Ok(true)
+        }
+        "/add" if chat_id == user_id && user_id > 0 => {
+            navigate_to_add(state, ports, config, chat_id, user_id, None).await?;
             Ok(true)
         }
         "/settings" => {
             let _ = navigate_to_settings(state, ports, config, chat_id, user_id, None).await?;
+            Ok(true)
+        }
+        "/group" if chat_id == user_id && user_id > 0 => {
+            super::setup_wizard::start_known_group_setup(state, ports, config, user_id).await?;
             Ok(true)
         }
         "/setup" => {
@@ -747,47 +781,37 @@ pub async fn handle_private_command(
             let _ = send_main_menu(state, ports, config, chat_id, text).await?;
             Ok(true)
         }
+        "/schedule" | "/issues" | "/channels" | "/manage" if chat_id == user_id => {
+            // Cached Telegram keyboards may still send the old address and channel labels.
+            // Keep saved addresses accessible when there is no local publication.
+            if normalized == "/manage" && has_saved_addresses_screen(&state.borrow(), ports, config)
+            {
+                let wizard_mid = {
+                    let mut s = state.borrow_mut();
+                    s.data_api_legacy_manage_users.remove(&user_id);
+                    s.persistent
+                        .setup_sessions
+                        .get(&session_key)
+                        .filter(|sess| sess.chat_id == chat_id)
+                        .and_then(get_active_setup_callback_message_id)
+                };
+                navigate_to_manage_list(
+                    state, ports, config, chat_id, user_id, 0, wizard_mid, None,
+                )
+                .await?;
+                return Ok(true);
+            }
+            let action = if normalized == "/issues" {
+                "issues"
+            } else {
+                "schedules"
+            };
+            super::schedule_view::render_overview(state, ports, config, user_id, None, action, "0")
+                .await?;
+            Ok(true)
+        }
         "/status" => {
             send_status(state, ports, config, chat_id, user_id).await?;
-            Ok(true)
-        }
-        "/manage" => {
-            let wizard_mid = {
-                let mut s = state.borrow_mut();
-                s.data_api_legacy_manage_users.remove(&user_id);
-                s.persistent
-                    .setup_sessions
-                    .get(&session_key)
-                    .filter(|sess| sess.chat_id == chat_id)
-                    .and_then(get_active_setup_callback_message_id)
-            };
-            let _ = navigate_to_manage_list(
-                state, ports, config, chat_id, user_id, 0, wizard_mid, None,
-            )
-            .await?;
-            Ok(true)
-        }
-        "/channels" => {
-            let wizard_mid = {
-                let mut s = state.borrow_mut();
-                s.data_api_legacy_manage_users.insert(user_id, true);
-                s.persistent
-                    .setup_sessions
-                    .get(&session_key)
-                    .filter(|sess| sess.chat_id == chat_id)
-                    .and_then(get_active_setup_callback_message_id)
-            };
-            let _ = navigate_to_manage_list(
-                state,
-                ports,
-                config,
-                chat_id,
-                user_id,
-                0,
-                wizard_mid,
-                Some(LOCAL_PUBLICATION_NOTICE),
-            )
-            .await?;
             Ok(true)
         }
         "/sync" => {
@@ -804,7 +828,7 @@ pub async fn handle_private_command(
                     ports,
                     config,
                     chat_id,
-                    "У вас немає підключень з увімкненим надсиланням графіків. Перевірте «Канали/групи».",
+                    "Надсилання вимкнено або графіків ще немає. Відкрийте /schedule.",
                     false,
                 )
                 .await?;

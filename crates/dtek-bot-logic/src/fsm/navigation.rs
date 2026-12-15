@@ -19,33 +19,56 @@ use crate::fsm::helpers::{
 use crate::fsm::manage::render_legacy_manage_list;
 use crate::parsing::{
     MAIN_MENU_ADD_BUTTON, MAIN_MENU_ADMIN_BUTTON, MAIN_MENU_ADVANCED_OFF_BUTTON,
-    MAIN_MENU_ASSISTANT_BUTTON, MAIN_MENU_CABINET_BUTTON, MAIN_MENU_CHANNELS_BUTTON,
-    MAIN_MENU_HELP_BUTTON, MAIN_MENU_MANAGE_BUTTON, MAIN_MENU_SETTINGS_BUTTON,
+    MAIN_MENU_ASSISTANT_BUTTON, MAIN_MENU_CABINET_BUTTON, MAIN_MENU_GROUP_BUTTON,
+    MAIN_MENU_HELP_BUTTON, MAIN_MENU_ISSUES_BUTTON, MAIN_MENU_MORE_BUTTON, MAIN_MENU_NEW_BUTTON,
+    MAIN_MENU_SAVED_BUTTON, MAIN_MENU_SCHEDULES_BUTTON, MAIN_MENU_SCHEDULE_BUTTON,
     MAIN_MENU_STATUS_BUTTON,
 };
 use crate::ports::{BotPorts, BotRuntimeConfig, InlineButton, SendLane};
 use crate::state::BotRuntimeState;
 
-/// Builds the reply keyboard buttons for the main menu (`HostedService.cs:13640-13667`).
+pub(super) fn schedule_count(state: &BotRuntimeState, user_id: i64) -> usize {
+    state
+        .persistent
+        .subscriptions
+        .values()
+        .filter(|sub| sub.owner_user_id == user_id)
+        .count()
+}
+
+pub(super) fn has_saved_addresses_screen(
+    state: &BotRuntimeState,
+    ports: &BotPorts,
+    config: &BotRuntimeConfig,
+) -> bool {
+    ports.data_api.is_some()
+        && crate::data_api::data_api_enabled(
+            config,
+            &crate::data_api::DataApiRoutingState::from_runtime(state, config),
+        )
+}
+
+/// Telegram lays out two reply buttons per row. Keep the second row stable.
 #[must_use]
 pub fn build_main_menu_buttons(
     state: &BotRuntimeState,
     config: &BotRuntimeConfig,
     user_id: i64,
 ) -> Vec<String> {
-    let mut buttons = vec![
-        MAIN_MENU_MANAGE_BUTTON.to_string(),
-        MAIN_MENU_SETTINGS_BUTTON.to_string(),
-        MAIN_MENU_ASSISTANT_BUTTON.to_string(),
-        MAIN_MENU_HELP_BUTTON.to_string(),
-    ];
-
+    let first_row = match schedule_count(state, user_id) {
+        0 => [MAIN_MENU_ADD_BUTTON, MAIN_MENU_GROUP_BUTTON],
+        1 => [MAIN_MENU_SCHEDULE_BUTTON, MAIN_MENU_NEW_BUTTON],
+        _ => [MAIN_MENU_SCHEDULES_BUTTON, MAIN_MENU_NEW_BUTTON],
+    };
+    let mut buttons: Vec<_> = first_row
+        .into_iter()
+        .chain([MAIN_MENU_ASSISTANT_BUTTON, MAIN_MENU_MORE_BUTTON])
+        .map(str::to_owned)
+        .collect();
     if !state.is_advanced_menu_enabled(user_id) {
         return buttons;
     }
 
-    buttons.push(MAIN_MENU_ADD_BUTTON.to_string());
-    buttons.push(MAIN_MENU_CHANNELS_BUTTON.to_string());
     buttons.push(MAIN_MENU_STATUS_BUTTON.to_string());
     buttons.push(MAIN_MENU_CABINET_BUTTON.to_string());
 
@@ -167,8 +190,47 @@ pub async fn return_to_main_menu(
     Ok(true)
 }
 
-/// Renders the `/settings` screen and closes any open setup session or post-appearance launches
-/// after successful delivery (`SettingsNavigation.cs:28-70`).
+/// Offer ways to find a schedule. The existing wizard chooses the recipient later.
+pub async fn navigate_to_add(
+    state: &Rc<RefCell<BotRuntimeState>>,
+    ports: &BotPorts,
+    config: &BotRuntimeConfig,
+    chat_id: i64,
+    user_id: i64,
+    edit_message_id: Option<i32>,
+) -> BotResult<bool> {
+    let mut rows = vec![
+        vec![InlineButton::callback("🏠 За адресою", "manage:add:0")],
+        vec![InlineButton::callback(
+            MAIN_MENU_GROUP_BUTTON,
+            "manage:known_group:0",
+        )],
+    ];
+    if has_saved_addresses_screen(&state.borrow(), ports, config) {
+        rows.push(vec![InlineButton::callback(
+            MAIN_MENU_SAVED_BUTTON,
+            "shared:list:0",
+        )]);
+    }
+    rows.push(vec![InlineButton::callback(
+        "🏠 Головне меню",
+        "manage:menu:0",
+    )]);
+    let text = "➕ Додати графік\n\nЯк знайти графік? Потім оберете, куди його надсилати — сюди, у групу чи канал.";
+    show_navigation_screen(
+        state,
+        ports,
+        config,
+        chat_id,
+        user_id,
+        edit_message_id,
+        text,
+        &rows,
+    )
+    .await
+}
+
+/// Secondary tools. Notification settings live on the selected schedule.
 pub async fn navigate_to_settings(
     state: &Rc<RefCell<BotRuntimeState>>,
     ports: &BotPorts,
@@ -177,42 +239,97 @@ pub async fn navigate_to_settings(
     user_id: i64,
     edit_message_id: Option<i32>,
 ) -> BotResult<bool> {
-    const TEXT: &str = "⚙️ Налаштування\n\n\
-Вперше тут? Оберіть «Нове підключення». Майстер допоможе вибрати адресу, \
-куди надсилати графіки та які сповіщення отримувати.\n\n\
-Щоб змінити вже підключений чат або сповіщення, відкрийте «Мої підключення».";
-
-    let rows = vec![
-        vec![InlineButton::callback(
-            "✨ Нове підключення",
-            "manage:add:0",
-        )],
-        vec![InlineButton::callback(
-            "📣 Мої підключення",
-            "manage:list:0",
-        )],
-        vec![InlineButton::callback(
-            "Додаткові можливості",
-            "manage:advanced:0",
-        )],
-        vec![InlineButton::callback("🏠 Головне меню", "manage:menu:0")],
-    ];
-
-    if !send_or_edit_inline_keyboard(state, ports, config, chat_id, edit_message_id, TEXT, &rows)
-        .await?
-    {
-        return Ok(false);
+    let (has_issues, saved, advanced, count) = {
+        let s = state.borrow();
+        (
+            s.persistent.subscriptions.values().any(|sub| {
+                sub.owner_user_id == user_id && super::schedule_view::issue_for(sub).is_some()
+            }),
+            has_saved_addresses_screen(&s, ports, config),
+            s.is_advanced_menu_enabled(user_id),
+            schedule_count(&s, user_id),
+        )
+    };
+    let mut rows = Vec::new();
+    if has_issues {
+        rows.push(vec![InlineButton::callback(
+            MAIN_MENU_ISSUES_BUTTON,
+            "manage:issues:0",
+        )]);
     }
-
-    {
-        let mut s = state.borrow_mut();
-        s.expanded_manage_settings.remove(&user_id);
+    if saved {
+        rows.push(vec![InlineButton::callback(
+            MAIN_MENU_SAVED_BUTTON,
+            "shared:list:0",
+        )]);
     }
+    rows.push(vec![InlineButton::callback(
+        MAIN_MENU_HELP_BUTTON,
+        "manage:help:0",
+    )]);
+    rows.push(vec![if advanced {
+        InlineButton::callback(MAIN_MENU_ADVANCED_OFF_BUTTON, "manage:advanced:off")
+    } else {
+        InlineButton::callback("🛠 Розширене меню", "manage:advanced:0")
+    }]);
+    rows.push(vec![InlineButton::callback(
+        "🏠 Головне меню",
+        "manage:menu:0",
+    )]);
+    let text = if count == 0 {
+        "☰ Ще"
+    } else {
+        "☰ Ще\n\nЩоб змінити сповіщення, відкрийте графік і натисніть «⚙️ Налаштувати»."
+    };
+    show_navigation_screen(
+        state,
+        ports,
+        config,
+        chat_id,
+        user_id,
+        edit_message_id,
+        text,
+        &rows,
+    )
+    .await
+}
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Common Telegram navigation parameters"
+)]
+pub(super) async fn show_navigation_screen(
+    state: &Rc<RefCell<BotRuntimeState>>,
+    ports: &BotPorts,
+    config: &BotRuntimeConfig,
+    chat_id: i64,
+    user_id: i64,
+    edit_message_id: Option<i32>,
+    text: &str,
+    rows: &[Vec<InlineButton>],
+) -> BotResult<bool> {
+    let delivered =
+        send_or_edit_inline_keyboard(state, ports, config, chat_id, edit_message_id, text, rows)
+            .await?;
+    if delivered {
+        finish_navigation(state, ports, config, chat_id, user_id, edit_message_id).await?;
+    }
+    Ok(delivered)
+}
+
+// Only retire the old wizard after the destination was successfully displayed.
+async fn finish_navigation(
+    state: &Rc<RefCell<BotRuntimeState>>,
+    ports: &BotPorts,
+    config: &BotRuntimeConfig,
+    chat_id: i64,
+    user_id: i64,
+    edit_message_id: Option<i32>,
+) -> BotResult<()> {
+    state.borrow_mut().expanded_manage_settings.remove(&user_id);
     let keep_id = edit_message_id.unwrap_or(0);
     retire_post_appearance_launches(ports, config, user_id, keep_id).await?;
-    close_setup_session(state, ports, config, chat_id, user_id, keep_id, false).await?;
-    Ok(true)
+    close_setup_session(state, ports, config, chat_id, user_id, keep_id, false).await
 }
 
 /// Navigates to the manage subscriptions list, closing any open setup session on delivery
@@ -238,12 +355,7 @@ pub async fn navigate_to_manage_list(
             .get(&user_id)
             .copied()
             .unwrap_or(false);
-        if legacy_only || ports.data_api.is_none() {
-            false
-        } else {
-            let routing = crate::data_api::DataApiRoutingState::from_runtime(&s, config);
-            crate::data_api::data_api_enabled(config, &routing)
-        }
+        !legacy_only && has_saved_addresses_screen(&s, ports, config)
     };
     let delivered = if use_shared_list {
         let ui_state = state.borrow().shared_manage_ui();
@@ -276,13 +388,7 @@ pub async fn navigate_to_manage_list(
         .await?
     };
     if delivered {
-        {
-            let mut s = state.borrow_mut();
-            s.expanded_manage_settings.remove(&user_id);
-        }
-        let keep_id = edit_message_id.unwrap_or(0);
-        retire_post_appearance_launches(ports, config, user_id, keep_id).await?;
-        close_setup_session(state, ports, config, chat_id, user_id, keep_id, false).await?;
+        finish_navigation(state, ports, config, chat_id, user_id, edit_message_id).await?;
     }
     Ok(delivered)
 }

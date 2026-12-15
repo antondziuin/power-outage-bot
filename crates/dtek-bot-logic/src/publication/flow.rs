@@ -282,6 +282,13 @@ pub fn find_existing_publication<'a>(
     subscriptions: &'a [ChannelSubscriptionState],
     query: &PublicationLookupQuery<'_>,
 ) -> Option<&'a ChannelSubscriptionState> {
+    find_existing_publication_in(subscriptions.iter(), query)
+}
+
+pub(crate) fn find_existing_publication_in<'a>(
+    subscriptions: impl Iterator<Item = &'a ChannelSubscriptionState>,
+    query: &PublicationLookupQuery<'_>,
+) -> Option<&'a ChannelSubscriptionState> {
     let PublicationLookupQuery {
         owner_id,
         chat_id,
@@ -297,37 +304,44 @@ pub fn find_existing_publication<'a>(
     } = *query;
     let group_only = !all_groups && street.is_empty() && house.is_empty();
     let candidates: Vec<&ChannelSubscriptionState> = subscriptions
-        .iter()
         .filter(|local| {
             if local.is_all_groups_subscription != all_groups {
                 return false;
             }
-            if all_groups {
-                is_same_publication_target(local, owner_id, chat_id, thread_id, region_id)
-            } else {
-                is_same_house_target(
-                    local,
-                    &HouseTargetKey {
-                        owner_id,
-                        chat_id,
-                        thread_id,
-                        region_id,
-                        city,
-                        street,
-                        house,
-                    },
-                ) && (!group_only || {
-                    let local_group = local
-                        .manual_group_key
-                        .as_deref()
-                        .or(local.group_key.as_deref());
-                    match (local_group, manual_group_key) {
-                        (Some(a), Some(b)) => ordinal_ignore_case_eq(a, b),
-                        (None, None) => true,
-                        _ => false,
-                    }
-                })
+            if all_groups || group_only {
+                // The Mini App can supply a settlement, while the Telegram and GPT
+                // group pickers do not. A group schedule belongs to its region.
+                if !is_same_publication_target(local, owner_id, chat_id, thread_id, region_id) {
+                    return false;
+                }
+                if all_groups {
+                    return true;
+                }
+                if !local.street.trim().is_empty() || !local.house.trim().is_empty() {
+                    return false;
+                }
+                let key = local
+                    .manual_group_key
+                    .as_deref()
+                    .or(local.group_key.as_deref());
+                return match (key, manual_group_key) {
+                    (Some(a), Some(b)) => ordinal_ignore_case_eq(a, b),
+                    (None, None) => true,
+                    _ => false,
+                };
             }
+            is_same_house_target(
+                local,
+                &HouseTargetKey {
+                    owner_id,
+                    chat_id,
+                    thread_id,
+                    region_id,
+                    city,
+                    street,
+                    house,
+                },
+            )
         })
         .collect();
 
@@ -420,6 +434,57 @@ pub fn sibling_line_publications<'a>(
         .collect()
 }
 
+/// A hidden address must never reappear through an alternate publication path.
+#[must_use]
+pub fn public_address_label(sub: &ChannelSubscriptionState) -> String {
+    let settings = sub.post_appearance_settings.as_ref();
+    if settings.is_some_and(|s| !s.show_address_line) {
+        return String::new();
+    }
+    settings
+        .and_then(|s| s.custom_address_text.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| sub.address_label.trim())
+        .to_owned()
+}
+
+/// Address for owner-only views that already display the subscription scope.
+pub(crate) fn owner_location(sub: &ChannelSubscriptionState) -> &str {
+    let address = sub.address_label.trim();
+    if sub.is_all_groups_subscription {
+        return address.strip_suffix(", всі групи").unwrap_or(address);
+    }
+    dtek_core::display::SubscriptionDisplayLabel::without_repeated_group(
+        address,
+        &build_manual_group_label(sub.manual_group_key.as_deref().unwrap_or_default()),
+        sub.is_group_only(),
+        None,
+    )
+}
+
+/// Images have their own group heading, independent of the caption's group toggle.
+pub(crate) fn schedule_image_address(sub: &ChannelSubscriptionState, group_key: &str) -> String {
+    let label = public_address_label(sub);
+    let appearance = sub.post_appearance_settings.as_ref();
+    if label.is_empty() || !sub.is_group_only() {
+        return label;
+    }
+    let has_heading = appearance.is_none_or(|settings| {
+        dtek_render::ScheduleImageTemplates::has_group_heading(
+            &settings.image_template_id,
+            settings.custom_image_template_html.as_deref(),
+        )
+    });
+    dtek_core::display::SubscriptionDisplayLabel::without_repeated_group(
+        &label,
+        &build_manual_group_label(group_key),
+        has_heading,
+        appearance,
+    )
+    .to_owned()
+}
+
 /// Formats the standalone notice label, disambiguating multi-line houses with their group label.
 #[must_use]
 pub fn publication_notice_label(
@@ -427,16 +492,18 @@ pub fn publication_notice_label(
     group_key: Option<&str>,
     publications: &[ChannelSubscriptionState],
 ) -> String {
+    let label = public_address_label(publication);
     if let Some(gk) = group_key.filter(|s| !s.trim().is_empty()) {
         if !sibling_line_publications(publication, publications).is_empty() {
-            return format!(
-                "{}, {}",
-                publication.address_label,
-                build_manual_group_label(gk)
-            );
+            let group = build_manual_group_label(gk);
+            return if label.is_empty() {
+                group
+            } else {
+                format!("{label}, {group}")
+            };
         }
     }
-    publication.address_label.clone()
+    label
 }
 
 /// Short button disambiguation hint for multi-line houses published to one chat/topic.
@@ -843,6 +910,7 @@ pub struct FramedCaptionInput<'a> {
     pub group_key: &'a str,
     pub day_epoch: i64,
     pub address_label: &'a str,
+    pub is_group_only: bool,
     pub group_label: Option<&'a str>,
     pub outage_info_for_caption: Option<&'a str>,
     pub tz: Tz,
@@ -859,6 +927,7 @@ pub fn build_framed_caption(input: &FramedCaptionInput<'_>) -> Option<String> {
         group_key,
         day_epoch,
         address_label,
+        is_group_only,
         group_label,
         outage_info_for_caption,
         tz,
@@ -868,7 +937,7 @@ pub fn build_framed_caption(input: &FramedCaptionInput<'_>) -> Option<String> {
     if frame == CAPTION_FRAME_DAY_LABEL {
         let day_label = crate::outage_text::resolve_publish_day_label(day_epoch, tz, now_utc);
         return Some(
-            ScheduleCaptionBuilder::build(
+            ScheduleCaptionBuilder::build_for_publication(
                 schedule_root,
                 group_key,
                 day_epoch,
@@ -878,12 +947,13 @@ pub fn build_framed_caption(input: &FramedCaptionInput<'_>) -> Option<String> {
                 outage_info_for_caption,
                 tz,
                 appearance,
+                is_group_only,
             )
             .caption,
         );
     }
 
-    let plain = ScheduleCaptionBuilder::build(
+    let plain = ScheduleCaptionBuilder::build_for_publication(
         schedule_root,
         group_key,
         day_epoch,
@@ -893,6 +963,7 @@ pub fn build_framed_caption(input: &FramedCaptionInput<'_>) -> Option<String> {
         outage_info_for_caption,
         tz,
         appearance,
+        is_group_only,
     )
     .caption;
 
@@ -1066,14 +1137,13 @@ pub fn is_message_not_modified(result: &TelegramApiResult) -> bool {
 
 #[must_use]
 pub fn is_delete_message_result_successful(result: &TelegramApiResult) -> bool {
+    // A missing post already satisfies the request. A refusal leaves it in the chat.
     result.success
         || contains_ci(result.error_text.as_deref(), "message to delete not found")
         || contains_ci(
             result.response_body.as_deref(),
             "message to delete not found",
         )
-        || contains_ci(result.error_text.as_deref(), "message can't be deleted")
-        || contains_ci(result.response_body.as_deref(), "message can't be deleted")
 }
 
 #[must_use]
@@ -1363,10 +1433,18 @@ pub fn build_schedule_change_notification(input: &ScheduleChangeNotificationInpu
                 tz,
             ),
         );
-        parts.push(format!(
-            "{}:\nБуло: {prev}\nСтало: {curr}",
-            change.day_label
-        ));
+        let shift = ScheduleNotificationTimeHelper::describe_interval_shift(
+            change.previous_schedule_slots_summary.as_deref().unwrap_or_default(),
+            change.current_schedule_slots_summary.as_deref().unwrap_or_default(),
+            change.day_epoch,
+            now_utc,
+            tz,
+        );
+        let label = &change.day_label;
+        parts.push(match shift {
+            Some(explanation) => format!("{label}:\n{explanation}\nСтало: {curr}"),
+            None => format!("{label}:\nБуло: {prev}\nСтало: {curr}"),
+        });
     }
     let body = if parts.is_empty() {
         "Оновлено години відключень.".to_string()
@@ -2255,7 +2333,7 @@ pub fn data_api_subscription_to_lookup(
             .as_ref()
             .is_none_or(|c| c.version != 1 || !c.verified)
     {
-        return failed("Додаткові дані цієї адреси ще перевіряються.");
+        return waiting(DtekAddressLookupResult::PENDING_ADDRESS_DETAILS);
     }
     if sub_type.is_none() {
         if let Some(compat) = subscription

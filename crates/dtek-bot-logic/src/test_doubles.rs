@@ -227,6 +227,9 @@ impl MockTelegramPort {
 
 #[async_trait]
 impl TelegramPort for MockTelegramPort {
+    async fn download_voice(&self, _: &str, _: &str) -> Option<Vec<u8>> {
+        Some(b"OggS".to_vec())
+    }
     async fn poll_updates(
         &self,
         _bot_token: &str,
@@ -300,6 +303,7 @@ impl TelegramPort for MockTelegramPort {
             status: Some("administrator".into()),
             can_manage_topics: Some(true),
             can_pin_messages: Some(true),
+            can_post_messages: Some(true),
             error_text: None,
             status_code: Some(200),
         })
@@ -679,6 +683,7 @@ pub struct MockDataApiError {
 /// Configurable in-memory `DataApiPort`.
 #[derive(Default)]
 pub struct MockDataApiPort {
+    pub setup_building: Mutex<Option<DtekDataApiSubscription>>,
     pub bot_metadata: Mutex<DtekDataApiBotMetadata>,
     pub bootstrap_status: Mutex<DtekDataApiBootstrapStatus>,
     pub users: Mutex<HashMap<i64, DtekDataApiUser>>,
@@ -690,6 +695,7 @@ pub struct MockDataApiPort {
     pub change_pages: Mutex<VecDeque<DataApiChangePage>>,
     pub reported_statuses: Mutex<Vec<(i64, bool)>>,
     pub region_error: Mutex<Option<MockDataApiError>>,
+    pub fresh_subscription_errors: Mutex<VecDeque<Option<MockDataApiError>>>,
     pub get_region_calls: Mutex<Vec<String>>,
 }
 
@@ -790,6 +796,22 @@ impl DataApiPort for MockDataApiPort {
             total: all.len() as i32,
             next_offset,
         })
+    }
+
+    async fn get_subscription_fresh(
+        &self,
+        telegram_id: i64,
+        subscription_id: i64,
+    ) -> BotResult<DtekDataApiSubscription> {
+        if let Some(err) = self.fresh_subscription_errors.lock().pop_front().flatten() {
+            return Err(BotLogicError::DataApi {
+                classification: err.classification,
+                status_code: err.status_code,
+                retry_after_secs: err.retry_after_secs,
+                message: err.message,
+            });
+        }
+        self.get_subscription(telegram_id, subscription_id).await
     }
 
     async fn get_subscription(
@@ -897,6 +919,20 @@ impl DataApiPort for MockDataApiPort {
             blocked_at: blocked.then(|| Utc::now().to_rfc3339()),
             paused_subscriptions: 0,
         })
+    }
+
+    async fn get_setup_address_state(
+        &self,
+        source_id: &str,
+        settlement: &str,
+        street: &str,
+        building: &str,
+    ) -> BotResult<Option<DtekDataApiSubscription>> {
+        let row = self.setup_building.lock();
+        Ok(row.as_ref().filter(|r| {
+            r.source_id == source_id && r.settlement == settlement
+                && r.street == street && r.building == building
+        }).cloned())
     }
 
     async fn get_region(&self, source_id: &str) -> BotResult<DtekDataApiRegionSchedule> {
@@ -1145,6 +1181,8 @@ pub struct RecordedRenderCall {
 /// In-memory `DayRendererPort` returning a valid minimal 1x1 PNG header.
 #[derive(Default)]
 pub struct MockDayRendererPort {
+    pub offline: std::sync::atomic::AtomicBool,
+    pub rendered_labels: Mutex<Vec<String>>,
     pub render_count: AtomicI32,
     pub calls: Mutex<Vec<RecordedRenderCall>>,
 }
@@ -1159,6 +1197,15 @@ fn minimal_png_bytes() -> Vec<u8> {
 
 #[async_trait]
 impl DayRendererPort for MockDayRendererPort {
+    async fn render_withdrawal(
+        &self,
+        _day: chrono::NaiveDate,
+        _options: &TelegramChannelOutageBotOptions,
+        _base: &Path,
+    ) -> BotResult<Option<Vec<u8>>> {
+        Ok(Some(minimal_png_bytes()))
+    }
+
     async fn warm_up(
         &self,
         _options: &TelegramChannelOutageBotOptions,
@@ -1172,12 +1219,18 @@ impl DayRendererPort for MockDayRendererPort {
         _schedule_json: &str,
         group_key: &str,
         day_epoch: i64,
-        _address_label: &str,
+        address_label: &str,
         _subscription: Option<&ChannelSubscriptionState>,
         schedule_changes: Option<&BTreeMap<String, ScheduleDayChanges>>,
         _options: &TelegramChannelOutageBotOptions,
         _base_data_dir: &Path,
     ) -> BotResult<Vec<u8>> {
+        self.rendered_labels.lock().push(address_label.to_owned());
+        if self.offline.load(Ordering::Relaxed) {
+            return Err(crate::error::BotLogicError::Configuration(
+                "Renderer offline".into(),
+            ));
+        }
         self.render_count.fetch_add(1, Ordering::SeqCst);
         self.calls.lock().push(RecordedRenderCall {
             is_all_groups: false,
@@ -1197,6 +1250,11 @@ impl DayRendererPort for MockDayRendererPort {
         _options: &TelegramChannelOutageBotOptions,
         _base_data_dir: &Path,
     ) -> BotResult<Vec<u8>> {
+        if self.offline.load(Ordering::Relaxed) {
+            return Err(crate::error::BotLogicError::Configuration(
+                "Renderer offline".into(),
+            ));
+        }
         self.render_count.fetch_add(1, Ordering::SeqCst);
         self.calls.lock().push(RecordedRenderCall {
             is_all_groups: true,
@@ -1227,6 +1285,8 @@ impl DayRendererPort for MockDayRendererPort {
 /// In-memory `BotStateStorePort`.
 #[derive(Default)]
 pub struct MockBotStateStorePort {
+    /// Fail one registration to exercise regional delivery isolation and retry accounting.
+    pub fail_delivery_once: Mutex<Option<String>>,
     pub state: Mutex<Option<BotPersistentState>>,
     pub accepted_receipts: Mutex<HashMap<(i64, String), String>>,
     pub first_deliveries: Mutex<HashMap<String, (String, DateTime<Utc>)>>,
@@ -1281,6 +1341,12 @@ impl BotStateStorePort for MockBotStateStorePort {
         day_key: &str,
         day_state: &DayMessageState,
     ) -> BotResult<()> {
+        let mut fail_once = self.fail_delivery_once.lock();
+        if fail_once.as_deref() == Some(subscription_id) {
+            *fail_once = None;
+            return Err(crate::error::BotLogicError::Storage("test failure".into()));
+        }
+        drop(fail_once);
         let mut guard = self.state.lock();
         if let Some(state) = guard.as_mut() {
             if let Some(sub) = state.subscriptions.get_mut(subscription_id) {
@@ -1878,8 +1944,10 @@ pub struct MockOperationalStoresPort {
     pub editor_grants: Mutex<HashMap<String, TemplateEditorGrantRow>>,
     pub resolved_entries: Mutex<Vec<ResolvedAddressScheduleEntry>>,
     pub delivery_metrics: Mutex<Vec<ScheduleDeliveryMetric>>,
+    pub delivery_rows: Mutex<HashMap<String, HashMap<String, ScheduleDeliveryRecipientSnapshot>>>,
     pub acked_reminders: Mutex<Vec<String>>,
     pub acked_house_outages: Mutex<Vec<String>>,
+    pub expiries: Mutex<Vec<dtek_storage::house_outage_notifications::NoticeExpiry>>,
     pub community_forum_config: Mutex<Option<CommunityForumConfig>>,
 }
 
@@ -2010,7 +2078,9 @@ impl OperationalStoresPort for MockOperationalStoresPort {
         &self,
         _db_path: &Path,
         claim: &HouseOutageNotificationClaim,
+        expiry: Option<dtek_storage::house_outage_notifications::NoticeExpiry>,
     ) -> BotResult<()> {
+        self.expiries.lock().extend(expiry);
         self.acked_house_outages.lock().push(claim.token.clone());
         Ok(())
     }
@@ -2042,6 +2112,21 @@ impl OperationalStoresPort for MockOperationalStoresPort {
         Ok(())
     }
 
+    async fn save_delivery_checkpoint(
+        &self,
+        db_path: &Path,
+        metric: &ScheduleDeliveryMetric,
+        changed: &[ScheduleDeliveryRecipientSnapshot],
+    ) -> BotResult<()> {
+        self.save_delivery_metric(db_path, metric).await?;
+        let mut updates = self.delivery_rows.lock();
+        let rows = updates.entry(metric.update_id.clone()).or_default();
+        for row in changed {
+            rows.insert(row.subscription_id.clone(), row.clone());
+        }
+        Ok(())
+    }
+
     async fn load_recent_delivery_metrics(
         &self,
         _db_path: &Path,
@@ -2055,9 +2140,14 @@ impl OperationalStoresPort for MockOperationalStoresPort {
         &self,
         _db_path: &Path,
         _source_key: &str,
-        _update_id: &str,
+        update_id: &str,
     ) -> BotResult<Vec<ScheduleDeliveryRecipientSnapshot>> {
-        Ok(Vec::new())
+        Ok(self
+            .delivery_rows
+            .lock()
+            .get(update_id)
+            .map(|rows| rows.values().cloned().collect())
+            .unwrap_or_default())
     }
 
     async fn has_active_post_appearance_launch(
@@ -2303,6 +2393,8 @@ impl OperationalStoresPort for MockOperationalStoresPort {
 /// In-memory `AssistantPort`.
 #[derive(Default)]
 pub struct MockAssistantPort {
+    pub transcript: Mutex<Option<String>>,
+    pub voice_requests: Mutex<u32>,
     pub next_reply: Mutex<Option<AssistantAddressReply>>,
     pub next_intent_json: Mutex<Option<String>>,
     pub next_wizard_json: Mutex<Option<String>>,
@@ -2312,6 +2404,13 @@ pub struct MockAssistantPort {
 
 #[async_trait]
 impl AssistantPort for MockAssistantPort {
+    fn voice_enabled(&self) -> bool {
+        self.transcript.lock().is_some()
+    }
+    async fn transcribe_voice(&self, _: &[u8]) -> Option<String> {
+        *self.voice_requests.lock() += 1;
+        self.transcript.lock().clone()
+    }
     async fn ask_assistant(
         &self,
         request: AssistantQueryRequest,

@@ -393,8 +393,9 @@ fn build_native_preview(
         }
     }
     let legend_template = format!(
-        "<template id=\"schedule-preview-change-legend\">{}</template>",
-        change_legend_html(&kinds)
+        "<template id=\"schedule-preview-change-legend\">{}</template><template id=\"schedule-preview-change-intervals\"><div class=\"delta-row\">{}</div></template>",
+        change_legend_html(&kinds),
+        crate::changes::change_ranges(&(0..48).map(|i|demo_change(i/2).to_owned()).collect::<Vec<_>>())
     );
     let anchor = if regional {
         closest_with_class(schedule_el, "table-wrap").unwrap_or(schedule_el)

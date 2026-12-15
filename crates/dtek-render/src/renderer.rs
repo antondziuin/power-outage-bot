@@ -69,6 +69,8 @@ pub struct DayRenderOptions {
     pub highlight_current_time: bool,
     pub time_zone_id: String,
     pub schedule_changes: Option<BTreeMap<String, ScheduleDayChanges>>,
+    pub change_frame: Option<bool>,
+    pub show_change_intervals: bool,
 }
 
 impl Default for DayRenderOptions {
@@ -87,6 +89,8 @@ impl Default for DayRenderOptions {
             highlight_current_time: false,
             time_zone_id: "Europe/Kyiv".to_owned(),
             schedule_changes: None,
+            change_frame: None,
+            show_change_intervals: false,
         }
     }
 }
@@ -107,6 +111,8 @@ impl From<&TelegramChannelOutageBotOptions> for DayRenderOptions {
             highlight_current_time: opts.highlight_current_time,
             time_zone_id: opts.time_zone_id.clone(),
             schedule_changes: None,
+            change_frame: None,
+            show_change_intervals: false,
         }
     }
 }
@@ -129,6 +135,9 @@ impl DayRenderOptions {
         snapshot.schedule_image_template_id = id.to_owned();
         snapshot.custom_image_template_html = html;
         let show_changes = appearance.is_some_and(|a| a.show_schedule_changes);
+        snapshot.change_frame = appearance.and_then(|a| a.change_frame);
+        snapshot.show_change_intervals =
+            show_changes && appearance.is_some_and(|a| a.show_change_intervals);
         snapshot.schedule_changes = if show_changes {
             changes.filter(|map| !map.is_empty())
         } else {
@@ -371,6 +380,53 @@ impl DayTemplateRenderer {
         })
     }
 
+    /// Replace obsolete hours with a date-specific notice using the isolated renderer.
+    pub async fn render_withdrawal(
+        &self,
+        day: chrono::NaiveDate,
+        options: &DayRenderOptions,
+        base: &Path,
+        cancel: CancellationToken,
+    ) -> Result<Vec<u8>> {
+        let linked = self.linked_cancel(&cancel);
+        let token = linked.token();
+        let pool = self.get_browser_pool(options, base, token.clone()).await?;
+        let lease = pool.acquire_browser(token.clone()).await?;
+        let Some(browser) = lease.browser() else {
+            lease.close().await;
+            return Err(RenderError::TargetClosed(
+                "No browser for withdrawal notice".into(),
+            ));
+        };
+        let html = format!(
+            r#"<!doctype html><html lang="uk"><meta charset="utf-8">
+<style>
+*{{box-sizing:border-box}}body{{margin:0;background:#f3f6fa;color:#13263c;font:28px/1.4 'Noto Sans',sans-serif;padding:24px}}
+main{{border:1px solid #d8e0ea;border-radius:24px;background:white;padding:34px 42px}}
+header{{display:flex;align-items:center;gap:14px;color:#49617c;font-weight:600}}
+i{{width:18px;height:18px;border-radius:50%;background:#d88b0d}}
+h1{{font-size:46px;line-height:1.25;margin:21px 0 12px}}p{{margin:0;color:#49617c}}
+</style><main><header><i></i>Миколаївська область · {}</header><h1>Графік знято з публікації</h1><p>Попередні години відключень не підтверджені.</p></main></html>"#,
+            day.format("%d.%m.%Y")
+        );
+        let vp = ViewportParams {
+            width: 1000,
+            height: 320,
+            scale: 1.0,
+            timeout: Duration::from_secs(options.render_timeout_seconds.max(5)),
+        };
+        let result = render_custom_on_browser(
+            &browser,
+            &build_custom_template_url(None, 0, "", false, false),
+            html,
+            vp,
+            &token,
+        )
+        .await;
+        lease.close().await;
+        result
+    }
+
     /// Warms up the `chrome-headless-shell` browser pool by loading `about:blank`.
     pub async fn warm_up(
         &self,
@@ -591,6 +647,8 @@ impl DayTemplateRenderer {
             "HighlightCurrentTime": input.options.highlight_current_time,
             "TimeZoneId": input.options.time_zone_id,
             "changes": fingerprint_changes(input.options.schedule_changes.as_ref()),
+            "changeFrame": input.options.change_frame,
+            "showChangeIntervals": input.options.show_change_intervals,
             "kyivDate": kyiv_date,
             "highlightMinute": highlight_minute,
         }))?;
@@ -769,13 +827,14 @@ async fn render_day_via_pool(job: &PoolRenderJob, cancel: CancellationToken) -> 
                 "Pooled lease has no browser handle.".to_owned(),
             ));
         };
-        let rendered_html = match CustomScheduleHtmlRenderer::render(
+        let mut rendered_html = match CustomScheduleHtmlRenderer::render_with_intervals(
             template_html,
             &normalized_json,
             job.group_key.as_deref(),
             job.day_epoch,
             &job.address_label,
             job.options.schedule_changes.as_ref(),
+            job.options.show_change_intervals,
         ) {
             Ok(html) => html,
             Err(err) => {
@@ -783,6 +842,14 @@ async fn render_day_via_pool(job: &PoolRenderJob, cancel: CancellationToken) -> 
                 return Err(err);
             }
         };
+        if let Some(frame) = job.options.change_frame {
+            // The first stylesheet is the renderer's own DEFAULT_CSS.
+            let css = format!(
+                "html body{{--schedule-change-frame:{}!important}}",
+                u8::from(frame)
+            );
+            rendered_html = rendered_html.replacen("<style>", &format!("<style>{css}"), 1);
+        }
         let page_url = build_custom_template_url(
             job.group_key.as_deref(),
             job.day_epoch,
@@ -813,7 +880,7 @@ async fn render_day_via_pool(job: &PoolRenderJob, cancel: CancellationToken) -> 
                 },
                 None => None,
             };
-        let init_script = match build_builtin_init_script(
+        let mut init_script = match build_builtin_init_script(
             &normalized_json,
             job.group_key.as_deref(),
             changes_json.as_deref(),
@@ -824,6 +891,14 @@ async fn render_day_via_pool(job: &PoolRenderJob, cancel: CancellationToken) -> 
                 return Err(err);
             }
         };
+        init_script.push_str(if job.options.show_change_intervals {
+            "window.__SHOW_CHANGE_INTERVALS__ = true;"
+        } else {
+            "window.__SHOW_CHANGE_INTERVALS__ = false;"
+        });
+        if job.options.change_frame == Some(true) {
+            init_script.push_str("document.addEventListener('DOMContentLoaded',()=>document.documentElement.style.setProperty('--schedule-change-frame','1'),{once:true});");
+        }
         let page_url = match job.group_key.as_deref() {
             None => {
                 match build_all_groups_template_url(
@@ -903,6 +978,9 @@ struct BuiltinPageSpec<'a> {
     run_render_ready_script: bool,
 }
 
+// Run in the trusted renderer after layout, without allowing scripts in user templates.
+const JOIN_FRAMES: &str = concat!("(", include_str!("schedule-frames.js"), ")(document); true");
+
 async fn render_builtin_on_page(
     page: &CdpPage,
     spec: &BuiltinPageSpec<'_>,
@@ -942,6 +1020,7 @@ async fn render_builtin_on_page(
             .await?;
     }
 
+    page.evaluate_json(JOIN_FRAMES, false, cancel).await?;
     let clip = page
         .measure_selector(spec.container_selector, cancel)
         .await?;
@@ -965,6 +1044,7 @@ async fn render_custom_on_browser(
             .await?;
         page.wait_for_visible_selector("body", vp.timeout, cancel)
             .await?;
+        page.evaluate_json(JOIN_FRAMES, false, cancel).await?;
         let dims_val = page
             .evaluate_json(CUSTOM_DIMENSIONS_SCRIPT, false, cancel)
             .await?;

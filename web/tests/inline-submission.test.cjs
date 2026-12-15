@@ -242,13 +242,15 @@ test('Caption and preference edits omit image fields unknown to an older API', a
   assert.equal(Object.hasOwn(payload.settings, 'imageTemplateId'), false);
   assert.equal(Object.hasOwn(payload.settings, 'customImageTemplateHtml'), false);
   assert.equal(Object.hasOwn(payload.settings, 'showScheduleChanges'), false);
+  assert.equal(Object.hasOwn(payload.settings, 'showChangeIntervals'), false);
 });
 
 test('The change toggle previews marks in native designs and saves the selected value', async () => {
   const template = '<!doctype html><html><head></head><body><main>{{schedule}}</main></body></html>';
   const preview = '<!doctype html><html><body><div class="day-slot schedule-preview-change-added"></div>'
-    + '<template id="schedule-preview-change-legend"><div class="schedule-change-legend">Зміни</div></template></body></html>';
-  const client = settingsClient({ settings: { showScheduleChanges: false },
+    + '<template id="schedule-preview-change-legend"><div class="schedule-change-legend">Зміни</div></template>'
+    + '<template id="schedule-preview-change-intervals"><div class="delta-row">+ 17:30–19:30</div></template></body></html>';
+  const client = settingsClient({ settings: { showScheduleChanges: false, showChangeIntervals: false },
     imageTemplates: [{ id: 'standard', html: template, previewHtml: preview }] });
   const form = postForm(client);
   await new Promise(resolve => setImmediate(resolve));
@@ -260,9 +262,15 @@ test('The change toggle previews marks in native designs and saves the selected 
   toggle.handlers.change();
   assert.match(frame.srcdoc, /class="day-slot schedule-change-added"/);
   assert.match(frame.srcdoc, /<\/div><div class="schedule-change-legend">/);
+  assert.doesNotMatch(frame.srcdoc, /class="delta-row"/);
+  const intervals = form.element('showChangeIntervals');
+  intervals.checked = true;
+  intervals.handlers.change();
+  assert.match(frame.srcdoc, /class="delta-row">\+ 17:30–19:30/);
   await form.save();
   const payload = JSON.parse(client.requests.find(item => item.options.method === 'POST').options.body);
   assert.equal(payload.settings.showScheduleChanges, true);
+  assert.equal(payload.settings.showChangeIntervals, true);
 });
 
 test('Quiet hours load the saved window, save a changed one and stay out of an older API payload', async () => {
@@ -1027,6 +1035,71 @@ test('An already open legacy post appearance form sends its exact signed subscri
   assert.equal(client.legacy[0].subscriptionId, 'owned');
 });
 
+test('The native design keeps a group suffix unless the matching group has a row of its own', async () => {
+  for (const [separate, suffix, expected] of [[true, '18.1', 'Область'], [false, '18.1', 'Область, Група 18.1'],
+    [true, '18.2', 'Область, Група 18.2']]) {
+    const html = '<!doctype html><html><body>{{schedule}}</body></html>';
+    const previewHtml = '<!doctype html><html><body><p id="dayAddress">Приклад</p>'
+      + (separate ? '<p id="dayGroup">Група 18.1</p>' : '') + '</body></html>';
+    const form = postForm(settingsClient({
+      metadata: { isGroupOnlySubscription: true, isAllGroupsSubscription: false,
+        addressLabel: 'Область, Група ' + suffix, groupKey: 'GPV18.1', groupLabel: 'Група 18.1' },
+      settings: { imageTemplateId: 'standard' }, imageTemplates: [{ id: 'standard', html, previewHtml }]
+    }));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.ok(form.element('customImageTemplatePreview').srcdoc.includes('<p id="dayAddress">' + expected + '</p>'));
+  }
+});
+
+test('Group-only previews avoid a second copy only where the same group is printed separately', async () => {
+  const address = 'Дніпропетровська обл., Група 18.1';
+  for (const [meta, settings, separate, captionCount, imageCount] of [
+    [true, {}, true, 1, 1],
+    [true, { showGroupLine: false }, true, 1, 1],
+    [true, {}, false, 1, 1],
+    [true, { customAddressText: 'Назва, Група 18.1' }, true, 2, 2],
+    [true, { showAddressLine: false }, true, 1, 1],
+    [false, {}, true, 2, 2],
+    [undefined, {}, true, 2, 2]
+  ]) {
+    const html = '<!doctype html><html><body><p>{{address}}</p>'
+      + (separate ? '<p>{{group}}</p>' : '<!-- {{group}} -->') + '<main>{{schedule}}</main></body></html>';
+    const form = postForm(settingsClient({
+      metadata: { isGroupOnlySubscription: meta, isAllGroupsSubscription: false, addressLabel: address, groupKey: 'GPV18.1' },
+      settings: { imageTemplateId: 'custom', customImageTemplateHtml: html, ...settings }
+    }));
+    await new Promise(resolve => setImmediate(resolve));
+    const caption = form.element('previewBubble').textContent;
+    const image = form.element('customImageTemplatePreview').srcdoc;
+    assert.equal((caption.match(/Група 18\.1/g) || []).length, captionCount);
+    assert.equal((image.match(/Група 18\.1/g) || []).length, imageCount);
+    if (settings.showAddressLine === false) assert.doesNotMatch(caption + image, /Дніпропетровська/);
+    if (settings.showGroupLine === false) assert.ok(caption.includes(address));
+    if (!separate) assert.ok(image.includes(address));
+  }
+});
+
+test('A regional caption has no single-house schedule, duplicate group or outage totals', async () => {
+  const form = postForm(settingsClient({
+    metadata: { isAllGroupsSubscription: true, addressLabel: 'м. Київ, всі групи' },
+    settings: { showTotalOutageHours: true, showOutageDuration: true, showUpdateTimeLine: false }
+  }));
+  await new Promise(resolve => setImmediate(resolve));
+  const caption = () => form.element('previewBubble').textContent;
+  assert.match(caption(), /📊 м\. Київ, всі групи/);
+  assert.doesNotMatch(caption(), /Усі групи|00:00-|Планові роботи|Можливі|Всього без світла|Оновлено/);
+  form.element('tabClear').handlers.click();
+  assert.match(caption(), /В опублікованих групах відключень не очікується/);
+  form.element('tabNoData').handlers.click();
+  assert.match(caption(), /Дані графіка для цієї доби недоступні/);
+  const alias = postForm(settingsClient({
+    metadata: { isAllGroupsSubscription: true, addressLabel: 'м. Київ, всі групи' },
+    settings: { customAddressText: 'Київ', addressPrefix: '📌' }
+  }));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(alias.element('previewBubble').textContent, /📌 Київ/);
+});
+
 test('The caption example uses the same full-day 4/2/4 schedule and totals as the image', async () => {
   const form = postForm(settingsClient({ settings: { showOutageDuration: true, showTotalOutageHours: true } }));
   await new Promise(resolve => setImmediate(resolve));
@@ -1037,6 +1110,25 @@ test('The caption example uses the same full-day 4/2/4 schedule and totals as th
   form.element('tabClear').handlers.click();
   assert.match(form.element('previewBubble').textContent, /Відключень за графіком не очікується/);
   assert.doesNotMatch(form.element('previewBubble').textContent, /00:00-04:00/);
+});
+
+test('The demo caption matches the template day and update time without claiming the example is live', async () => {
+  const html = '<!doctype html><html><body><main>{{weekday}}, {{date}} {{updatedAt}} {{schedule}}</main></body></html>';
+  const form = postForm(settingsClient({ settings: { imageTemplateId: 'custom', customImageTemplateHtml: html,
+    showDateLine: true, showWeekday: true, showUpdateTimeLine: true } }));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(form.element('customImageTemplatePreview').srcdoc, /Понеділок, 9 листопада 2026 09\.11\.2026 13:21/);
+  for (const tab of ['tabOutages', 'tabClear', 'tabNoData']) {
+    form.element(tab).handlers.click();
+    const caption = form.element('previewBubble').textContent;
+    assert.match(caption, /09\.11\.2026 \(понеділок\)/);
+    assert.match(caption, /Оновлено: 09\.11\.2026 13:21/);
+    assert.doesNotMatch(caption, /сьогодні/i);
+  }
+  form.element('showWeekday').checked = form.element('showUpdateTimeLine').checked = false;
+  form.element('tabOutages').handlers.click();
+  assert.match(form.element('previewBubble').textContent, /09\.11\.2026/);
+  assert.doesNotMatch(form.element('previewBubble').textContent, /понеділок|Оновлено|13:21/);
 });
 
 test('Custom previews apply the published renderer defaults before the user stylesheet', async () => {
@@ -1066,4 +1158,56 @@ test('Native previews fit narrow phone cards without forcing a 240px minimum', a
     assert.equal(Number.parseInt(frame.style.width), 860);
     assert.equal(frame.style.zoom, '1');
   }
+});
+
+test('Equal quiet hours stay editable and never queue a rejected settings update', async () => {
+  const client = settingsClient({ settings: { quietHoursEnabled: true, quietHoursStart: 22, quietHoursEnd: 7 } });
+  const form = postForm(client);
+  await new Promise(resolve => setImmediate(resolve));
+  const end = form.element('quietHoursEnd');
+  end.value = '22';
+  end.handlers.change();
+  await form.save();
+  assert.equal(form.element('quietHoursError').hidden, false);
+  assert.equal(client.requests.some(item => item.options.method === 'POST'), false);
+  end.value = '8';
+  end.handlers.change();
+  assert.equal(form.element('quietHoursError').hidden, true);
+  await form.save();
+  assert.equal(client.requests.filter(item => item.options.method === 'POST').length, 1);
+});
+
+for (const showAddressLine of [false, true]) {
+  test('Style choices and reset preserve address privacy and quiet hours, visible=' + showAddressLine, async () => {
+    const client = settingsClient({ settings: { showAddressLine, customAddressText: 'Наш будинок',
+      quietHoursEnabled: true, quietHoursStart: 23, quietHoursEnd: 8 } });
+    const form = postForm(client);
+    await new Promise(resolve => setImmediate(resolve));
+    for (const button of ['presetStd', 'presetCompact', 'presetList', 'presetChannel', 'resetBtn']) {
+      form.element(button).handlers.click();
+      assert.equal(form.element('showAddressLine').checked, showAddressLine, button);
+      assert.equal(form.element('customAddressText').value, 'Наш будинок', button);
+    }
+    await form.save();
+    const settings = JSON.parse(client.requests.find(item => item.options.method === 'POST').options.body).settings;
+    assert.equal(settings.showAddressLine, showAddressLine);
+    assert.equal(settings.customAddressText, 'Наш будинок');
+    assert.equal(settings.quietHoursEnabled, true);
+    assert.equal(settings.quietHoursStart, 23);
+    assert.equal(settings.quietHoursEnd, 8);
+  });
+}
+
+test('Emergency sound can be muted separately from notifications and survives style reset', async () => {
+  const client = settingsClient({ settings: { emergencySoundEnabled: true } });
+  const form = postForm(client);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(form.element('emergencySoundOption').hidden, false);
+  form.element('emergencySoundEnabled').checked = false;
+  form.element('settingsForm').handlers.change();
+  form.element('resetBtn').handlers.click();
+  await form.save();
+  const payload = JSON.parse(client.requests.find(item => item.options.method === 'POST').options.body);
+  assert.equal(payload.settings.emergencySoundEnabled, false);
+  assert.equal(payload.preferences.notifyOnOutageInfoChanges, true);
 });

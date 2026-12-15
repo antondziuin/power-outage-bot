@@ -198,6 +198,7 @@
   function markScheduleChange(element, gpvKey, startMinutes, minutes) {
     const changes = window.__SCHEDULE_CHANGES__?.[gpvKey];
     if (!Array.isArray(changes) || !Number.isFinite(startMinutes) || !Number.isFinite(minutes)) return;
+    element.dataset.changeGroup = gpvKey;
     const start = Math.floor(startMinutes / 30);
     if (startMinutes >= 0 && startMinutes % 30 === 0 && minutes === 60 && start + 1 < 48) {
       const first = changes[start] || '', second = changes[start + 1] || '';
@@ -220,7 +221,7 @@
     if (!window.__SCHEDULE_CHANGES__) return;
     document.getElementById('scheduleChangeLegend')?.remove();
     const anchor = (anchorSelector && scope.closest?.(anchorSelector)) || scope;
-    const kinds = [['added', 'Нове відключення'], ['removed', 'Скасоване відключення'], ['changed', 'Змінено тип відключення']]
+    const kinds = [['added', '+ Нове відключення'], ['removed', '− Скасоване відключення'], ['changed', '↔ Змінено тип відключення']]
       .filter(([kind]) => scope.querySelector('.schedule-change-' + kind + ', .schedule-change-first-' + kind + ', .schedule-change-second-' + kind));
     if (!kinds.length) return;
     const legend = document.createElement('div');
@@ -239,6 +240,33 @@
       legend.appendChild(key);
     }
     anchor.insertAdjacentElement('afterend', legend);
+    if (window.__SHOW_CHANGE_INTERVALS__ !== true) return;
+    const groups = new Set(Array.from(scope.querySelectorAll('[data-change-group]'), el => el.dataset.changeGroup));
+    const clock = half => String(Math.floor(half / 2)).padStart(2, '0') + (half % 2 ? ':30' : ':00');
+    const signs = { added: '+', removed: '−', changed: '↔' };
+    for (const group of groups) {
+      const slots = window.__SCHEDULE_CHANGES__[group];
+      const row = document.createElement('div');
+      row.className = 'delta-row';
+      row.style.flexBasis = '100%';
+      for (let start = 0, end; start < 48; start = end) {
+        const kind = slots[start];
+        end = start + 1;
+        while (end < 48 && slots[end] === kind) end++;
+        if (!Object.hasOwn(signs, kind)) continue;
+        const span = document.createElement('span');
+        span.className = 'delta-time delta-' + kind;
+        span.textContent = signs[kind] + ' ' + clock(start) + '–' + clock(end);
+        row.appendChild(span);
+      }
+      if (!row.childElementCount) continue;
+      if (groups.size > 1) {
+        const label = document.createElement('strong');
+        label.textContent = group.replace(/^GPV/, '');
+        row.prepend(label);
+      }
+      legend.appendChild(row);
+    }
   }
 
   async function loadData() {

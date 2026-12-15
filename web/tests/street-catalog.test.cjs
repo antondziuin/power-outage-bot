@@ -102,3 +102,19 @@ test('A catalogue that arrives after the city changed is discarded', async () =>
   assert.equal(browser.requests.length, 2);
   assert.match(browser.requests[1].url, /city=New\+city/);
 });
+
+test('Returning to a settlement does not let its first slow prefetch replace the newer catalogue', async () => {
+  const page = streets({ requiresCity: true, city: 'А' });
+  const first = page.context.loadCatalog();
+  page.state.city = 'Б';
+  const other = page.context.loadCatalog();
+  page.state.city = 'А';
+  const latest = page.context.loadCatalog();
+  page.requests[2].resolve(['Нова вулиця']);
+  await latest;
+  page.requests[0].resolve(['Стара вулиця']);
+  page.requests[1].resolve(['Інше місто']);
+  await Promise.all([first, other]);
+  await page.context.loadStreets();
+  assert.deepEqual([...page.state.streetOptions], ['Нова вулиця']);
+});

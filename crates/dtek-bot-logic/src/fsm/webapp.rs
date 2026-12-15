@@ -40,7 +40,7 @@ use crate::fsm::post_appearance::{
 };
 use crate::fsm::setup_wizard::{
     apply_edited_address, complete_address_setup, move_to_await_channel_step,
-    try_complete_webapp_private_setup,
+    try_complete_private_setup,
 };
 use crate::fsm::template_editor::{
     apply_queued_template_editor, queue_template_refresh, validate_template_editor_submission,
@@ -248,7 +248,33 @@ fn try_read_setup_preferences(root: &Value) -> Result<Option<SetupWebAppPreferen
         None
     };
 
+    let (show_address_line, custom_address_text) = match value.get("addressDisplay") {
+        None => (None, None),
+        Some(mode) if destination == "chat" => match mode.as_str() {
+            Some("hidden") => (Some(false), None),
+            Some("full") => (Some(true), None),
+            Some("custom") => {
+                let name = value
+                    .get("customAddressText")
+                    .and_then(Value::as_str)
+                    .ok_or(())?
+                    .trim();
+                if name.is_empty()
+                    || name.chars().any(char::is_control)
+                    || name.chars().count() > 120
+                {
+                    return Err(());
+                }
+                (Some(true), Some(name.to_owned()))
+            }
+            _ => return Err(()),
+        },
+        _ => return Err(()),
+    };
+
     Ok(Some(SetupWebAppPreferences {
+        show_address_line,
+        custom_address_text,
         destination,
         notify_on_schedule_changes: schedule,
         notify_on_outage_info_changes: outages,
@@ -297,12 +323,18 @@ pub fn apply_setup_preferences(
     row: &mut ChannelSubscriptionState,
     preferences: &SetupWebAppPreferences,
 ) {
+    if let Some(show) = preferences.show_address_line {
+        let appearance = row
+            .post_appearance_settings
+            .get_or_insert_with(Default::default);
+        appearance.show_address_line = show;
+        appearance.custom_address_text = preferences.custom_address_text.clone();
+    }
     row.notify_on_schedule_changes = preferences.notify_on_schedule_changes;
     row.notify_on_outage_info_changes =
         preferences.notify_on_outage_info_changes && supports_dtek_house_outage_notifications(row);
-    if let Some(emergency_only) = preferences.dtek_outage_emergency_only {
-        row.dtek_outage_emergency_only = row.notify_on_outage_info_changes && emergency_only;
-    }
+    row.dtek_outage_emergency_only =
+        row.notify_on_outage_info_changes && preferences.dtek_outage_emergency_only.unwrap_or(true);
     row.delete_old_message_on_schedule_update = preferences.delete_old_message_on_schedule_update;
     row.reminder_minutes = if supports_schedule_reminders(row) {
         preferences.reminder_minutes
@@ -1023,6 +1055,23 @@ async fn handle_subscription_settings_webapp_data(
     };
 
     let refresh_notice = if subscription.enabled
+        && !previous_prefs.enabled
+        && super::schedule_view::access_issue(&subscription)
+    {
+        Some(
+            super::helpers::queue_interactive_sync(
+                state,
+                ports,
+                config,
+                user_id,
+                user_id,
+                Some(subscription_id),
+                false,
+                "manual",
+            )
+            .await,
+        )
+    } else if subscription.enabled
         && has_post_appearance_changed(
             previous_appearance.as_ref(),
             subscription.post_appearance_settings.as_ref(),
@@ -1093,7 +1142,7 @@ async fn apply_queued_setup_selection(
                 "Цей вибір уже оброблено. Продовжуйте поточне налаштування в боті.".to_string(),
             ));
         }
-        let _ = try_complete_webapp_private_setup(state, ports, config, identity.user_id).await?;
+        let _ = try_complete_private_setup(state, ports, config, identity.user_id).await?;
         return if flush_accepted_webapp_submission(state, ports, config).await? {
             Ok((
                 true,
@@ -1208,7 +1257,7 @@ async fn apply_queued_post_appearance(
         return Ok((false, OBSOLETE_WEBAPP_FORM_NOTICE.to_string()));
     }
 
-    let current_fingerprint = {
+    let (current_fingerprint, paused_chat) = {
         let s = state.borrow();
         let Some(row) = s.persistent.subscriptions.get(&identity.subscription_id) else {
             return Ok((false, OBSOLETE_WEBAPP_FORM_NOTICE.to_string()));
@@ -1216,7 +1265,9 @@ async fn apply_queued_post_appearance(
         if row.owner_user_id != identity.user_id {
             return Ok((false, OBSOLETE_WEBAPP_FORM_NOTICE.to_string()));
         }
-        post_appearance_launch_fingerprint(row)
+        let paused_chat = (!row.enabled && super::schedule_view::access_issue(row))
+            .then(|| row.channel_chat_id.clone());
+        (post_appearance_launch_fingerprint(row), paused_chat)
     };
 
     let db_path = config.state_db_path();
@@ -1243,6 +1294,13 @@ async fn apply_queued_post_appearance(
     }
 
     if let Some((sid, settings, prefs)) = full_parsed {
+        if let Some(chat_id) = paused_chat.filter(|_| prefs.enabled) {
+            if !super::helpers::can_resume_chat(state, ports, config, &chat_id, identity.user_id)
+                .await
+            {
+                return Ok((false, super::helpers::RESUME_ACCESS_DENIED.to_string()));
+            }
+        }
         if !handle_subscription_settings_webapp_data(
             state,
             ports,

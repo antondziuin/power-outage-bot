@@ -1,7 +1,7 @@
 //! Concrete SQLite adapters implementing [`BotStateStorePort`], [`DataApiStateStorePort`],
 //! and [`OperationalStoresPort`] over `dtek-storage`.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::time::Duration;
 
@@ -16,9 +16,7 @@ use dtek_core::models::{
     ResolvedAddressScheduleSubscriptionStat, ScheduleDeliveryMetric,
     ScheduleDeliveryRecipientSnapshot, ScheduleReminderClaim, ScheduleReminderOccurrence,
 };
-use dtek_storage::dotnet_compat::{
-    canonical_bootstrap_api_url, format_dotnet_offset_o, format_dotnet_utc_o,
-};
+use dtek_storage::dotnet_compat::{canonical_bootstrap_api_url, format_dotnet_utc_o};
 use dtek_storage::{
     BotDataApiStateStore, BotStateSqliteStore, CommunityForumConfig, CommunityForumStore,
     DataApiChangeCursor as StorageChangeCursor,
@@ -32,7 +30,6 @@ use dtek_storage::{
     TelegramWebAppSubmissionStore, TemplateEditorGrantStore,
 };
 use rusqlite::{params, Connection, TransactionBehavior};
-use serde::Serialize;
 use uuid::Uuid;
 
 use crate::adapters::CancelOnDrop;
@@ -832,34 +829,6 @@ impl DataApiStateStorePort for SqliteDataApiStateStoreAdapter {
     }
 }
 
-/// Wire format matching `dtek-storage::schedule_delivery_metrics::ScheduleDeliveryMetricWire`
-/// so direct metric inserts stay 100% compatible with C# and `ScheduleDeliveryMetricsStore`.
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "PascalCase")]
-struct MetricRowWire<'a> {
-    source_key: &'a str,
-    source_name: &'a str,
-    update_id: &'a str,
-    detected_at_utc: DateTime<Utc>,
-    source_updated_at_utc: Option<DateTime<Utc>>,
-    data_api_snapshot_id: Option<i64>,
-    data_api_observed_at_utc: Option<DateTime<Utc>>,
-    finished_at_utc: Option<DateTime<Utc>>,
-    status: &'a str,
-    expected: i32,
-    delivered: i32,
-    unchanged: i32,
-    failed: i32,
-    superseded: i32,
-    excluded: i32,
-    first_delivery_milliseconds: Option<f64>,
-    worst_delivery_milliseconds: Option<f64>,
-    worst_queue_wait_milliseconds: Option<f64>,
-    stage_milliseconds: &'a BTreeMap<String, f64>,
-    remaining: i32,
-    is_complete: bool,
-}
-
 /// Adapter bundling all operational SQLite stores behind [`OperationalStoresPort`].
 #[derive(Debug, Clone)]
 pub struct SqliteOperationalStoresAdapter {
@@ -937,6 +906,89 @@ fn from_storage_sync_job(job: StorageInteractiveSyncJob) -> InteractiveSyncJob {
 
 #[async_trait]
 impl OperationalStoresPort for SqliteOperationalStoresAdapter {
+    async fn queue_notice(
+        &self,
+        path: &Path,
+        scope: &str,
+        recipient: &str,
+        at: DateTime<Utc>,
+        rejected: Option<dtek_storage::queue_alerts::Notice>,
+    ) -> BotResult<Option<dtek_storage::queue_alerts::Notice>> {
+        let (path, scope, recipient) = (path.to_owned(), scope.to_owned(), recipient.to_owned());
+        run_sqlite_blocking(move || {
+            let mut db = open_rw_sqlite(&path, 250, true)?;
+            match rejected {
+                Some(notice) => dtek_storage::queue_alerts::rejected(
+                    &db,
+                    &scope,
+                    &recipient,
+                    notice,
+                    at.timestamp_millis(),
+                )
+                .map(|()| None),
+                None => dtek_storage::queue_alerts::claim(
+                    &mut db,
+                    &scope,
+                    &recipient,
+                    at.timestamp_millis(),
+                ),
+            }
+            .map_err(map_storage_err)
+        })
+        .await
+    }
+
+    async fn record_setup_progress(
+        &self,
+        path: &Path,
+        id: &str,
+        stage: dtek_storage::setup_attempts::Progress,
+        at: DateTime<Utc>,
+    ) -> BotResult<()> {
+        let path = path.to_owned();
+        let id = id.to_owned();
+        run_sqlite_blocking(move || {
+            let conn = open_rw_sqlite(&path, 250, true)?;
+            dtek_storage::setup_attempts::progress(&conn, &id, stage, at.timestamp_millis())
+                .map_err(|_| BotLogicError::Storage("Setup metrics unavailable".into()))
+        })
+        .await
+    }
+
+    async fn queue_health(
+        &self,
+        path: &Path,
+        now: DateTime<Utc>,
+    ) -> BotResult<Option<crate::ports::QueueHealth>> {
+        let path = path.to_owned();
+        run_sqlite_blocking(move || {
+            let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .map_err(|_| BotLogicError::Storage("Cannot read queue health".into()))?;
+            conn.busy_timeout(std::time::Duration::from_millis(250))
+                .map_err(|_| BotLogicError::Storage("Cannot set diagnostics timeout".into()))?;
+            let setup = dtek_storage::setup_attempts::totals(&conn, (now-chrono::Duration::days(7)).timestamp_millis()).ok();
+            let now = now.timestamp_millis();
+            let totals = conn.query_row(
+                "SELECT COUNT(*), COALESCE(MAX(attempts), 0),
+                    COALESCE(MAX(CASE WHEN MAX(ready_at,enqueued_at) BETWEEN 1 AND ?1
+                        THEN (?1 - MAX(ready_at,enqueued_at)) / 1000 ELSE 0 END), 0),
+                    (SELECT COUNT(*) FROM subscriptions WHERE enabled=0 AND last_sync_error IN (?2,?3)),
+                    (SELECT COUNT(*) FROM house_outage_notifications h
+                     JOIN subscriptions s ON s.subscription_id=h.publication_id
+                     WHERE h.pending_json IS NOT NULL AND h.ready_at<=?1 AND h.uncertain_until<=?1
+                     AND s.enabled=1 AND s.notify_on_outage_info_changes=1)
+                 FROM bot_change_inbox",
+                params![now, crate::state::MISSING_TELEGRAM_CHAT_PAUSE_ERROR, crate::state::TELEGRAM_CHAT_RIGHTS_PAUSE_ERROR],
+                |row| Ok(crate::ports::QueueHealth {
+                    setup,
+                    pending:row.get(0)?, max_attempts:row.get(1)?, oldest_ready_secs:row.get(2)?,
+                    lost_access:row.get(3)?, overdue_house:row.get(4)?,
+                }),
+            ).map_err(|_| BotLogicError::Storage("Queue diagnostics unavailable".into()))?;
+            Ok(Some(totals))
+        }).await
+    }
+
     async fn enqueue_interactive_sync(
         &self,
         db_path: &Path,
@@ -1007,6 +1059,18 @@ impl OperationalStoresPort for SqliteOperationalStoresAdapter {
             .map_err(map_storage_err)
     }
 
+    async fn mark_reminder_sending(
+        &self,
+        db_path: &Path,
+        claim: &ScheduleReminderClaim,
+        now_utc: DateTime<Utc>,
+    ) -> BotResult<bool> {
+        self.reminders
+            .mark_sending(db_path, claim.clone(), now_utc)
+            .await
+            .map_err(map_storage_err)
+    }
+
     async fn acknowledge_reminder(
         &self,
         db_path: &Path,
@@ -1062,6 +1126,17 @@ impl OperationalStoresPort for SqliteOperationalStoresAdapter {
             .map_err(map_storage_err)
     }
 
+    async fn due_house_outages(
+        &self,
+        db_path: &Path,
+        now: DateTime<Utc>,
+    ) -> BotResult<Vec<(String, String)>> {
+        self.house_outages
+            .due_targets(db_path, now)
+            .await
+            .map_err(map_storage_err)
+    }
+
     async fn reserve_house_outage_target(
         &self,
         db_path: &Path,
@@ -1074,14 +1149,21 @@ impl OperationalStoresPort for SqliteOperationalStoresAdapter {
             .map_err(map_storage_err)
     }
 
+    fn notice_expiry_store(
+        &self,
+    ) -> Option<&dtek_storage::house_outage_notifications::HouseOutageNotificationStore> {
+        Some(&self.house_outages)
+    }
+
     async fn acknowledge_house_outage(
         &self,
         db_path: &Path,
         claim: &HouseOutageNotificationClaim,
+        expiry: Option<dtek_storage::house_outage_notifications::NoticeExpiry>,
     ) -> BotResult<()> {
         let _ = self
             .house_outages
-            .acknowledge(db_path, claim.clone())
+            .acknowledge_with_expiry(db_path, claim.clone(), expiry)
             .await
             .map_err(map_storage_err)?;
         Ok(())
@@ -1114,68 +1196,91 @@ impl OperationalStoresPort for SqliteOperationalStoresAdapter {
         Ok(())
     }
 
+    async fn save_delivery_pass(
+        &self,
+        db_path: &Path,
+        metric: &ScheduleDeliveryMetric,
+        changed: &[ScheduleDeliveryRecipientSnapshot],
+        fingerprint: &str,
+    ) -> BotResult<()> {
+        self.metrics
+            .save_pass(db_path, metric, changed, Some(fingerprint))
+            .await
+            .map_err(map_storage_err)
+    }
+
+    async fn load_delivery_recovery(
+        &self,
+        db_path: &Path,
+        source: &str,
+    ) -> BotResult<Option<dtek_core::models::DeliveryRecovery>> {
+        ScheduleDeliveryMetricsStore::load_recovery(db_path, source)
+            .await
+            .map_err(map_storage_err)
+    }
+
+    async fn load_delivery_overview(
+        &self,
+        db_path: &Path,
+    ) -> BotResult<Vec<ScheduleDeliveryMetric>> {
+        ScheduleDeliveryMetricsStore::overview(db_path)
+            .await
+            .map_err(map_storage_err)
+    }
+
+    async fn load_delivery_history(
+        &self,
+        db_path: &Path,
+        source: &str,
+        page: usize,
+        size: usize,
+    ) -> BotResult<dtek_core::models::DeliveryHistoryPage> {
+        ScheduleDeliveryMetricsStore::history_page(db_path, source, page, size)
+            .await
+            .map_err(map_storage_err)
+    }
+
+    async fn load_delivery_update(
+        &self,
+        db_path: &Path,
+        id: &str,
+    ) -> BotResult<Option<(ScheduleDeliveryMetric, usize)>> {
+        ScheduleDeliveryMetricsStore::load_update(db_path, id)
+            .await
+            .map_err(map_storage_err)
+    }
+
+    async fn load_delivery_page(
+        &self,
+        db_path: &Path,
+        metric: &ScheduleDeliveryMetric,
+        all: bool,
+        page: usize,
+        size: usize,
+    ) -> BotResult<dtek_core::models::DeliveryRecipientsPage> {
+        ScheduleDeliveryMetricsStore::recipient_page(db_path, metric, all, page, size)
+            .await
+            .map_err(map_storage_err)
+    }
+
     async fn save_delivery_metric(
         &self,
         db_path: &Path,
         metric: &ScheduleDeliveryMetric,
     ) -> BotResult<()> {
+        self.save_delivery_checkpoint(db_path, metric, &[]).await
+    }
+
+    async fn save_delivery_checkpoint(
+        &self,
+        db_path: &Path,
+        metric: &ScheduleDeliveryMetric,
+        changed: &[ScheduleDeliveryRecipientSnapshot],
+    ) -> BotResult<()> {
         self.metrics
-            .initialize(db_path)
+            .save_checkpoint(db_path, metric, changed)
             .await
-            .map_err(map_storage_err)?;
-        let path = db_path.to_path_buf();
-        let metric_owned = metric.clone();
-        run_sqlite_blocking(move || {
-            let mut conn = open_rw_sqlite(&path, 30_000, true)?;
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(|err| BotLogicError::Storage(err.to_string()))?;
-            let wire = MetricRowWire {
-                source_key: &metric_owned.source_key,
-                source_name: &metric_owned.source_name,
-                update_id: &metric_owned.update_id,
-                detected_at_utc: metric_owned.detected_at_utc,
-                source_updated_at_utc: metric_owned.source_updated_at_utc,
-                data_api_snapshot_id: metric_owned.data_api_snapshot_id,
-                data_api_observed_at_utc: metric_owned.data_api_observed_at_utc,
-                finished_at_utc: metric_owned.finished_at_utc,
-                status: &metric_owned.status,
-                expected: metric_owned.expected,
-                delivered: metric_owned.delivered,
-                unchanged: metric_owned.unchanged,
-                failed: metric_owned.failed,
-                superseded: metric_owned.superseded,
-                excluded: metric_owned.excluded,
-                first_delivery_milliseconds: metric_owned.first_delivery_milliseconds,
-                worst_delivery_milliseconds: metric_owned.worst_delivery_milliseconds,
-                worst_queue_wait_milliseconds: metric_owned.worst_queue_wait_milliseconds,
-                stage_milliseconds: &metric_owned.stage_milliseconds,
-                remaining: metric_owned.remaining(),
-                is_complete: metric_owned.is_complete(),
-            };
-            let json = serde_json::to_string(&wire)
-                .map_err(|err| BotLogicError::Storage(err.to_string()))?;
-            let detected_str = format_dotnet_offset_o(metric_owned.detected_at_utc);
-            tx.execute(
-                "INSERT INTO schedule_delivery_updates (update_id, source_key, detected_at_utc, metric_json)
-                 VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(update_id) DO UPDATE SET
-                     source_key = excluded.source_key,
-                     detected_at_utc = excluded.detected_at_utc,
-                     metric_json = excluded.metric_json;",
-                params![
-                    metric_owned.update_id,
-                    metric_owned.source_key,
-                    detected_str,
-                    json
-                ],
-            )
-            .map_err(|err| BotLogicError::Storage(err.to_string()))?;
-            tx.commit()
-                .map_err(|err| BotLogicError::Storage(err.to_string()))?;
-            Ok(())
-        })
-        .await
+            .map_err(map_storage_err)
     }
 
     async fn load_recent_delivery_metrics(

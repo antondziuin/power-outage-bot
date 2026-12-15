@@ -2,6 +2,7 @@
 //! (`OpenAiApiClient`, `PowerMcpAssistantClient`, `AssistantConversationJournal`, `AssistantRequestQueue`).
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use dtek_ai::{
@@ -11,7 +12,10 @@ use dtek_ai::{
     PowerMcpAssistantClient, StreetWarmer,
 };
 use dtek_core::config::TelegramChannelOutageBotOptions;
-use dtek_core::models::AssistantAddressReply;
+use dtek_core::models::{
+    AssistantAddressCandidate, AssistantAddressReply, DtekDataApiSubscription,
+};
+use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -26,7 +30,7 @@ fn map_ai_err(err: AssistantError) -> BotLogicError {
     }
 }
 
-/// Optional [`StreetWarmer`] backed by [`DataApiPort::create_street_watch`].
+/// Catalogue lookups and read-only house previews via the Data API.
 #[derive(Clone)]
 pub struct DataApiStreetWarmer {
     data_api: Arc<dyn DataApiPort>,
@@ -47,6 +51,81 @@ impl DataApiStreetWarmer {
 }
 
 impl StreetWarmer for DataApiStreetWarmer {
+    fn house_numbers<'a>(
+        &'a self,
+        address: &'a AssistantAddressCandidate,
+        prefix: &'a str,
+        cancel: CancellationToken,
+    ) -> dtek_ai::power_mcp::BoxFuture<'a, Result<Option<Vec<String>>, AssistantError>> {
+        Box::pin(async move {
+            let read = async {
+                let mut numbers = Vec::new();
+                let mut offset = 0;
+                loop {
+                    let page = self
+                        .data_api
+                        .get_buildings(
+                            &address.source_id,
+                            &address.settlement,
+                            &address.street,
+                            Some(prefix),
+                            offset,
+                            100,
+                        )
+                        .await?;
+                    if page.pending
+                        || page.source_id != address.source_id
+                        || page.settlement != address.settlement
+                        || page.street != address.street
+                    {
+                        return Ok(None);
+                    }
+                    numbers.extend(page.buildings.into_iter().filter(|n| {
+                        n.starts_with(prefix) && !page.unconfirmed_buildings.contains(n)
+                    }));
+                    match page.next_offset {
+                        Some(next) if next > offset && next < page.total => offset = next,
+                        Some(_) => return Ok(None),
+                        None => return Ok(Some(numbers)),
+                    }
+                }
+            };
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => Err(AssistantError::Cancelled),
+                response = tokio::time::timeout(Duration::from_secs(6), read) => match response {
+                    Ok(Ok(numbers)) => Ok(numbers),
+                    Ok(Err(BotLogicError::Cancelled)) => Err(AssistantError::Cancelled),
+                    _ => Ok(None),
+                }
+            }
+        })
+    }
+
+    fn lookup_house<'a>(
+        &'a self,
+        address: &'a AssistantAddressCandidate,
+        cancel: CancellationToken,
+    ) -> dtek_ai::power_mcp::BoxFuture<'a, Result<Option<Value>, AssistantError>> {
+        Box::pin(async move {
+            let lookup = self.data_api.get_setup_address_state(
+                &address.source_id,
+                &address.settlement,
+                &address.street,
+                &address.building,
+            );
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => Err(AssistantError::Cancelled),
+                response = tokio::time::timeout(Duration::from_secs(6), lookup) => match response {
+                    Ok(Ok(Some(row))) => Ok(house_preview(address, row)),
+                    Ok(Err(BotLogicError::Cancelled)) => Err(AssistantError::Cancelled),
+                    _ => Ok(None),
+                }
+            }
+        })
+    }
+
     fn warm_street<'a>(
         &'a self,
         source_id: &'a str,
@@ -72,6 +151,62 @@ impl StreetWarmer for DataApiStreetWarmer {
             }
         })
     }
+}
+
+/// The setup endpoint can return a cached record with an opaque ID. Never send
+/// the subscription envelope, labels or cache identifiers to the assistant.
+fn house_preview(
+    address: &AssistantAddressCandidate,
+    row: DtekDataApiSubscription,
+) -> Option<Value> {
+    if row.id != 0
+        || row.user_subscription_id != 0
+        || row.source_id != address.source_id
+        || row.settlement != address.settlement
+        || row.street != address.street
+        || row.building != address.building
+        || row.is_stale
+        || row
+            .availability
+            .as_deref()
+            .is_some_and(|v| v != "available")
+        || row.data_status.is_some_and(|v| v.status != "current")
+        || row.catalog_presence.is_some_and(|v| v.status == "missing")
+    {
+        return None;
+    }
+    let mut state = row.state?;
+    let identity: AssistantAddressCandidate =
+        serde_json::from_value(state.get("address")?.clone()).ok()?;
+    let lines = state.get("lines")?.as_array()?;
+    // A confirmed line is still usable for setup before the day's publication.
+    let unpublished = state
+        .pointer("/schedule_status/reason")
+        .is_some_and(|v| v == "schedule_not_published");
+    if &identity != address
+        || state.get("is_stale").is_some_and(|v| v != false)
+        || state.get("address_available").is_some_and(|v| v != true)
+        || state.get("context_only").is_some_and(|v| v != false)
+        || state.get("schedule_applicable").is_some_and(|v| v != true)
+        || state
+            .pointer("/schedule_status/availability")
+            .is_some_and(|v| v != "available" && !(v == "unavailable" && unpublished))
+        || lines.is_empty()
+        || lines.iter().any(|line| {
+            line.pointer("/schedule/context_only")
+                .is_some_and(|v| v != false)
+                || !line
+                    .get("group")
+                    .and_then(Value::as_str)
+                    .is_some_and(crate::parsing::is_strict_gpv_key)
+        })
+    {
+        return None;
+    }
+    let mut preview = json!(address);
+    state["address"] = preview.clone();
+    preview["state"] = state;
+    Some(preview)
 }
 
 /// Concrete [`AssistantPort`] connecting `dtek-bot-logic` to `dtek-ai`.
@@ -152,6 +287,12 @@ fn map_action_kind(raw: Option<&str>) -> Option<AssistantActionKind> {
 
 #[async_trait]
 impl AssistantPort for PowerMcpAssistantAdapter {
+    fn voice_enabled(&self) -> bool {
+        dtek_ai::power_mcp::voice_enabled()
+    }
+    async fn transcribe_voice(&self, audio: &[u8]) -> Option<String> {
+        dtek_ai::power_mcp::transcribe_voice(audio).await
+    }
     async fn ask_assistant(
         &self,
         request: AssistantQueryRequest,
@@ -159,6 +300,7 @@ impl AssistantPort for PowerMcpAssistantAdapter {
     ) -> BotResult<AssistantAddressReply> {
         let opts = OpenAiAssistantOptions::from(options);
         let exchange_id = Uuid::new_v4();
+        let started = std::time::Instant::now();
         let user_id = request.user_id;
         let chat_id = request.chat_id;
         let is_admin = request.is_admin;
@@ -172,6 +314,11 @@ impl AssistantPort for PowerMcpAssistantAdapter {
             question
         };
 
+        let kind = dtek_ai::AssistantReplyEvidence::request_kind(&effective_question);
+        let record = |outcome| {
+            self.journal
+                .log_result(exchange_id, kind, outcome, started.elapsed())
+        };
         self.journal.log_message(
             exchange_id,
             user_id,
@@ -200,6 +347,8 @@ impl AssistantPort for PowerMcpAssistantAdapter {
                             linked_cancel,
                         )
                         .with_chosen_address(chosen_address)
+                        .with_address_hints(request.address_hints)
+                        .with_group_hints(request.group_hints)
                         .with_street_warmer(street_warmer);
                         let res = openai
                             .create_assistant_address_reply(&opts, mcp_request)
@@ -210,9 +359,11 @@ impl AssistantPort for PowerMcpAssistantAdapter {
                 },
                 cancel_guard.token(),
             )
+            .inspect_err(|_| record("queue_error"))
             .map_err(map_ai_err)?;
 
         if !enqueued {
+            record("busy");
             return Err(BotLogicError::Assistant(
                 "Асистент зараз перевантажений. Спробуйте повторити запит через хвилину."
                     .to_owned(),
@@ -221,10 +372,29 @@ impl AssistantPort for PowerMcpAssistantAdapter {
 
         let reply = match rx.await {
             Ok(Ok(reply)) => reply,
-            Ok(Err(err)) => return Err(map_ai_err(err)),
-            Err(_) => return Err(BotLogicError::Cancelled),
+            Ok(Err(err)) => {
+                record("error");
+                return Err(map_ai_err(err));
+            }
+            Err(_) => {
+                record("cancelled");
+                return Err(BotLogicError::Cancelled);
+            }
         };
 
+        record(if dtek_ai::power_mcp::needs_manual_controls(&reply.text) {
+            "fallback"
+        } else if reply.choices.is_some() {
+            "choices"
+        } else if reply.address.is_some() {
+            "address"
+        } else if reply.group.is_some() {
+            "group"
+        } else if reply.clear_previous_actions {
+            "text_reset"
+        } else {
+            "text"
+        });
         self.journal.log_message(
             exchange_id,
             user_id,
@@ -289,6 +459,7 @@ impl AssistantPort for PowerMcpAssistantAdapter {
         user_id: i64,
         options: &TelegramChannelOutageBotOptions,
     ) -> BotResult<()> {
+        self.journal.clear_exchange(user_id);
         let opts = OpenAiAssistantOptions::from(options);
         let cancel = CancelOnDrop::new();
         self.openai
@@ -324,6 +495,121 @@ impl AssistantPort for PowerMcpAssistantAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_doubles::MockDataApiPort;
+
+    fn setup_house() -> (AssistantAddressCandidate, DtekDataApiSubscription) {
+        let address = AssistantAddressCandidate {
+            source_id: "kyiv".into(),
+            settlement: String::new(),
+            street: "вул. Тестова".into(),
+            building: "12".into(),
+        };
+        let row = DtekDataApiSubscription {
+            source_id: address.source_id.clone(),
+            settlement: address.settlement.clone(),
+            street: address.street.clone(),
+            building: address.building.clone(),
+            address_id: Some("cache-only".into()),
+            label: "private".into(),
+            state: Some(json!({
+                "address": address,
+                "lines": [{"group": "GPV1.1"}, {"group": "GPV3.2"}],
+                "schedule_status": {"availability": "unavailable", "reason": "schedule_not_published"}
+            })),
+            ..Default::default()
+        };
+        (address, row)
+    }
+
+    #[tokio::test]
+    async fn house_verification_catalogue_is_scoped_and_cancellable() -> Result<(), AssistantError>
+    {
+        let (address, _) = setup_house();
+        let api = Arc::new(MockDataApiPort::default());
+        api.buildings.lock().insert(
+            (
+                address.source_id.clone(),
+                address.settlement.clone(),
+                address.street.clone(),
+            ),
+            vec!["12А".into(), "12/Б".into(), "21".into()],
+        );
+        let warmer = DataApiStreetWarmer::new(api);
+        let token = CancellationToken::new();
+        assert_eq!(
+            warmer.house_numbers(&address, "12", token.clone()).await?,
+            Some(vec!["12А".to_owned(), "12/Б".to_owned()])
+        );
+        token.cancel();
+        assert!(matches!(
+            warmer.house_numbers(&address, "12", token).await,
+            Err(AssistantError::Cancelled)
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn house_verification_read_only_preview_omits_subscription_data(
+    ) -> Result<(), AssistantError> {
+        let (address, row) = setup_house();
+        let mut expected = json!(address);
+        expected["state"] = json!(row.state);
+        let api = Arc::new(MockDataApiPort::default());
+        *api.setup_building.lock() = Some(row);
+        let warmer = DataApiStreetWarmer::new(api.clone());
+        let cancel = CancellationToken::new();
+        assert_eq!(
+            warmer.lookup_house(&address, cancel.clone()).await?,
+            Some(expected)
+        );
+        assert!(api.subscriptions.lock().is_empty());
+        cancel.cancel();
+        assert!(matches!(
+            warmer.lookup_house(&address, cancel).await,
+            Err(AssistantError::Cancelled)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn house_verification_rejects_unverified_data() {
+        let (address, valid) = setup_house();
+        for (path, value) in [
+            ("/address/building", json!("13")),
+            ("/address/source_id", json!("other")),
+            ("/lines/1/group", json!("GPV0.1")),
+            ("/lines", json!([])),
+            (
+                "/lines",
+                json!([{"group":"GPV1.1","schedule":{"context_only":true}}]),
+            ),
+            ("/schedule_status/reason", json!("stale")),
+        ] {
+            let mut row = valid.clone();
+            let target = row.state.as_mut().and_then(|state| state.pointer_mut(path));
+            assert!(target.is_some());
+            if let Some(target) = target {
+                *target = value;
+            }
+            assert!(house_preview(&address, row).is_none(), "{path}");
+        }
+        for row in [
+            DtekDataApiSubscription {
+                is_stale: true,
+                ..valid.clone()
+            },
+            DtekDataApiSubscription {
+                user_subscription_id: 1,
+                ..valid.clone()
+            },
+            DtekDataApiSubscription {
+                building: "12/1".into(),
+                ..valid
+            },
+        ] {
+            assert!(house_preview(&address, row).is_none());
+        }
+    }
 
     #[tokio::test]
     async fn ask_assistant_routes_through_request_queue_and_respects_shutdown() -> BotResult<()> {
@@ -345,6 +631,8 @@ mod tests {
                     question: "test".to_owned(),
                     include_all_users_context: false,
                     subscriptions_summary: String::new(),
+                    address_hints: Vec::new(),
+                    group_hints: Vec::new(),
                     chosen_address: None,
                 },
                 &TelegramChannelOutageBotOptions::default(),

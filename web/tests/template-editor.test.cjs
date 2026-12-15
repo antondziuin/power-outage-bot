@@ -457,6 +457,7 @@ test('An unquoted radial layout uses radial change controls', async () => {
   const page = editor();
   await page.api.start();
   page.api.setSource(html().replace('data-schedule-layout="numeric"', 'data-schedule-layout=radial'));
+  assert.equal(page.element('designChangeShape').disabled, true);
   assert.equal(page.element('designChangeFill').disabled, true);
   assert.equal(page.element('radialChangeHint').hidden, false);
   assert.match(page.element('templatePreview').srcdoc, /class="radial-dial"/);
@@ -850,6 +851,19 @@ test('Opening an assistant or code editing dismisses the canvas inspector so mob
   assert.equal(page.element('codePanel').hidden, false);
 });
 
+test('A bound preview never replaces a hidden public address with a sample', async () => {
+  const template = html('Графік {{address}}');
+  const page = editor({ fragment: '#grant=' + 'G'.repeat(43), responder: url => url.includes('/template-editor/subscription')
+    ? new Response(JSON.stringify({ scope: 'address', presetId: 'dark', html: template,
+      imageTemplates: [{ id: 'dark', label: 'dark', html: template }],
+      subscription: { addressLabel: '', groupLabel: 'Група 2.1', destinationLabel: 'Канал' } }))
+    : null });
+  await page.api.start();
+  assert.equal(page.element('botBindingLabel').textContent, 'Група 2.1 · Канал');
+  assert.match(page.element('templatePreview').srcdoc, /<h1>Графік\s*<\/h1>/);
+  assert.doesNotMatch(page.element('templatePreview').srcdoc, /Приклад адреси/);
+});
+
 test('Save sits beside Undo: the bot link saves into the bot, a standalone page saves the file, Ctrl+S does the same', async () => {
   const standalone = editor(); await standalone.api.start();
   assert.equal(standalone.element('saveFile').hidden, false);
@@ -958,17 +972,21 @@ test('The More menu is a popup menu: a command closes it and returns focus, Esca
   assert.equal(page.element('helperDrawer').hidden, true);
 });
 
-test('A first visit starts the tour once without taking focus; it ends on the save button of the way the editor was opened', async () => {
+test('First visit leaves the editor usable and help is opt-in, keyboard accessible and replayable', async () => {
   const page = editor();
   let focused = 0;
   page.element('tourNext').focus = () => { focused++; };
   await page.api.start();
-  assert.equal(page.element('tourCard').hidden, false);
+  assert.equal(page.element('tourCount').textContent, '', 'A new session never launches the tour on its own.');
   assert.equal(focused, 0, 'The tour must not take focus on page load.');
+  assert.match(read('template-editor.html'), /id="tourCard"[^>]+hidden/);
+  page.element('startTour').handlers.click();
+  assert.equal(page.element('tourCard').hidden, false);
+  assert.equal(focused, 1);
   assert.equal(page.element('tourCount').textContent, 'Крок 1 з 5');
   assert.equal(page.element('tourBack').hidden, true);
   for (let step = 0; step < 4; step++) page.element('tourNext').handlers.click();
-  assert.equal(focused, 4, 'Once the user steps through it, focus follows the card.');
+  assert.equal(focused, 5, 'Once the user steps through it, focus follows the card.');
   assert.equal(page.element('tourCount').textContent, 'Крок 5 з 5');
   assert.match(page.element('tourText').textContent, /Зберегти файл/);
   assert.equal(page.element('tourNext').textContent, 'Зрозуміло');
@@ -1173,4 +1191,334 @@ test('A regional preview draws the groups the region really has, and the toolbar
   assert.equal(rows(unknown.element('templatePreview').srcdoc), 12);
   assert.match(unknown.element('botBindingLabel').textContent, /дізнатися не вдалося/);
   assert.equal(unknown.element('previewGroupsAuto').textContent, 'Типово (12)');
+});
+
+function bindingFixture({ grant = 'Q'.repeat(43), responder, shared, reload = false } = {}) {
+  const page = editor({ fragment: reload ? '' : '#grant=' + grant, responder: async (url, options) => {
+    const response = await responder?.(url, options);
+    if (response) return response;
+    if (url.includes('/template-editor/subscription')) return Response.json({
+      scope: 'address', html: html('In bot'), subscription: { destinationLabel: 'Channel' },
+      imageTemplates: [{ id: 'dark', label: 'dark', html: html('dark') }]
+    });
+    if (url.endsWith('/apply')) return Response.json({ submissionId: 'submission1' }, { status: 202 });
+    if (url.endsWith('/apply/submission1')) return Response.json({ status: 'completed' });
+  } });
+  page.window.crypto = require('node:crypto').webcrypto;
+  page.context.setTimeout = callback => callback();
+  if (shared) page.window.localStorage = shared.window.localStorage;
+  if (reload) page.window.sessionStorage = shared.window.sessionStorage;
+  page.posts = () => page.requests.filter(r => r.options.method === 'POST').length;
+  return page;
+}
+
+test('A grant cannot expose a standalone or different subscription draft, including on reset', async () => {
+  const a = bindingFixture();
+  const standalone = { version: 1, html: html('Standalone'), baseline: html('Base'), scope: 'address' };
+  a.window.localStorage.setItem('dtek-template-editor-draft-v1', JSON.stringify(standalone));
+  await a.api.start();
+  assert.equal(a.element('restoreBanner').hidden, true);
+  a.api.setSource(html('Draft A'));
+  const b = bindingFixture({ grant: 'B'.repeat(43), shared: a });
+  await b.api.start();
+  assert.equal(b.element('restoreBanner').hidden, true);
+  await b.api.restoreDraft();
+  assert.equal(b.api.snapshot().source, html('In bot'));
+  b.api.setSource(html('Draft B'));
+  b.api.reset();
+  const again = bindingFixture({ shared: a });
+  await again.api.start();
+  assert.equal(again.element('restoreBanner').hidden, false);
+  await again.api.restoreDraft();
+  assert.equal(again.api.snapshot().source, html('Draft A'));
+  assert.equal(again.requests.some(req => req.url.includes('/catalog?')), false);
+  assert.equal(again.window.localStorage.getItem('dtek-template-editor-draft-v1'), JSON.stringify(standalone));
+  assert.equal(JSON.stringify([...again.window.localStorage.values]).includes('Q'.repeat(43)), false);
+});
+
+test('A temporary binding failure offers retry and never applies a local file to an unverified target', async () => {
+  for (const failure of ['network', 'busy']) {
+    const page = bindingFixture({ responder(url) {
+      if (!url.includes('/subscription')) return;
+      if (failure === 'network') throw new Error('offline');
+      return new Response('{}', { status: 503 });
+    } });
+    let reloads = 0;
+    page.window.location.reload = () => reloads++;
+    await page.api.start();
+    assert.equal(page.element('editorWorkspace').hidden, true);
+    assert.equal(page.element('retryLoad').hidden, false);
+    assert.equal(await page.api.save(), false);
+    assert.equal(page.posts(), 0);
+    page.element('retryLoad').handlers.click();
+    assert.equal(reloads, 1);
+    assert.ok(page.window.sessionStorage.getItem('dtek-template-editor-grant-v1'));
+  }
+});
+
+test('Saving is locked throughout import and unlocks after an invalid file', async () => {
+  const page = bindingFixture();
+  await page.api.start();
+  page.api.setSource(html('Unsaved'));
+  let resolveFile;
+  const reading = page.api.importFile({ size: 40, text: () => new Promise(resolve => { resolveFile = resolve; }) });
+  assert.equal(page.element('applyToBot').disabled, true);
+  assert.equal(await page.api.applyToBot(), false);
+  assert.equal(page.posts(), 0);
+  resolveFile('invalid');
+  await reading;
+  assert.equal(page.api.snapshot().source, html('Unsaved'));
+  assert.equal(page.element('applyToBot').disabled, false);
+});
+
+test('An interrupted acknowledgment survives reload and GET recheck never resubmits or discards later edits', async () => {
+  const page = bindingFixture({ responder(url) {
+    if (url.endsWith('/apply/submission1')) throw new Error('offline');
+  } });
+  await page.api.start();
+  page.api.setSource(html('Submitted'));
+  assert.equal(await page.api.save(), false);
+  assert.equal(page.element('applyToBot').textContent, 'Перевірити');
+  assert.equal(page.posts(), 1);
+  page.api.setSource(html('Newer'));
+  const again = bindingFixture({ shared: page, reload: true });
+  await again.api.start();
+  assert.equal(again.api.snapshot().source, html('Newer'));
+  assert.equal(await again.api.save(), true);
+  assert.equal(again.posts(), 0);
+  assert.equal(again.api.unsaved(), true);
+  assert.match(again.element('botStatus').textContent, /нові зміни/);
+  again.api.reset();
+  assert.equal(again.api.snapshot().source, html('Submitted'));
+  assert.equal(again.api.unsaved(), false);
+});
+
+test('A pending timeout can be checked repeatedly without creating a second submission', async () => {
+  let status = 'pending';
+  const page = bindingFixture({ responder(url) {
+    if (url.endsWith('/apply/submission1')) return Response.json({ status });
+  } });
+  await page.api.start();
+  page.api.setSource(html('First'));
+  assert.equal(await page.api.save(), false);
+  assert.match(page.element('botStatus').textContent, /Перевірити/);
+  status = 'rejected';
+  assert.equal(await page.api.save(), false);
+  assert.equal(page.posts(), 1);
+  assert.equal(page.api.unsaved(), true);
+  status = 'completed';
+  assert.equal(await page.api.save(), true);
+  assert.equal(page.posts(), 2);
+  assert.equal(page.api.unsaved(), false);
+});
+
+test('Losing access during a save leaves the working design available for file export', async () => {
+  const page = bindingFixture({ responder(url) {
+    if (url.endsWith('/apply')) return new Response('{}', { status: 401 });
+  } });
+  await page.api.start();
+  page.api.setSource(html('My work'));
+  assert.equal(await page.api.save(), false);
+  assert.equal(page.element('saveFile').hidden, false);
+  assert.equal(page.element('applyToBot').hidden, true);
+  assert.equal(page.api.snapshot().source, html('My work'));
+  assert.equal(page.window.sessionStorage.getItem('dtek-template-editor-grant-v1'), null);
+  page.api.save();
+  assert.equal(page.forms.length, 1);
+  assert.equal(page.posts(), 1);
+});
+
+test('Standalone drafts retain each scope when the other is edited or reset', async () => {
+  const a = editor({ query: '?scope=address' });
+  await a.api.start();
+  a.api.setSource(html('Address'));
+  const b = editor({ query: '?scope=region' });
+  b.window.localStorage = a.window.localStorage;
+  await b.api.start();
+  b.api.setSource(html('Region'));
+  b.api.reset();
+  const again = editor({ query: '?scope=address' });
+  again.window.localStorage = a.window.localStorage;
+  await again.api.start();
+  assert.equal(again.api.snapshot().source, html('Address'));
+});
+
+test('A handed template from another scope cannot replace the bound design', async () => {
+  const page = bindingFixture();
+  page.window.location.href += '&draft=' + 'D'.repeat(43);
+  await page.api.start();
+  assert.equal(page.api.snapshot().scope, 'address');
+  assert.equal(page.api.snapshot().source, html('In bot'));
+  assert.equal(page.api.unsaved(), false);
+  assert.equal(page.element('applyToBot').disabled, true);
+  assert.equal(page.window.sessionStorage.getItem('dtek-template-editor-handoff-v1'), null);
+});
+
+test('Ctrl+S flushes a valid HTML edit immediately, before preview debounce', async () => {
+  const page = editor();
+  await page.api.start();
+  const field = page.element('htmlSource');
+  field.value = html('Latest');
+  field.handlers.input();
+  page.document.events.keydown({ key: 's', ctrlKey: true, target: field, preventDefault() {} });
+  assert.equal(page.forms.length, 1);
+  assert.equal(page.forms[0].children.find(input => input.name === 'html').value, html('Latest'));
+});
+
+test('A save splits typing history before the reply so Undo and Reset return to what the bot accepted', async () => {
+  let complete;
+  const page = bindingFixture({ responder(url) {
+    if (url.endsWith('/apply/submission1')) return new Promise(resolve => { complete = resolve; });
+  } });
+  await page.api.start();
+  const field = page.element('htmlSource');
+  field.value = html('Sent'); field.handlers.input();
+  const saving = page.api.save();
+  await new Promise(resolve => setImmediate(resolve));
+  field.value = html('Typed while saving'); field.handlers.input();
+  complete(Response.json({ status: 'completed' }));
+  assert.equal(await saving, true);
+  assert.equal(page.api.snapshot().source, html('Typed while saving'));
+  page.api.undo();
+  assert.equal(page.api.snapshot().source, html('Sent'));
+  assert.equal(page.api.unsaved(), false);
+  page.api.undo();
+  assert.equal(page.api.snapshot().source, html('In bot'));
+  page.api.reset();
+  assert.equal(page.api.snapshot().source, html('Sent'));
+  assert.equal(page.api.unsaved(), false);
+});
+
+test('Reset while awaiting acknowledgment survives reload and recheck without another POST', async () => {
+  const page = bindingFixture({ responder(url) {
+    if (url.endsWith('/apply/submission1')) throw new Error('offline');
+  } });
+  await page.api.start();
+  page.api.setSource(html('Queued'));
+  assert.equal(await page.api.save(), false);
+  page.api.reset();
+  assert.equal(page.api.snapshot().source, html('In bot'));
+  const again = bindingFixture({ shared: page, reload: true });
+  await again.api.start();
+  assert.equal(again.api.snapshot().source, html('In bot'));
+  assert.equal(await again.api.save(), true);
+  assert.equal(again.api.snapshot().source, html('In bot'));
+  assert.equal(again.api.unsaved(), true);
+  assert.equal(again.posts(), 0);
+});
+
+test('Undo after clearing code and opening a design restores the empty source in the code tab', async () => {
+  const page = editor();
+  await page.api.start();
+  const field = page.element('htmlSource');
+  field.value = ''; field.handlers.input();
+  page.api.loadPreset('standard');
+  page.api.setTab(false);
+  page.api.undo();
+  assert.equal(page.api.snapshot().source, '');
+  assert.equal(page.element('codePanel').hidden, false);
+  assert.equal(page.element('saveFile').disabled, true);
+  page.api.undo();
+  assert.equal(page.api.snapshot().source, html('dark'));
+  assert.equal(page.element('preset').value, 'dark');
+  page.api.redo(); page.api.redo();
+  assert.equal(page.api.snapshot().source, html('standard'));
+  assert.equal(page.element('preset').value, 'standard');
+});
+
+test('Whitespace normalization cannot mark a successful save dirty after Reset', async () => {
+  const page = bindingFixture();
+  await page.api.start();
+  page.api.setSource(' \n' + html('Normalized') + '\n');
+  assert.equal(await page.api.save(), true);
+  page.api.reset();
+  assert.equal(page.api.snapshot().source, html('Normalized'));
+  assert.equal(page.api.unsaved(), false);
+  assert.equal(page.element('applyToBot').disabled, true);
+});
+
+test('Already consumed, repeating and composing save shortcuts do not submit a file', async () => {
+  const page = editor();
+  await page.api.start();
+  for (const extra of [{ defaultPrevented: true }, { repeat: true }, { isComposing: true }, { keyCode: 229 }]) {
+    page.document.events.keydown({ key: 's', ctrlKey: true, target: { tagName: 'DIV' }, preventDefault() {}, ...extra });
+  }
+  assert.equal(page.forms.length, 0);
+});
+
+test('The initial standalone draft opens with one catalog even when a second request would fail', async () => {
+  const saved = { version: 1, html: html('Draft'), baseline: html('Base'), scope: 'address', presetId: 'dark' };
+  let catalogs = 0;
+  const page = editor({ query: '?scope=address', saved, responder(url) {
+    if (url.includes('/catalog?') && ++catalogs > 1) throw new Error('offline');
+  } });
+  await page.api.start();
+  assert.equal(page.api.snapshot().source, saved.html);
+  assert.equal(catalogs, 1);
+  assert.equal(page.element('undoEdit').disabled, true);
+});
+
+test('Manually restored draft is the next local working copy, retaining the replaced edit in Undo', async () => {
+  const saved = { version: 1, html: html('Recovered'), baseline: html('Base'), scope: 'address', presetId: 'dark' };
+  const page = editor({ saved });
+  await page.api.start();
+  page.api.setSource(html('Replaced'));
+  await page.api.restoreDraft();
+  const draft = JSON.parse(page.window.localStorage.getItem('dtek-template-editor-draft-v1'));
+  assert.equal(draft.html, saved.html);
+  assert.equal(draft.baseline, saved.baseline);
+  page.api.undo();
+  assert.equal(page.api.snapshot().source, html('Replaced'));
+});
+
+test('Opening Elements while code is invalid keeps the user at the source that needs fixing', async () => {
+  const page = editor({
+    canvasFactory: () => ({ prepare: source => source, refresh() {}, clear() {}, getSelection: () => null }),
+    propertiesFactory: () => ({ select() {}, clear() {} })
+  });
+  await page.api.start();
+  page.api.setTab(true);
+  page.api.setSource('invalid');
+  let focused;
+  page.element('htmlSource').focus = () => { focused = 'source'; };
+  page.element('elementsPanelTab').focus = () => { focused = 'elements'; };
+  page.element('showElements').handlers.click();
+  assert.equal(page.element('codePanel').hidden, false);
+  assert.equal(focused, 'source');
+});
+
+test('An invalid numeric design field blocks export and bot submission until corrected', async () => {
+  const page = bindingFixture();
+  await page.api.start();
+  const input = page.element('designSize');
+  input.type = 'number';
+  input.value = '7';
+  input.focus = () => { input.focused = true; };
+  input.handlers.input({ target: input });
+  page.api.design('Heading', 'Змінений текст');
+  page.api.download();
+  assert.equal(page.forms.length, 0);
+  assert.equal(input.focused, true);
+  assert.equal(await page.api.save(), false);
+  assert.equal(page.posts(), 0);
+  input.value = '20';
+  input.handlers.input({ target: input });
+  assert.equal(await page.api.save(), true);
+  assert.equal(page.posts(), 1);
+});
+
+test('Change shape round-trips separately from stroke and fill', async () => {
+  const page = editor();
+  await page.api.start();
+  const alter = page.window.ScheduleTemplateEditor.alterDesign;
+  let source = alter(html(), 'ChangeLine', 'dashed');
+  source = alter(source, 'ChangeShape', 'frame');
+  page.api.setSource(source);
+  assert.equal(page.element('designChangeShape').value, 'frame');
+  assert.match(source, /--schedule-change-frame:1/);
+  const line = alter(source, 'ChangeShape', 'line');
+  assert.match(line, /--schedule-change-frame:0/);
+  assert.doesNotMatch(line, /--schedule-change-frame:1/);
+  assert.match(line, /--schedule-change-line-style:dashed/);
+  assert.throws(() => alter(html(), 'ChangeShape', 'url(bad)'), /позначок змін/);
 });

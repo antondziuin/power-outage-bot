@@ -29,8 +29,9 @@ Telegram Mini App:
 
 ## Key Features
 
-- **Personal & Channel Subscriptions**: Track specific addresses (city/street/house) or
-  all regional queues across 18 Ukrainian regions.
+- Track an address, a single queue, or selected queues in a region. Set an optional timer to remove emergency alerts.
+- Ask about an outage by text or voice in a private chat. The assistant checks the saved address or queue and offers a choice when several match.
+- Choose frames or underlines for schedule changes and optionally list the changed intervals below the schedule.
 - **Schedule Change Marks**: Visual diff highlights (added/removed/changed half-hour slots)
   and optional current-time indicators rendered consistently in both images and captions.
 - **Telegram Mini App & Template Studio**: Interactive address selector, per-subscription
@@ -40,6 +41,8 @@ Telegram Mini App:
   `chrome-headless-shell` over CDP without requiring Node or Playwright at runtime.
 - **Data API & MCP Integration**: Optional integration with a central Power API service
   for shared subscriptions, change feeds, and MCP-backed schedule Q&A.
+
+Operators can enable third-party voice transcription and address lookup. Audio may go to AssemblyAI or through OpenRouter, and the text of a query may contain an address. Review privacy and cost settings before enabling these features.
 
 ## Prerequisites
 

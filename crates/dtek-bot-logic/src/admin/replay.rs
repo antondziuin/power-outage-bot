@@ -19,8 +19,8 @@ use tracing::warn;
 use dtek_core::comparers::ordinal_ignore_case_cmp;
 use dtek_core::display::{ScheduleCaptionBuilder, ScheduleNotificationTimeHelper};
 use dtek_core::models::{
-    BotPersistentState, ChannelSubscriptionState, ResolvedAddressScheduleAddressStat,
-    ResolvedAddressScheduleEntry,
+    BotPersistentState, ChannelSubscriptionState, PostAppearanceSettings,
+    ResolvedAddressScheduleAddressStat, ResolvedAddressScheduleEntry,
 };
 use dtek_core::time::format_iso8601_o;
 
@@ -42,6 +42,7 @@ use crate::parsing::{
 use crate::ports::{
     BotPorts, BotRuntimeConfig, InlineButton, SendLane, SendPhotoRequest, SendTextRequest,
 };
+use crate::publication::{interactive_sync_target, public_address_label};
 use crate::state::BotRuntimeState;
 
 const AUDIT_DEFAULT_LIMIT: usize = 40;
@@ -690,7 +691,8 @@ pub async fn handle_schedule_replay_command(
         }
         let (detected, group_failures) = detect_replay_changes(&group, tz, Utc::now());
         parse_failures += group_failures;
-        let events = build_replay_events(&detected, &subs_snapshot);
+        let events =
+            build_replay_events(&detected, &subs_snapshot, &target_chat_id, target_thread_id);
         change_events.extend(events);
     }
 
@@ -713,11 +715,13 @@ pub async fn handle_schedule_replay_command(
         change_events = change_events.into_iter().skip(skip).collect();
     }
 
+    let read_current = state.borrow().publication_reader();
     let send_stats = send_replay_events(
         ports,
         config,
         &change_events,
         &subs_snapshot,
+        &read_current,
         ReplaySendTarget {
             admin_user_id: user_id,
             target_chat_id: &target_chat_id,
@@ -1098,6 +1102,7 @@ pub(crate) fn queue_replay_window_job(
         return false;
     };
     let subs_snapshot = ctx.state.borrow().persistent.subscriptions.clone();
+    let read_current = ctx.state.borrow().publication_reader();
     let bg_ports = ctx.ports.clone();
     let bg_config = ctx.config.clone();
     let addr = payload.address_stream_id.clone();
@@ -1105,10 +1110,11 @@ pub(crate) fn queue_replay_window_job(
 
     let handle = tokio::spawn(async move {
         let _guard = guard;
-        let summary = replay_schedule_window(
+        let summary = replay_schedule_window_checked(
             &bg_ports,
             &bg_config,
             &subs_snapshot,
+            &read_current,
             ReplayWindowRequest {
                 admin_user_id: user_id,
                 subscription_key: &sub_key,
@@ -1170,6 +1176,25 @@ pub async fn replay_schedule_window(
     subs_snapshot: &HashMap<String, ChannelSubscriptionState>,
     req: ReplayWindowRequest<'_>,
 ) -> String {
+    replay_schedule_window_checked(
+        ports,
+        config,
+        subs_snapshot,
+        &|key| subs_snapshot.get(key).cloned(),
+        req,
+    )
+    .await
+}
+
+type PublicationReader<'a> = dyn Fn(&str) -> Option<ChannelSubscriptionState> + Send + Sync + 'a;
+
+async fn replay_schedule_window_checked(
+    ports: &BotPorts,
+    config: &BotRuntimeConfig,
+    subs_snapshot: &HashMap<String, ChannelSubscriptionState>,
+    read_current: &PublicationReader<'_>,
+    req: ReplayWindowRequest<'_>,
+) -> String {
     let ReplayWindowRequest {
         admin_user_id,
         subscription_key,
@@ -1221,7 +1246,14 @@ pub async fn replay_schedule_window(
         );
     }
 
-    let mut replay_events = build_replay_events(&detected_changes, subs_snapshot);
+    let target_chat_id = resolve_replay_target_chat_id(config, fallback_chat_id, None);
+    let target_thread_id = resolve_replay_target_thread_id(config, None);
+    let mut replay_events = build_replay_events(
+        &detected_changes,
+        subs_snapshot,
+        &target_chat_id,
+        target_thread_id,
+    );
     if replay_events.is_empty() {
         return format!("Replay не виконано: для {safe_sub} не вдалося сформувати події змін.");
     }
@@ -1234,13 +1266,12 @@ pub async fn replay_schedule_window(
         replay_events = replay_events.into_iter().skip(skip).collect();
     }
 
-    let target_chat_id = resolve_replay_target_chat_id(config, fallback_chat_id, None);
-    let target_thread_id = resolve_replay_target_thread_id(config, None);
     let send_stats = send_replay_events(
         ports,
         config,
         &replay_events,
         subs_snapshot,
+        read_current,
         ReplaySendTarget {
             admin_user_id,
             target_chat_id: &target_chat_id,
@@ -1490,6 +1521,20 @@ pub async fn handle_schedule_backfill_cancel_command(
         };
         detected += 1;
 
+        // The owner may have hidden the address or changed the chat during the history read.
+        let Some(current) = state.borrow().persistent.subscriptions.get(key).cloned() else {
+            skipped_not_in_state += 1;
+            continue;
+        };
+        if !current.enabled || interactive_sync_target(&current) != interactive_sync_target(sub) {
+            skipped_disabled += 1;
+            continue;
+        }
+        if !current.notify_on_schedule_changes {
+            skipped_notify_off += 1;
+            continue;
+        }
+        let sub = &current;
         let include_addr = active_count_by_chat
             .get(&sub.channel_chat_id.trim().to_ascii_lowercase())
             .is_some_and(|&c| c > 1);
@@ -1499,7 +1544,11 @@ pub async fn handle_schedule_backfill_cancel_command(
             .to_string();
         let body = format!(
             "{}\n🕒 Подія зафіксована: {event_local}",
-            attach_address_to_schedule_notification(&cancel_text, &sub.address_label, include_addr)
+            attach_address_to_schedule_notification(
+                &cancel_text,
+                &public_address_label(sub),
+                include_addr
+            )
         );
 
         if args.dry_run {
@@ -1514,9 +1563,10 @@ pub async fn handle_schedule_backfill_cancel_command(
             continue;
         }
 
+        let read_current = state.borrow().publication_reader();
         match ports
             .telegram
-            .send_text(
+            .send_publication_text(
                 &config.bot.bot_token,
                 SendTextRequest {
                     chat_id: sub.channel_chat_id.clone(),
@@ -1524,6 +1574,15 @@ pub async fn handle_schedule_backfill_cancel_command(
                     lane: SendLane::Background,
                     message_thread_id: sub.message_thread_id,
                     ..SendTextRequest::default()
+                },
+                &|| {
+                    config.is_admin(user_id)
+                        && read_current(key).is_some_and(|live| {
+                            live.enabled
+                                && live.notify_on_schedule_changes
+                                && interactive_sync_target(&live) == interactive_sync_target(sub)
+                                && public_address_label(&live) == public_address_label(sub)
+                        })
                 },
             )
             .await
@@ -1711,6 +1770,8 @@ pub fn detect_replay_changes(
 fn build_replay_events(
     detected: &[ReplayDetectedChange],
     subs_snapshot: &HashMap<String, ChannelSubscriptionState>,
+    target_chat_id: &str,
+    target_thread_id: Option<i32>,
 ) -> Vec<ReplayScheduleChangeEvent> {
     let mut events = Vec::new();
     for change in detected {
@@ -1719,11 +1780,17 @@ fn build_replay_events(
         } else {
             change.subscription_key.trim().to_string()
         };
-        let address_label = if change.address_label.trim().is_empty() {
-            sub_key.clone()
-        } else {
-            change.address_label.trim().to_string()
-        };
+        // A historical address is never consent to publish it. Visibility applies only
+        // to the subscription's own chat and topic, including for administrative replays.
+        let address_label = subs_snapshot
+            .get(&sub_key)
+            .filter(|sub| {
+                sub.enabled
+                    && sub.channel_chat_id == target_chat_id
+                    && sub.message_thread_id == target_thread_id
+            })
+            .map(public_address_label)
+            .unwrap_or_default();
 
         if change.group_changed || !change.schedule_change_details.is_empty() {
             if let Some(img_data) = build_replay_image_render_data(change) {
@@ -1745,7 +1812,7 @@ fn build_replay_events(
             if notify_outage {
                 let msg = build_outage_info_change_notification(
                     &address_label,
-                    true,
+                    !address_label.is_empty(),
                     change.previous_outage_info.as_deref(),
                     change.current_outage_info.as_deref(),
                 );
@@ -1777,6 +1844,7 @@ async fn send_replay_events(
     config: &BotRuntimeConfig,
     events: &[ReplayScheduleChangeEvent],
     subs_snapshot: &HashMap<String, ChannelSubscriptionState>,
+    read_current: &PublicationReader<'_>,
     target: ReplaySendTarget<'_>,
 ) -> ReplaySendStats {
     let ReplaySendTarget {
@@ -1793,9 +1861,32 @@ async fn send_replay_events(
             break;
         }
 
+        let can_replay = || {
+            if !config.is_admin(admin_user_id) {
+                return false;
+            }
+            let Some(previous) = subs_snapshot.get(&ev.subscription_key) else {
+                return ev.address_label.is_empty();
+            };
+            read_current(&ev.subscription_key).is_some_and(|live| {
+                live.enabled
+                    && interactive_sync_target(&live) == interactive_sync_target(previous)
+                    && live.post_appearance_settings == previous.post_appearance_settings
+                    && public_address_label(&live) == public_address_label(previous)
+                    && (ev.message.is_empty() || live.notify_on_outage_info_changes)
+            })
+        };
         if let Some(ref img) = ev.image_render_data {
             if let Ok(schedule_doc) = serde_json::from_str::<Value>(&img.schedule_json) {
-                let sub_opt = subs_snapshot.get(&ev.subscription_key);
+                let sub_opt = subs_snapshot.get(&ev.subscription_key).filter(|sub| {
+                    sub.enabled
+                        && sub.channel_chat_id == target_chat_id
+                        && sub.message_thread_id == target_thread_id
+                });
+                let appearance = PostAppearanceSettings {
+                    show_address_line: !ev.address_label.is_empty(),
+                    ..PostAppearanceSettings::default()
+                };
                 let mut epochs: Vec<i64> =
                     img.day_epochs.iter().copied().filter(|&e| e > 0).collect();
                 epochs.sort_unstable();
@@ -1815,7 +1906,7 @@ async fn send_replay_events(
                         Some(&img.group_label),
                         None,
                         tz,
-                        None,
+                        Some(&appearance),
                     );
                     if !caption_build.has_schedule_data {
                         continue;
@@ -1852,7 +1943,7 @@ async fn send_replay_events(
 
                     match ports
                         .telegram
-                        .send_photo(
+                        .send_publication_photo(
                             &config.bot.bot_token,
                             SendPhotoRequest {
                                 chat_id: target_chat_id.to_string(),
@@ -1864,6 +1955,7 @@ async fn send_replay_events(
                                 disable_notification: false,
                                 reply_to_message_id: None,
                             },
+                            &can_replay,
                         )
                         .await
                     {
@@ -1885,7 +1977,7 @@ async fn send_replay_events(
         let msg = append_replay_event_timestamp(&ev.message, ev.captured_at_utc, tz);
         match ports
             .telegram
-            .send_text(
+            .send_publication_text(
                 &config.bot.bot_token,
                 SendTextRequest {
                     chat_id: target_chat_id.to_string(),
@@ -1894,6 +1986,7 @@ async fn send_replay_events(
                     message_thread_id: target_thread_id,
                     ..SendTextRequest::default()
                 },
+                &can_replay,
             )
             .await
         {
@@ -2819,4 +2912,58 @@ fn strip_prefix_ignore_ascii_case<'a>(value: &'a str, prefix: &str) -> Option<&'
         .get(..prefix.len())
         .filter(|head| head.eq_ignore_ascii_case(prefix))
         .and_then(|_| value.get(prefix.len()..))
+}
+
+#[cfg(test)]
+mod privacy_tests {
+    use super::*;
+
+    #[test]
+    fn replay_never_uses_historical_address_or_exports_an_alias_to_another_chat() {
+        let event = ReplayDetectedChange {
+            entry_id: 1,
+            captured_at_utc: Utc::now(),
+            subscription_key: "S1".into(),
+            address_label: "Історична адреса".into(),
+            previous_group_key: "GPV1.1".into(),
+            current_group_key: "GPV1.1".into(),
+            group_changed: false,
+            schedule_change_details: Vec::new(),
+            outage_info_changed: true,
+            previous_outage_info: None,
+            current_outage_info: Some("Аварія".into()),
+            current_schedule_json: String::new(),
+        };
+        for (show, chat_id, thread_id, label) in [
+            (false, "-1001", Some(7), ""),
+            (true, "-1001", Some(7), "ОСББ"),
+            (true, "-1002", Some(7), ""),
+            (true, "-1001", None, ""),
+        ] {
+            let sub = ChannelSubscriptionState {
+                enabled: true,
+                channel_chat_id: "-1001".into(),
+                message_thread_id: Some(7),
+                address_label: "Поточна адреса".into(),
+                notify_on_outage_info_changes: true,
+                post_appearance_settings: Some(PostAppearanceSettings {
+                    show_address_line: show,
+                    custom_address_text: Some("ОСББ".into()),
+                    ..PostAppearanceSettings::default()
+                }),
+                ..ChannelSubscriptionState::default()
+            };
+            let events = build_replay_events(
+                std::slice::from_ref(&event),
+                &HashMap::from([("S1".into(), sub)]),
+                chat_id,
+                thread_id,
+            );
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].address_label, label);
+            assert!(!events[0].message.contains("Історична адреса"));
+            assert!(!events[0].message.contains("Поточна адреса"));
+            assert_eq!(events[0].message.contains("ОСББ"), !label.is_empty());
+        }
+    }
 }

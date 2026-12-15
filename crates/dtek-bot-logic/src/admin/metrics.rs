@@ -4,7 +4,6 @@
 //! and `TelegramChannelOutageBotHostedService.DeliveryDiagnostics.cs`.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::rc::Rc;
 
@@ -12,9 +11,7 @@ use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
 
 use dtek_core::comparers::ordinal_ignore_case_cmp;
-use dtek_core::models::{
-    ChannelSubscriptionState, ScheduleDeliveryMetric, ScheduleDeliveryRecipientSnapshot,
-};
+use dtek_core::models::{ChannelSubscriptionState, ScheduleDeliveryMetric};
 
 use crate::admin::{
     diagnostic_text, send_or_edit_inline_keyboard, send_private_text_safe,
@@ -26,6 +23,7 @@ use crate::parsing::{compact_manage_selector, sanitize_for_telegram_html};
 use crate::ports::{BotPorts, BotRuntimeConfig, InlineButton};
 use crate::state::BotRuntimeState;
 
+const SOURCES_PAGE_SIZE: usize = 8;
 const METRICS_PAGE_SIZE: usize = 5;
 const DIAGNOSTICS_PAGE_SIZE: usize = 5;
 
@@ -79,12 +77,7 @@ pub async fn render_schedule_delivery_metrics(
         return Ok(());
     }
 
-    let history = ports
-        .ops_store
-        .load_recent_delivery_metrics(&config.state_db_path(), usize::MAX)
-        .await
-        .unwrap_or_default();
-
+    let db = config.state_db_path();
     let mut text = String::from("📊 Доставка оновлень графіків\n\n");
     let mut rows: Vec<Vec<InlineButton>> = Vec::new();
 
@@ -94,42 +87,34 @@ pub async fn render_schedule_delivery_metrics(
 
     if first.is_empty() || first.eq_ignore_ascii_case("sources") {
         let _ = writeln!(text, "{DELIVERY_EXPLANATION}\n");
-        let mut by_source: BTreeMap<String, Vec<&ScheduleDeliveryMetric>> = BTreeMap::new();
-        for metric in &history {
-            by_source
-                .entry(metric.source_key.clone())
-                .or_default()
-                .push(metric);
+        let now = Utc::now();
+        let queue = ports
+            .ops_store
+            .queue_health(&config.state_db_path(), now)
+            .await
+            .ok()
+            .flatten();
+        text.push_str(&crate::publication::health::summary(now, queue.as_ref()));
+        text.push_str(&crate::publication::health::probe_summary(now, config));
+        let mut sources = ports.ops_store.load_delivery_overview(&db).await?;
+        sources.sort_by(|a, b| ordinal_ignore_case_cmp(&a.source_name, &b.source_name));
+        let pages = sources.len().div_ceil(SOURCES_PAGE_SIZE).max(1);
+        let page = second.parse::<usize>().unwrap_or(0).min(pages - 1);
+        if pages > 1 {
+            let _ = writeln!(text, "Постачальники · сторінка {}/{pages}", page + 1);
         }
-
-        let mut sources: Vec<(&str, Vec<&ScheduleDeliveryMetric>)> = by_source
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.clone()))
-            .collect();
-        sources.sort_by(|a, b| {
-            let na = a.1.first().map(|m| m.source_name.as_str()).unwrap_or(a.0);
-            let nb = b.1.first().map(|m| m.source_name.as_str()).unwrap_or(b.0);
-            ordinal_ignore_case_cmp(na, nb)
-        });
-
         if sources.is_empty() {
             text.push_str(
                 "Історія з’явиться після виявлення зміни графіка. Перший отриманий графік задає початковий стан.\n",
             );
         }
 
-        for (source_key, group) in sources {
-            let Some(latest) = group.first() else {
-                continue;
-            };
-            let worst_completed = group
-                .iter()
-                .filter(|m| m.is_complete())
-                .filter_map(|m| m.worst_delivery_milliseconds)
-                .fold(None::<f64>, |acc, v| {
-                    Some(acc.map_or(v, |prev| prev.max(v)))
-                });
-
+        for latest in sources
+            .iter()
+            .skip(page * SOURCES_PAGE_SIZE)
+            .take(SOURCES_PAGE_SIZE)
+        {
+            let source_key = &latest.source_key;
             let _ = writeln!(
                 text,
                 "• {}: останнє {} — {}",
@@ -142,11 +127,11 @@ pub async fn render_schedule_delivery_metrics(
                 "  Підписок: {}; сповіщено: {}; з помилкою: {}",
                 latest.expected, latest.delivered, latest.failed
             );
-            if let Some(worst) = worst_completed {
+            if latest.remaining() > 0 {
                 let _ = writeln!(
                     text,
-                    "  Найгірший завершений: {}",
-                    format_delivery_duration(Some(worst))
+                    "  Ще не підтверджено отримувачів — {}",
+                    latest.remaining()
                 );
             }
             rows.push(vec![InlineButton::callback(
@@ -154,18 +139,45 @@ pub async fn render_schedule_delivery_metrics(
                 format!("admin:metrics:{}|0", compact_manage_selector(source_key)),
             )]);
         }
-        rows.push(vec![InlineButton::callback(
+        let mut nav = Vec::new();
+        if page > 0 {
+            nav.push(InlineButton::callback(
+                "⬅️",
+                format!("admin:metrics:sources|{}", page - 1),
+            ));
+        }
+        nav.push(InlineButton::callback(
             "🔄 Оновити",
-            "admin:metrics:sources",
-        )]);
+            format!("admin:metrics:sources|{page}"),
+        ));
+        if page + 1 < pages {
+            nav.push(InlineButton::callback(
+                "➡️",
+                format!("admin:metrics:sources|{}", page + 1),
+            ));
+        }
+        rows.push(nav);
     } else {
-        let metrics: Vec<&ScheduleDeliveryMetric> = history
-            .iter()
-            .filter(|m| m.source_key == first || compact_manage_selector(&m.source_key) == first)
-            .collect();
-        let requested_page = second.parse::<i32>().unwrap_or(0).max(0) as usize;
-        let pages = metrics.len().div_ceil(METRICS_PAGE_SIZE).max(1);
+        let source = if first.starts_with('~') {
+            ports
+                .ops_store
+                .load_delivery_overview(&db)
+                .await?
+                .into_iter()
+                .find(|m| compact_manage_selector(&m.source_key) == first)
+                .map(|m| m.source_key)
+                .unwrap_or_else(|| first.to_owned())
+        } else {
+            first.to_owned()
+        };
+        let requested_page = second.parse::<usize>().unwrap_or_default();
+        let result = ports
+            .ops_store
+            .load_delivery_history(&db, &source, requested_page, METRICS_PAGE_SIZE)
+            .await?;
+        let pages = result.total.div_ceil(METRICS_PAGE_SIZE).max(1);
         let page = requested_page.min(pages - 1);
+        let metrics = result.rows;
         let source_name = metrics
             .first()
             .map(|m| m.source_name.as_str())
@@ -179,14 +191,13 @@ pub async fn render_schedule_delivery_metrics(
         let _ = writeln!(text, "{DELIVERY_EXPLANATION}");
         let _ = writeln!(
             text,
-            "Зберігаємо 100 останніх оновлень постачальника. Сторінка {}/{pages}\n",
+            "Показано до 100 останніх оновлень постачальника. Сторінка {}/{pages}\n",
             page + 1
         );
         text.push_str("Блокування бота виключає адресу з поточного підрахунку.\n\n");
 
         let tz = config.time_zone();
-        let start = page * METRICS_PAGE_SIZE;
-        for metric in metrics.iter().skip(start).take(METRICS_PAGE_SIZE) {
+        for metric in &metrics {
             let detected_local = metric.detected_at_utc.with_timezone(&tz);
             let _ = writeln!(
                 text,
@@ -200,6 +211,17 @@ pub async fn render_schedule_delivery_metrics(
                 format_delivery_duration(metric.worst_delivery_milliseconds),
                 format_delivery_duration(metric.first_delivery_milliseconds)
             );
+            if let Some(finished) = metric.finished_at_utc {
+                let elapsed = (finished - metric.detected_at_utc)
+                    .num_milliseconds()
+                    .max(0);
+                let _ = writeln!(
+                    text,
+                    "Розсилку завершено {} · тривалість {}",
+                    finished.with_timezone(&tz).format("%d.%m %H:%M:%S"),
+                    format_delivery_duration(Some(elapsed as f64))
+                );
+            }
             if let Some(queue_wait) = metric.worst_queue_wait_milliseconds {
                 let _ = writeln!(
                     text,
@@ -215,7 +237,7 @@ pub async fn render_schedule_delivery_metrics(
             let waiting_without_error = (metric.remaining() - metric.failed).max(0);
             let _ = writeln!(
                 text,
-                "Без змін: {}; чекають без помилки: {waiting_without_error}; пропущено: {}; виключено (блокування): {}",
+                "Без змін {} · у черзі {waiting_without_error} · пропущено {} · заблоковано {}",
                 metric.unchanged, metric.superseded, metric.excluded
             );
             if let Some(stamp) = metric.source_updated_at_utc {
@@ -239,7 +261,9 @@ pub async fn render_schedule_delivery_metrics(
                         let _ = write!(
                             text,
                             " · до останнього підтвердження Telegram {}",
-                            format_delivery_duration(Some(detection_ms + last_delivery_ms.max(0.0)))
+                            format_delivery_duration(Some(
+                                detection_ms + last_delivery_ms.max(0.0)
+                            ))
                         );
                     }
                 }
@@ -263,7 +287,7 @@ pub async fn render_schedule_delivery_metrics(
 
             rows.push(vec![InlineButton::callback(
                 format!("🔎 Підписки · {}", detected_local.format("%d.%m %H:%M")),
-                format!("admin:md:{}|0", compact_manage_selector(&metric.update_id)),
+                format!("admin:md:{}|0", update_selector(&metric.update_id)),
             )]);
         }
 
@@ -301,6 +325,16 @@ pub async fn render_schedule_delivery_metrics(
     Ok(())
 }
 
+// UUIDs fit directly even with page/filter suffixes. Old, longer identifiers
+// keep the compact callback representation for compatibility.
+fn update_selector(id: &str) -> String {
+    if id.len() <= 36 && !id.contains('|') {
+        id.to_owned()
+    } else {
+        compact_manage_selector(id)
+    }
+}
+
 /// Renders per-recipient delivery diagnostics for a single update (`admin:md:<update_id>|<page>[|open|all]`).
 pub async fn render_schedule_delivery_recipients(
     state: &Rc<RefCell<BotRuntimeState>>,
@@ -325,16 +359,28 @@ pub async fn render_schedule_delivery_recipients(
         .max(0) as usize;
     let show_all = parts.get(2).is_some_and(|m| m.trim() == "all");
 
-    let history = ports
-        .ops_store
-        .load_recent_delivery_metrics(&config.state_db_path(), usize::MAX)
-        .await
-        .unwrap_or_default();
-
-    let Some(metric) = history
-        .iter()
-        .find(|m| m.update_id == update_id || compact_manage_selector(&m.update_id) == update_id)
-    else {
+    let db = config.state_db_path();
+    let selected = if update_id.starts_with('~') {
+        // Only old callbacks need hash resolution. Normal UUID callbacks use an indexed lookup.
+        let legacy = ports
+            .ops_store
+            .load_recent_delivery_metrics(&db, usize::MAX)
+            .await?;
+        if let Some(row) = legacy
+            .iter()
+            .find(|m| compact_manage_selector(&m.update_id) == update_id)
+        {
+            ports
+                .ops_store
+                .load_delivery_update(&db, &row.update_id)
+                .await?
+        } else {
+            None
+        }
+    } else {
+        ports.ops_store.load_delivery_update(&db, update_id).await?
+    };
+    let Some((metric, history_pos)) = selected else {
         return render_schedule_delivery_metrics(
             ports,
             config,
@@ -346,33 +392,20 @@ pub async fn render_schedule_delivery_recipients(
         .await;
     };
 
-    let mut recipients: Vec<ScheduleDeliveryRecipientSnapshot> = ports
+    let result = ports
         .ops_store
-        .load_delivery_diagnostics(
-            &config.state_db_path(),
-            &metric.source_key,
-            &metric.update_id,
+        .load_delivery_page(
+            &db,
+            &metric,
+            show_all,
+            requested_page,
+            DIAGNOSTICS_PAGE_SIZE,
         )
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|row| {
-            show_all || matches!(row.status.as_str(), "pending" | "failed" | "superseded")
-        })
-        .collect();
-
-    recipients.sort_by(|a, b| {
-        let rank = |status: &str| match status {
-            "failed" => 0,
-            "pending" => 1,
-            _ => 2,
-        };
-        rank(&a.status)
-            .cmp(&rank(&b.status))
-            .then_with(|| ordinal_ignore_case_cmp(&a.subscription_id, &b.subscription_id))
-    });
-
-    let pages = recipients.len().div_ceil(DIAGNOSTICS_PAGE_SIZE).max(1);
+        .await?;
+    let percentiles = result.percentiles;
+    let missing_rows = result.saved == 0 && metric.expected + metric.excluded > 0;
+    let recipients = result.rows;
+    let pages = result.total.div_ceil(DIAGNOSTICS_PAGE_SIZE).max(1);
     let page = requested_page.min(pages - 1);
     let mode = if show_all { "all" } else { "open" };
     let tz = config.time_zone();
@@ -393,6 +426,14 @@ pub async fn render_schedule_delivery_recipients(
             "Виявлено: {}",
             format_clock(Some(metric.detected_at_utc), tz)
         );
+        if let Some((count, p50, p95)) = percentiles {
+            let _ = writeln!(
+                text,
+                "Telegram підтвердив {count} підписок · p50 {} · p95 {}",
+                format_delivery_duration(Some(p50)),
+                format_delivery_duration(Some(p95))
+            );
+        }
         let filter_label = if show_all {
             "Усі підписки"
         } else {
@@ -401,12 +442,11 @@ pub async fn render_schedule_delivery_recipients(
         let _ = writeln!(
             text,
             "{filter_label}: {}; сторінка {}/{pages}\n",
-            recipients.len(),
+            result.total,
             page + 1
         );
 
-        let start = page * DIAGNOSTICS_PAGE_SIZE;
-        for recipient in recipients.iter().skip(start).take(DIAGNOSTICS_PAGE_SIZE) {
+        for recipient in &recipients {
             let progress = &recipient.progress;
             let _ = write!(
                 text,
@@ -458,6 +498,13 @@ pub async fn render_schedule_delivery_recipients(
                 "Остання спроба: {}",
                 format_clock(progress.last_attempt_at_utc, tz)
             );
+            if let Some(accepted) = recipient.accepted_at_utc {
+                let _ = writeln!(
+                    text,
+                    "Telegram підтвердив о {}",
+                    format_clock(Some(accepted), tz)
+                );
+            }
             if let Some(retry) = progress.retry_not_before_utc {
                 let _ = writeln!(
                     text,
@@ -476,12 +523,14 @@ pub async fn render_schedule_delivery_recipients(
             text.push('\n');
         }
 
-        if recipients.is_empty() {
+        if missing_rows {
+            text.push_str("Для цього оновлення збережено лише загальні показники.\n");
+        } else if recipients.is_empty() {
             text.push_str("Немає підписок для цього фільтра.\n");
         }
 
         let mut rows: Vec<Vec<InlineButton>> = Vec::new();
-        let compact_upd = compact_manage_selector(&metric.update_id);
+        let compact_upd = update_selector(&metric.update_id);
         let compact_src = compact_manage_selector(&metric.source_key);
         let mut nav = Vec::new();
         if page > 0 {
@@ -515,11 +564,6 @@ pub async fn render_schedule_delivery_recipients(
             format!("admin:md:{compact_upd}|{page}|{mode}"),
         )]);
 
-        let history_pos = history
-            .iter()
-            .filter(|m| m.source_key == metric.source_key)
-            .take_while(|m| m.update_id != metric.update_id)
-            .count();
         let history_page = history_pos / METRICS_PAGE_SIZE;
         rows.push(vec![InlineButton::callback(
             "⬅️ До оновлень",
@@ -597,7 +641,7 @@ pub fn delivery_stage_label(stage: &str) -> &str {
     match stage {
         "render" => "PNG/очікування",
         "prefetch" => "підготовка PNG",
-        "access" => "доступ API",
+        "access" => "перевірка адреси",
         "save" => "БД",
         "send" => "Telegram",
         "fetch" => "дані",
@@ -617,13 +661,19 @@ pub fn delivery_reason_label(reason: &str) -> &str {
         "failed" => "помилка доставки",
         "superseded" => "підключення змінилося",
         "blocked" => "користувач заблокував бота",
-        "unknown-send" => "очікування після невизначеної відповіді Telegram",
+        "unknown-send" => "Telegram не підтвердив результат надсилання",
+        "post-send-error" => "помилка після підтвердження Telegram",
+        "newer-update" => "вже є новіший графік",
+        "stale-schedule" => "графік більше не актуальний",
+        "watch-reset" => "перезапущено відстеження графіків",
         "chat-quota" | "same-chat-queue" => "ліміт повідомлень у чаті",
         "telegram-cooldown" => "пауза Telegram",
         "republish-cooldown" | "recently-published" => "пауза після попередньої публікації",
         "publication-lock" => "інша публікація вже виконується",
         "unconfirmed" | "changed-since-confirmation" => "очікує перевірки адреси",
-        "regular-turn-newer" | "regular-turn-after-change" => "очікує звичайної перевірки адреси",
+        "regular-turn-newer" | "regular-turn-after-change" => {
+            "звичайна перевірка вже отримала новіші дані"
+        }
         "group-transition" | "line-confirmation" => "потрібне підтвердження групи або лінії",
         "house-not-confirmed" | "house_data_unconfirmed" | "awaiting_house_observation" => {
             "немає підтверджених даних будинку"
@@ -649,5 +699,38 @@ pub fn delivery_reason_label(reason: &str) -> &str {
         "delivery-exception" => "помилка обробки доставки",
         "pending-publication" => "очікує наступної спроби публікації",
         other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delivery_percentiles_only_include_confirmed_subscriptions() {
+        use dtek_core::models::{DeliveryRecipientsPage, ScheduleDeliveryRecipientSnapshot};
+        let acceptance_percentiles = |rows: &[ScheduleDeliveryRecipientSnapshot], start| {
+            DeliveryRecipientsPage::paged(rows.to_vec(), start, false, 0, DIAGNOSTICS_PAGE_SIZE)
+                .percentiles
+        };
+        let start = DateTime::<Utc>::UNIX_EPOCH;
+        let mut rows: Vec<_> = (1..=20)
+            .map(|n| ScheduleDeliveryRecipientSnapshot {
+                subscription_id: n.to_string(),
+                status: "delivered".into(),
+                accepted_at_utc: Some(start + chrono::Duration::seconds(n)),
+                first_accepted_at_utc: None,
+                progress: Default::default(),
+                publication_key: None,
+            })
+            .collect();
+        let mut failed = rows[19].clone();
+        failed.status = "failed".into();
+        rows.push(failed);
+        assert_eq!(
+            acceptance_percentiles(&rows, start),
+            Some((20, 10_000.0, 19_000.0))
+        );
+        assert_eq!(acceptance_percentiles(&[], start), None);
     }
 }

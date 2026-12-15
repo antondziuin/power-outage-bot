@@ -374,7 +374,7 @@ pub async fn render_admin_users_list(
     let audience_totals = build_admin_audience_totals(state, admin, ports, config).await;
     let recent_metrics = ports
         .ops_store
-        .load_recent_delivery_metrics(&config.state_db_path(), usize::MAX)
+        .load_delivery_overview(&config.state_db_path())
         .await
         .unwrap_or_default();
 

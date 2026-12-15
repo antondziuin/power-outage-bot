@@ -13,8 +13,9 @@ use serde_json::Value;
 use dtek_core::comparers::ordinal_ignore_case_eq;
 use dtek_core::display::ScheduleCaptionBuilder;
 use dtek_core::models::{
-    ChannelSubscriptionState, DataApiSnapshotObservation, DtekDataApiSubscription,
-    DtekRegionSnapshot, ScheduleDeliveryMetric,
+    ChannelSubscriptionState, DataApiSnapshotObservation, DeliveryRecovery,
+    DtekDataApiSubscription, DtekRegionSnapshot, ScheduleDeliveryMetric,
+    ScheduleDeliveryRecipientProgress, ScheduleDeliveryRecipientSnapshot,
 };
 use dtek_core::regions::source_id_for_region;
 use dtek_core::schedule::{
@@ -23,17 +24,16 @@ use dtek_core::schedule::{
 };
 
 use crate::error::BotResult;
-use crate::fingerprints::sha256_lower;
 use crate::outage_text::is_no_outages_notice_content_hash;
 use crate::parsing::resolve_history_notification_decision;
 use crate::ports::{BotPorts, BotRuntimeConfig, SendLane, SendTextRequest};
 use crate::publication::flow::{
     append_daily_change_history_entry, build_schedule_change_notification,
-    data_api_address_matches, data_api_region_to_legacy_snapshot,
-    delivery_source_key,
-    filter_meaningful_schedule_change_details, has_schedule_image_template_changed,
-    interactive_sync_target, is_data_api_personal_address, is_mykolaiv_schedule_source,
-    is_rate_limited, publication_notice_label, read_schedule_version_stamp,
+    data_api_address_matches, data_api_region_to_legacy_snapshot, delivery_publication_key,
+    delivery_source_key, filter_meaningful_schedule_change_details,
+    has_schedule_image_template_changed, interactive_sync_target, is_data_api_personal_address,
+    is_mykolaiv_schedule_source, is_rate_limited, publication_notice_label,
+    publication_snapshot_fingerprint, read_schedule_version_stamp,
     resolve_preferred_schedule_message_id, resolve_schedule_hash, resolve_target_day_epochs,
     ChangeHistoryInput, ScheduleChangeNotificationInput,
 };
@@ -54,6 +54,7 @@ pub const REGIONAL_CHAT_SEND_SPACING: Duration = Duration::seconds(3);
 pub const REGIONAL_CHAT_SENDS_PER_MINUTE: usize = 12;
 const REGIONAL_PROBE_MAX_BACKOFF_SECS: i64 = 10 * 60;
 const REGIONAL_KEY_REFRESH_SECS: i64 = 10;
+type RegionalEpoch = (u64, u64, u64);
 
 /// Input snapshot observation passed to [`RegionalWatchCoordinator::observe_regional_probe_result`].
 #[derive(Debug, Clone, Copy)]
@@ -87,6 +88,8 @@ pub struct RegularPublicationConfirmation {
 /// Probed copy of a regional schedule held atomically by a pass.
 #[derive(Debug, Clone)]
 pub struct RegionalPassData {
+    // Pin the generation of the fetch, never the generation of a later slice.
+    source_epoch: Option<RegionalEpoch>,
     pub schedule_json: String,
     pub source_updated_at: Option<DateTime<Utc>>,
     pub signature: RegionalScheduleSignature,
@@ -108,6 +111,8 @@ pub struct RegionalPassItem {
 /// Per-route probe state (`RegionalProbeState`).
 #[derive(Debug, Clone)]
 pub struct RegionalProbeState {
+    // Updated under the coordinator lock together with the required snapshot ID.
+    prepared_epoch: Option<RegionalEpoch>,
     pub region_id: String,
     pub use_api: bool,
     pub source_url: String,
@@ -122,6 +127,14 @@ pub struct RegionalProbeState {
     pub reconciled_hint_snapshot_id: i64,
     pub reconciled_hint_fingerprint: Option<String>,
     pub last_observed_schedule_json: Option<String>,
+}
+
+impl RegionalProbeState {
+    fn source_epoch(&self, state: &StateHandle) -> Option<RegionalEpoch> {
+        source_id_for_region(&self.region_id)
+            .filter(|_| self.use_api)
+            .map(|source| state.scoped_reminder_epoch(source, false, None))
+    }
 }
 
 /// Active fan-out pass for a detected regional schedule change.
@@ -145,6 +158,12 @@ pub struct RegionalPublicationPass {
     pub confirm_cold_recipients: bool,
     pub unchanged_groups: HashMap<String, HashMap<String, String>>,
     pub update_id: String,
+    recipients: HashMap<String, ScheduleDeliveryRecipientSnapshot>,
+    dirty: HashSet<String>,
+    durable: bool,
+    excluded: usize,
+    worst_queue_ms: Option<f64>,
+    stages: BTreeMap<String, f64>,
 }
 
 impl RegionalPublicationPass {
@@ -155,6 +174,180 @@ impl RegionalPublicationPass {
 
     pub fn record_skip(&mut self, reason: &str) {
         *self.skipped.entry(reason.to_string()).or_insert(0) += 1;
+    }
+
+    fn begin_attempt(&mut self, id: &str, at: DateTime<Utc>) {
+        let Some(row) = self.recipients.get_mut(id) else {
+            return;
+        };
+        let progress = &mut row.progress;
+        progress.attempts = progress.attempts.saturating_add(1);
+        if progress.first_attempt_at_utc.is_none() {
+            progress.first_attempt_at_utc = Some(at);
+            let wait = (at - self.detected_at_utc).num_milliseconds().max(0) as f64;
+            self.worst_queue_ms = Some(self.worst_queue_ms.unwrap_or_default().max(wait));
+        }
+        progress.last_attempt_at_utc = Some(at);
+    }
+
+    fn record_acceptance(&mut self, id: &str, window: AcceptanceWindow) {
+        let Some(first) = window.first else { return };
+        let last = window.last.unwrap_or(first);
+        self.first_published_utc = Some(self.first_published_utc.map_or(first, |ts| ts.min(first)));
+        self.last_published_utc = Some(self.last_published_utc.map_or(last, |ts| ts.max(last)));
+        if let Some(row) = self.recipients.get_mut(id) {
+            row.first_accepted_at_utc.get_or_insert(first);
+            row.accepted_at_utc = Some(last);
+        }
+    }
+
+    /// A subscription contributes once when its work is settled, even if multiple
+    /// days were sent or a previous attempt succeeded only for the first day.
+    fn decide(
+        &mut self,
+        id: &str,
+        status: &str,
+        reason: &str,
+        at: DateTime<Utc>,
+        retry_at: Option<DateTime<Utc>>,
+    ) {
+        let Some(row) = self.recipients.get_mut(id) else {
+            return;
+        };
+        if row.status != "pending" {
+            return;
+        }
+        let (status, reason) = match (status, row.accepted_at_utc) {
+            ("unchanged", Some(_)) => ("delivered", "delivered"),
+            ("delivered", None) => ("failed", "unknown-send"),
+            _ => (status, reason),
+        };
+        row.status = status.to_owned();
+        row.progress.reason_code = reason.to_owned();
+        row.progress.last_decision_at_utc = Some(at);
+        row.progress.retry_not_before_utc = retry_at;
+        self.dirty.insert(id.to_owned());
+        match status {
+            "delivered" => self.published += 1,
+            "unchanged" => self.unchanged += 1,
+            "failed" => self.failed += 1,
+            "excluded" => self.excluded += 1,
+            "superseded" => {
+                self.superseded += 1;
+                self.record_skip(reason);
+            }
+            _ => {}
+        }
+    }
+
+    fn retry_or_fail(&mut self, mut item: RegionalPassItem, reason: &str, at: DateTime<Utc>) {
+        item.attempts = item.attempts.saturating_add(1);
+        if item.attempts >= MAX_REGIONAL_ITEM_RETRIES {
+            self.decide(&item.subscription_id, "failed", reason, at, None);
+            return;
+        }
+        item.not_before_utc = at + Duration::seconds(30);
+        self.decide(
+            &item.subscription_id,
+            "pending",
+            reason,
+            at,
+            Some(item.not_before_utc),
+        );
+        self.queue.push_back(item);
+    }
+
+    fn settle_pending(&mut self, reason: &str, at: DateTime<Utc>) {
+        while let Some(item) = self.queue.pop_front() {
+            self.decide(&item.subscription_id, "superseded", reason, at, None);
+        }
+    }
+
+    /// Rehydrate only durable state. Schedule contents always come from a fresh
+    /// source response; cold sync rechecks access and the existing send guard.
+    fn resume(&mut self, saved: DeliveryRecovery) {
+        let metric = saved.metric;
+        self.update_id = metric.update_id;
+        self.confirm_cold_recipients = true;
+        self.detected_at_utc = metric.detected_at_utc;
+        self.expected_count = saved.rows.len();
+        self.worst_queue_ms = metric.worst_queue_wait_milliseconds;
+        self.stages = metric.stage_milliseconds;
+        self.durable = true;
+        self.dirty.clear();
+        self.recipients.clear();
+        self.queue.clear();
+        for row in saved.rows {
+            let id = row.subscription_id.clone();
+            match row.status.as_str() {
+                "pending" => self.queue.push_back(RegionalPassItem {
+                    subscription_id: id.clone(),
+                    not_before_utc: row
+                        .progress
+                        .retry_not_before_utc
+                        .unwrap_or(DateTime::<Utc>::UNIX_EPOCH),
+                    retry_regular_turn: true,
+                    attempts: row
+                        .progress
+                        .attempts
+                        .clamp(0, i32::from(MAX_REGIONAL_ITEM_RETRIES - 1))
+                        as u8,
+                }),
+                "delivered" => self.published += 1,
+                "unchanged" => self.unchanged += 1,
+                "superseded" => self.superseded += 1,
+                "excluded" => self.excluded += 1,
+                _ => self.failed += 1,
+            }
+            if let Some(first) = row.first_accepted_at_utc.or(row.accepted_at_utc) {
+                let last = row.accepted_at_utc.unwrap_or(first);
+                self.first_published_utc =
+                    Some(self.first_published_utc.map_or(first, |at| at.min(first)));
+                self.last_published_utc =
+                    Some(self.last_published_utc.map_or(last, |at| at.max(last)));
+            }
+            self.recipients.insert(id, row);
+        }
+    }
+
+    async fn checkpoint(
+        &mut self,
+        ports: &BotPorts,
+        config: &BotRuntimeConfig,
+        status: &str,
+        finished: Option<DateTime<Utc>>,
+        deferred: &mut VecDeque<DeferredCheckpoint>,
+    ) {
+        let name = config.region_display_name(&self.region_id);
+        let metric = self.to_delivery_metric(&name, status, finished);
+        let changed: Vec<_> = self
+            .dirty
+            .iter()
+            .filter_map(|id| self.recipients.get(id).cloned())
+            .collect();
+        let path = config.state_db_path();
+        match ports
+            .ops_store
+            .save_delivery_pass(&path, &metric, &changed, self.fingerprint())
+            .await
+        {
+            Ok(()) => {
+                self.dirty.clear();
+                self.durable = true;
+            }
+            Err(err) => {
+                tracing::warn!(error_type = err.kind_name(), update_id = %metric.update_id, status = %metric.status, "Delivery checkpoint failed");
+                // The pass itself retains pending deltas. Terminal snapshots
+                // have no next slice and are retried independently of Telegram.
+                if let Some(at) = finished {
+                    deferred.push_back(DeferredCheckpoint {
+                        metric,
+                        changed,
+                        retry_at: at + Duration::seconds(5),
+                    });
+                }
+            }
+        }
     }
 
     /// Converts the pass's current counters into a [`ScheduleDeliveryMetric`] snapshot.
@@ -171,6 +364,14 @@ impl RegionalPublicationPass {
         let worst_ms = self
             .last_published_utc
             .map(|t| (t - self.detected_at_utc).num_milliseconds().max(0) as f64);
+        let expected = self.expected_count.saturating_sub(self.excluded);
+        let status = if status == "completed"
+            && (self.published + self.unchanged != expected || self.failed > 0)
+        {
+            "partial"
+        } else {
+            status
+        };
         ScheduleDeliveryMetric {
             source_key: delivery_source_key(&self.region_id),
             source_name: source_name.to_string(),
@@ -185,16 +386,16 @@ impl RegionalPublicationPass {
                 .and_then(|s| s.observed_at_utc),
             finished_at_utc,
             status: status.to_string(),
-            expected: self.expected_count as i32,
+            expected: expected as i32,
             delivered: self.published as i32,
             unchanged: self.unchanged as i32,
             failed: self.failed as i32,
             superseded: self.superseded as i32,
-            excluded: 0,
+            excluded: self.excluded as i32,
             first_delivery_milliseconds: first_ms,
             worst_delivery_milliseconds: worst_ms,
-            worst_queue_wait_milliseconds: None,
-            stage_milliseconds: BTreeMap::new(),
+            worst_queue_wait_milliseconds: self.worst_queue_ms,
+            stage_milliseconds: self.stages.clone(),
         }
     }
 }
@@ -208,6 +409,8 @@ pub enum RegionalCandidateOutcome {
     Throttled,
     Failed,
     FailedPermanent,
+    UnknownSend,
+    Blocked,
 }
 
 /// Shared rolling per-chat send timestamp tracker enforcing 3s spacing & 12 sends/min.
@@ -290,18 +493,58 @@ impl PerChatQuotaTracker {
     }
 }
 
-struct CoordinatorQuotaHook {
-    tracker: Arc<PerChatQuotaTracker>,
+#[derive(Debug, Default, Clone, Copy)]
+struct AcceptanceWindow {
+    first: Option<DateTime<Utc>>,
+    last: Option<DateTime<Utc>>,
 }
 
-impl RegionalQuotaHook for CoordinatorQuotaHook {
-    fn is_at_minute_limit(&self, chat_id: &str, now_utc: DateTime<Utc>) -> bool {
-        self.tracker.is_at_minute_limit(chat_id, now_utc)
+/// Use the injected slice clock plus monotonic elapsed time. PublishContext.now_utc
+/// is the start of the attempt, not when Telegram acknowledged the send.
+struct CoordinatorQuotaHook<'a> {
+    state: &'a StateHandle,
+    source_epoch: Option<(&'static str, (u64, u64, u64))>,
+    tracker: Arc<PerChatQuotaTracker>,
+    started: Instant,
+    origin: DateTime<Utc>,
+    accepted: Mutex<AcceptanceWindow>,
+    render: Mutex<std::time::Duration>,
+}
+
+impl CoordinatorQuotaHook<'_> {
+    fn now(&self) -> DateTime<Utc> {
+        self.origin + Duration::from_std(self.started.elapsed()).unwrap_or_default()
+    }
+}
+
+impl RegionalQuotaHook for CoordinatorQuotaHook<'_> {
+    fn record_render(&self, elapsed: std::time::Duration) {
+        *self.render.lock() += elapsed;
     }
 
-    fn record_accepted_send(&self, chat_id: &str, accepted_at_utc: DateTime<Utc>) {
-        self.tracker.record_send(chat_id, accepted_at_utc);
+    fn is_current_version(&self) -> bool {
+        self.source_epoch.is_none_or(|(source, epoch)| {
+            self.state.scoped_reminder_epoch(source, false, None) == epoch
+        })
     }
+
+    fn is_at_minute_limit(&self, chat_id: &str, _now_utc: DateTime<Utc>) -> bool {
+        self.tracker.is_at_minute_limit(chat_id, self.now())
+    }
+
+    fn record_accepted_send(&self, chat_id: &str, _attempt_at_utc: DateTime<Utc>) {
+        let at = self.now();
+        self.tracker.record_send(chat_id, at);
+        let mut window = self.accepted.lock();
+        window.first.get_or_insert(at);
+        window.last = Some(at);
+    }
+}
+
+struct DeferredCheckpoint {
+    metric: ScheduleDeliveryMetric,
+    changed: Vec<ScheduleDeliveryRecipientSnapshot>,
+    retry_at: DateTime<Utc>,
 }
 
 /// Coordinator for fast regional schedule probing, bounded fan-out bursts, per-chat pacing,
@@ -310,6 +553,8 @@ pub struct RegionalWatchCoordinator {
     watch: RegionalScheduleWatch,
     probe_states: HashMap<String, RegionalProbeState>,
     pending_passes: HashMap<String, RegionalPublicationPass>,
+    retired_passes: Vec<RegionalPublicationPass>,
+    deferred: VecDeque<DeferredCheckpoint>,
     regular_confirmations: HashMap<String, RegularPublicationConfirmation>,
     quota: Arc<PerChatQuotaTracker>,
     cooldowns: ChatCooldownTracker,
@@ -329,6 +574,8 @@ impl RegionalWatchCoordinator {
             watch: RegionalScheduleWatch::new(),
             probe_states: HashMap::new(),
             pending_passes: HashMap::new(),
+            retired_passes: Vec::new(),
+            deferred: VecDeque::new(),
             regular_confirmations: HashMap::new(),
             quota: Arc::new(PerChatQuotaTracker::default()),
             cooldowns: ChatCooldownTracker::new(),
@@ -409,8 +656,10 @@ impl RegionalWatchCoordinator {
 
     /// Clears all watched keys and queued passes (`ResetRegionalScheduleWatch`).
     pub fn reset(&mut self) {
-        self.pending_passes.clear();
+        self.retired_passes
+            .extend(self.pending_passes.drain().map(|(_, pass)| pass));
         for key in self.probe_states.keys().cloned().collect::<Vec<_>>() {
+            super::health::forget_probe(&key);
             self.watch.forget(&key);
         }
         self.probe_states.clear();
@@ -428,8 +677,9 @@ impl RegionalWatchCoordinator {
             .collect();
         for key in api_keys {
             self.probe_states.remove(&key);
+            super::health::forget_probe(&key);
             self.watch.forget(&key);
-            self.pending_passes.remove(&key);
+            self.retired_passes.extend(self.pending_passes.remove(&key));
         }
         self.regular_confirmations.retain(|_, conf| !conf.use_api);
         self.next_key_refresh_utc = None;
@@ -484,6 +734,9 @@ impl RegionalWatchCoordinator {
             desired.insert(
                 key,
                 RegionalProbeState {
+                    prepared_epoch: source_id_for_region(region_id)
+                        .filter(|_| use_api)
+                        .map(|source| state.scoped_reminder_epoch(source, false, None)),
                     region_id: region_id.to_string(),
                     use_api,
                     source_url: source_url.clone(),
@@ -517,8 +770,9 @@ impl RegionalWatchCoordinator {
             };
             if !keep {
                 self.probe_states.remove(&key);
+                super::health::forget_probe(&key);
                 self.watch.forget(&key);
-                self.pending_passes.remove(&key);
+                self.retired_passes.extend(self.pending_passes.remove(&key));
             }
         }
 
@@ -573,9 +827,14 @@ impl RegionalWatchCoordinator {
         due.sort_by_key(|(_, st)| st.next_due_utc);
 
         let mut probed = 0;
+        let started = Instant::now();
         let base_dir = config.resolved_data_dir();
 
         for (key, probe) in due {
+            if probe.prepared_epoch != probe.source_epoch(state) {
+                // A hint is waiting for this lock to set the new minimum snapshot.
+                continue;
+            }
             let snapshot = fetch_raw_regional_probe(ports, config, &probe, &base_dir).await;
             let _ = self
                 .observe_regional_probe_result(
@@ -585,7 +844,8 @@ impl RegionalWatchCoordinator {
                     &RegionalProbeObservation {
                         key: &key,
                         snapshot: &snapshot,
-                        now_utc,
+                        now_utc: now_utc
+                            + Duration::from_std(started.elapsed()).unwrap_or_default(),
                         reconcile_hint: false,
                     },
                 )
@@ -614,6 +874,10 @@ impl RegionalWatchCoordinator {
         let Some(probe) = self.probe_states.get_mut(key) else {
             return Ok(false);
         };
+        let source_epoch = probe.prepared_epoch;
+        if probe.source_epoch(state) != source_epoch {
+            return Ok(false);
+        }
 
         let mut failure: Option<String> = if snapshot.success {
             None
@@ -631,6 +895,7 @@ impl RegionalWatchCoordinator {
             .unwrap_or(&snapshot.schedule_json);
 
         let tz = config.time_zone();
+        let mut withdrawal_due = false;
         let mut signature: Option<RegionalScheduleSignature> = None;
         let mut source_updated_at: Option<DateTime<Utc>> = None;
 
@@ -638,6 +903,16 @@ impl RegionalWatchCoordinator {
             match serde_json::from_str::<Value>(schedule_json) {
                 Ok(root) => {
                     signature = RegionalScheduleWatch::compute_signature(&root, tz, now_utc);
+                    // Missing days are normally ignored by the regional watch.
+                    // Reconcile confirmed withdrawals even after a worker restart.
+                    if let Some(key) = super::publish::withdrawn_day_key(&root, tz, now_utc)
+                        .filter(|_| is_mykolaiv_schedule_source(Some(&probe.source_url)))
+                    {
+                        withdrawal_due = state.enabled_subscriptions_snapshot().iter().any(|sub| {
+                            sub.region_id == probe.region_id
+                                && sub.day_messages.get(&key).is_some_and(|d| d.message_id > 0)
+                        });
+                    }
                     source_updated_at =
                         read_schedule_version_stamp(&root, Some(&probe.source_url), tz, now_utc);
                     if signature.is_none() {
@@ -651,6 +926,7 @@ impl RegionalWatchCoordinator {
         }
 
         if failure.is_some() {
+            super::health::probe_result(key, now_utc, probe.interval, false);
             let initial_backoff = if probe.use_api && probe.interval < Duration::seconds(30) {
                 Duration::seconds(30)
             } else {
@@ -673,16 +949,20 @@ impl RegionalWatchCoordinator {
         probe.failure_backoff = Duration::zero();
         probe.next_due_utc = now_utc + probe.interval;
 
-        if let Some(ref api_snap) = snapshot.source_api_snapshot {
-            if api_snap.snapshot_id < probe.newest_api_snapshot_id {
-                return Ok(false);
-            }
-            probe.newest_api_snapshot_id = api_snap.snapshot_id;
+        let snapshot_id = snapshot
+            .source_api_snapshot
+            .as_ref()
+            .map_or(0, |s| s.snapshot_id);
+        if snapshot_id < probe.newest_api_snapshot_id {
+            super::health::probe_result(key, now_utc, probe.interval, false);
+            return Ok(false);
         }
+        probe.newest_api_snapshot_id = snapshot_id;
 
         if let (Some(stamp), Some(newest)) = (source_updated_at, probe.newest_source_updated_at) {
             if stamp < newest {
-                return Ok(true);
+                super::health::probe_result(key, now_utc, probe.interval, false);
+                return Ok(false);
             }
         }
 
@@ -695,7 +975,65 @@ impl RegionalWatchCoordinator {
             }
         }
 
+        let mut recovery = None;
+        let mut interrupted = false;
+        if probe.last_observed_schedule_json.is_none() && !self.pending_passes.contains_key(key) {
+            let path = config.state_db_path();
+            if let Some(mut saved) = ports
+                .ops_store
+                .load_delivery_recovery(&path, &delivery_source_key(&probe.region_id))
+                .await?
+            {
+                if saved
+                    .metric
+                    .data_api_snapshot_id
+                    .zip(snapshot.source_api_snapshot.as_ref())
+                    .is_some_and(|(old, new)| old > new.snapshot_id)
+                    || saved
+                        .metric
+                        .source_updated_at_utc
+                        .zip(source_updated_at)
+                        .is_some_and(|(old, new)| old > new)
+                {
+                    super::health::probe_result(key, now_utc, probe.interval, false);
+                    return Ok(false);
+                }
+                interrupted = true;
+                let expected = saved.metric.expected.saturating_add(saved.metric.excluded);
+                if saved.fingerprint == signature.fingerprint
+                    && expected as usize == saved.rows.len()
+                {
+                    recovery = Some(saved);
+                } else {
+                    // Do not reuse recipient decisions from another revision.
+                    // Keep the cursor recoverable until its replacement is durable.
+                    for row in saved.rows.iter_mut().filter(|r| r.status == "pending") {
+                        row.status = "superseded".into();
+                        row.progress.reason_code = "newer-update".into();
+                        row.progress.last_decision_at_utc = Some(now_utc);
+                        row.progress.retry_not_before_utc = None;
+                        saved.metric.superseded += 1;
+                    }
+                    saved.metric.status = "superseded".into();
+                    saved.metric.finished_at_utc = Some(now_utc);
+                    self.deferred.push_back(DeferredCheckpoint {
+                        metric: saved.metric,
+                        changed: saved.rows,
+                        retry_at: now_utc,
+                    });
+                }
+            }
+        }
+        super::health::probe_result(key, now_utc, probe.interval, true);
+        if withdrawal_due && !self.pending_passes.contains_key(key) {
+            // Rebuild the baseline without the withdrawn day. Its return,
+            // even with identical hours, must count as a new publication.
+            self.watch.forget(key);
+        }
         let mut observation = self.watch.observe(key, signature.clone(), now_utc);
+        if interrupted {
+            observation.kind = RegionalWatchObservationKind::Changed;
+        }
         let pending_fp = self
             .pending_passes
             .get(key)
@@ -703,7 +1041,11 @@ impl RegionalWatchCoordinator {
         let previous_json = probe.last_observed_schedule_json.clone();
         probe.last_observed_schedule_json = Some(schedule_json.to_string());
 
-        let can_narrow_groups = observation.kind == RegionalWatchObservationKind::Changed
+        if withdrawal_due && pending_fp.is_none() {
+            observation.kind = RegionalWatchObservationKind::Changed;
+        }
+        let can_narrow_groups = !withdrawal_due
+            && observation.kind == RegionalWatchObservationKind::Changed
             && !observation.slots_changed
             && pending_fp.is_none()
             && probe.suppressed_metric_fingerprint.is_none();
@@ -740,6 +1082,7 @@ impl RegionalWatchCoordinator {
         let region_id = probe.region_id.clone();
         let use_api = probe.use_api;
         let data = RegionalPassData {
+            source_epoch,
             schedule_json: schedule_json.to_string(),
             source_updated_at,
             signature: signature.clone(),
@@ -748,8 +1091,10 @@ impl RegionalWatchCoordinator {
 
         match observation.kind {
             RegionalWatchObservationKind::Changed => {
-                let confirm_cold =
-                    reconcile_hint || pending_fp.as_ref().is_some_and(|(_, confirm)| *confirm);
+                let confirm_cold = interrupted
+                    || withdrawal_due
+                    || reconcile_hint
+                    || pending_fp.as_ref().is_some_and(|(_, confirm)| *confirm);
                 let prev_for_narrow = if can_narrow_groups {
                     previous_json.as_deref()
                 } else {
@@ -768,6 +1113,7 @@ impl RegionalWatchCoordinator {
                         now_utc,
                         previous_schedule_json: prev_for_narrow,
                         confirm_cold_recipients: confirm_cold,
+                        recovery,
                     },
                 )
                 .await?;
@@ -782,8 +1128,17 @@ impl RegionalWatchCoordinator {
                 if let Some(pending) = self.pending_passes.get_mut(key) {
                     if pending.fingerprint() == signature.fingerprint {
                         adopt_regional_pass_copy(pending, data);
-                    } else {
-                        self.pending_passes.remove(key);
+                    } else if let Some(mut stale) = self.pending_passes.remove(key) {
+                        stale.settle_pending("newer-update", now_utc);
+                        stale
+                            .checkpoint(
+                                ports,
+                                config,
+                                "superseded",
+                                Some(now_utc),
+                                &mut self.deferred,
+                            )
+                            .await;
                     }
                 }
                 Ok(true)
@@ -794,8 +1149,17 @@ impl RegionalWatchCoordinator {
                         adopt_regional_pass_copy(pending, data);
                     } else if has_only_lost_days(&pending.data.signature, &signature) {
                         pending.data = data;
-                    } else {
-                        self.pending_passes.remove(key);
+                    } else if let Some(mut stale) = self.pending_passes.remove(key) {
+                        stale.settle_pending("newer-update", now_utc);
+                        stale
+                            .checkpoint(
+                                ports,
+                                config,
+                                "superseded",
+                                Some(now_utc),
+                                &mut self.deferred,
+                            )
+                            .await;
                     }
                 }
                 Ok(true)
@@ -819,6 +1183,7 @@ impl RegionalWatchCoordinator {
             now_utc,
             previous_schedule_json,
             confirm_cold_recipients,
+            recovery,
         } = params;
         let enabled = state.enabled_subscriptions_snapshot();
         let members: Vec<ChannelSubscriptionState> = enabled
@@ -833,16 +1198,24 @@ impl RegionalWatchCoordinator {
 
         let unchanged_groups =
             find_unchanged_regional_groups(previous_schedule_json, &data, &members);
-        let update_id = sha256_lower(
-            format!(
-                "{}|{}|{}",
-                delivery_source_key(region_id),
-                data.signature.fingerprint,
-                now_utc.timestamp()
-            )
-            .as_bytes(),
-        );
-
+        let update_id = uuid::Uuid::new_v4().simple().to_string();
+        let recipients: HashMap<_, _> = members
+            .iter()
+            .map(|member| {
+                let id = member.subscription_id.clone();
+                (
+                    id.clone(),
+                    ScheduleDeliveryRecipientSnapshot {
+                        subscription_id: id,
+                        status: "pending".into(),
+                        accepted_at_utc: None,
+                        first_accepted_at_utc: None,
+                        publication_key: Some(delivery_publication_key(member)),
+                        progress: ScheduleDeliveryRecipientProgress::default(),
+                    },
+                )
+            })
+            .collect();
         let mut pass = RegionalPublicationPass {
             key: key.to_string(),
             region_id: region_id.to_string(),
@@ -862,6 +1235,12 @@ impl RegionalWatchCoordinator {
             confirm_cold_recipients,
             unchanged_groups,
             update_id,
+            dirty: recipients.keys().cloned().collect(),
+            durable: false,
+            recipients,
+            excluded: 0,
+            worst_queue_ms: None,
+            stages: BTreeMap::new(),
         };
 
         let member_ids: HashSet<String> = members
@@ -871,13 +1250,28 @@ impl RegionalWatchCoordinator {
         let mut queued_ids: HashSet<String> = HashSet::new();
 
         // Keep unfinished tail at the front when superseding a pass
-        if let Some(unfinished) = self.pending_passes.get(key) {
+        if let Some(mut unfinished) = self.pending_passes.remove(key) {
             for item in &unfinished.queue {
                 let lower = item.subscription_id.to_ascii_lowercase();
                 if member_ids.contains(&lower) && queued_ids.insert(lower) {
-                    pass.queue.push_back(item.clone());
+                    pass.queue.push_back(RegionalPassItem {
+                        attempts: 0,
+                        not_before_utc: DateTime::<Utc>::UNIX_EPOCH,
+                        ..item.clone()
+                    });
                 }
             }
+            unfinished.settle_pending("newer-update", now_utc);
+            let name = config.region_display_name(&unfinished.region_id);
+            self.deferred.push_back(DeferredCheckpoint {
+                metric: unfinished.to_delivery_metric(&name, "superseded", Some(now_utc)),
+                changed: unfinished
+                    .dirty
+                    .iter()
+                    .filter_map(|id| unfinished.recipients.get(id).cloned())
+                    .collect(),
+                retry_at: now_utc,
+            });
         }
 
         // Order changed groups before known-unchanged groups, then interleave by chat_id
@@ -910,14 +1304,22 @@ impl RegionalWatchCoordinator {
             }
         }
 
-        let source_name = config.region_display_name(region_id);
-        let metric = pass.to_delivery_metric(&source_name, "pending", None);
-        let db_path = config.state_db_path();
-        let _ = ports
-            .ops_store
-            .save_delivery_metric(&db_path, &metric)
+        if let Some(saved) = recovery {
+            pass.resume(saved);
+        }
+        if pass.queue.is_empty() {
+            pass.checkpoint(
+                ports,
+                config,
+                "completed",
+                Some(now_utc),
+                &mut self.deferred,
+            )
             .await;
-
+            return Ok(());
+        }
+        pass.checkpoint(ports, config, "pending", None, &mut self.deferred)
+            .await;
         self.pending_passes.insert(key.to_string(), pass);
         Ok(())
     }
@@ -964,11 +1366,55 @@ impl RegionalWatchCoordinator {
         config: &BotRuntimeConfig,
         now_utc: DateTime<Utc>,
     ) -> BotResult<bool> {
-        if self.pending_passes.is_empty() {
-            return Ok(false);
-        }
         if !config.bot.fast_regional_publication_enabled {
-            self.pending_passes.clear();
+            self.retired_passes
+                .extend(self.pending_passes.drain().map(|(_, pass)| pass));
+        }
+        let slice_clock = Instant::now();
+        // Retry one terminal write per slice without re-enqueuing any recipient.
+        if self
+            .deferred
+            .front()
+            .is_some_and(|entry| entry.retry_at <= now_utc)
+        {
+            if let Some(mut entry) = self.deferred.pop_front() {
+                if self.pending_passes.values().any(|p| {
+                    !p.durable && delivery_source_key(&p.region_id) == entry.metric.source_key
+                }) {
+                    self.deferred.push_back(entry);
+                } else if let Err(err) = ports
+                    .ops_store
+                    .save_delivery_checkpoint(
+                        &config.state_db_path(),
+                        &entry.metric,
+                        &entry.changed,
+                    )
+                    .await
+                {
+                    tracing::warn!(
+                        error_type = err.kind_name(),
+                        "Deferred delivery checkpoint failed"
+                    );
+                    entry.retry_at = now_utc + Duration::seconds(30);
+                    self.deferred.push_back(entry);
+                }
+            }
+        }
+        // Changes to routing or feed epochs are registered synchronously.
+        // Persist their terminal state here, without returning them to the queue.
+        for mut retired in std::mem::take(&mut self.retired_passes) {
+            retired.settle_pending("watch-reset", now_utc);
+            retired
+                .checkpoint(
+                    ports,
+                    config,
+                    "superseded",
+                    Some(now_utc),
+                    &mut self.deferred,
+                )
+                .await;
+        }
+        if self.pending_passes.is_empty() {
             return Ok(false);
         }
 
@@ -981,7 +1427,13 @@ impl RegionalWatchCoordinator {
 
         for (key, _) in keys_by_age {
             if self
-                .run_single_pass_slice(ports, state, config, &key, now_utc)
+                .run_single_pass_slice(
+                    ports,
+                    state,
+                    config,
+                    &key,
+                    now_utc + Duration::from_std(slice_clock.elapsed()).unwrap_or_default(),
+                )
                 .await?
             {
                 return Ok(true);
@@ -1002,12 +1454,28 @@ impl RegionalWatchCoordinator {
             return Ok(false);
         };
 
+        let started = Instant::now();
+        if !pass.durable {
+            pass.checkpoint(ports, config, "pending", None, &mut self.deferred)
+                .await;
+            if !pass.durable {
+                self.pending_passes.insert(key.to_owned(), pass);
+                return Ok(false);
+            }
+        }
         let tz = config.time_zone();
-        let Ok(root) = serde_json::from_str::<Value>(&pass.data.schedule_json) else {
-            return Ok(false);
-        };
+        let root = serde_json::from_str::<Value>(&pass.data.schedule_json).unwrap_or(Value::Null);
         let day_epochs = resolve_target_day_epochs(&root, tz, now_utc);
         if day_epochs.is_empty() {
+            pass.settle_pending("stale-schedule", now_utc);
+            pass.checkpoint(
+                ports,
+                config,
+                "superseded",
+                Some(now_utc),
+                &mut self.deferred,
+            )
+            .await;
             return Ok(false);
         }
 
@@ -1023,140 +1491,134 @@ impl RegionalWatchCoordinator {
         let slice_budget = std::time::Duration::from_secs(
             config.bot.regional_publication_slice_seconds.clamp(1, 30) as u64,
         );
-        let started = Instant::now();
         let mut did_work = false;
         let mut published_in_slice = 0;
         let mut remaining = pass.queue.len();
 
-        let quota_hook = CoordinatorQuotaHook {
-            tracker: Arc::clone(&self.quota),
-        };
+        // A change hint invalidates the source cache before waiting for this coordinator.
+        // Carry the same revision through rendering and the Telegram send gate.
+        let source_epoch = source_id_for_region(&pass.region_id).zip(pass.data.source_epoch);
         let mut newly_confirmed = Vec::new();
+        while remaining > 0 && published_in_slice < slice_limit && started.elapsed() < slice_budget
         {
+            let Some(mut item) = pass.queue.pop_front() else {
+                break;
+            };
+            remaining -= 1;
+            let hook = CoordinatorQuotaHook {
+                state,
+                source_epoch,
+                tracker: Arc::clone(&self.quota),
+                started,
+                origin: now_utc,
+                accepted: Mutex::default(),
+                render: Mutex::default(),
+            };
+            if !hook.is_current_version() {
+                pass.queue.push_front(item);
+                break;
+            }
+            let at = hook.now();
+            if item.not_before_utc > at {
+                pass.queue.push_back(item);
+                continue;
+            }
+
+            let id = &item.subscription_id;
+            let Some(mut sub) = state.latest_subscription_for_publish(id) else {
+                pass.decide(id, "superseded", "gone", at, None);
+                did_work = true;
+                continue;
+            };
+            if pass
+                .recipients
+                .get(id)
+                .and_then(|row| row.publication_key.as_ref())
+                .is_some_and(|key| *key != delivery_publication_key(&sub))
+            {
+                pass.decide(id, "superseded", "changed-target", at, None);
+                did_work = true;
+                continue;
+            }
+            if let Some(until) = self.try_get_regional_chat_delay(&sub.channel_chat_id, at) {
+                pass.throttled += 1;
+                let reason = if self.cooldowns.is_cooling_down(&sub.channel_chat_id, at) {
+                    "telegram-cooldown"
+                } else {
+                    "chat-quota"
+                };
+                item.not_before_utc = until;
+                pass.decide(id, "pending", reason, at, Some(until));
+                pass.queue.push_back(item);
+                continue;
+            }
+
+            did_work = true;
+            pass.begin_attempt(id, at);
+            let mut skip =
+                self.evaluate_regional_candidate(&pass, &sub, &root, &day_epochs, config, state);
+            let cold = pass.confirm_cold_recipients
+                && (skip == Some("unconfirmed")
+                    || (item.retry_regular_turn
+                        && !matches!(skip, Some("gone" | "paused" | "region" | "route"))));
             let ctx = PublishContext::new(
                 ports,
                 state,
                 config,
                 &self.cooldowns,
                 SendLane::Background,
-                now_utc,
+                at,
             )
-            .with_regional_quota(&quota_hook);
+            .with_regional_quota(&hook);
 
-            while remaining > 0
-                && published_in_slice < slice_limit
-                && started.elapsed() < slice_budget
-            {
-                let Some(item) = pass.queue.pop_front() else {
-                    break;
-                };
-                remaining -= 1;
-
-                let item_now_utc = now_utc
-                    + Duration::from_std(started.elapsed()).unwrap_or_else(|_| Duration::zero());
-                if item.not_before_utc > item_now_utc {
-                    pass.queue.push_back(item);
-                    continue;
-                }
-
-                let Some(mut sub) = state.latest_subscription_for_publish(&item.subscription_id)
-                else {
-                    pass.record_skip("gone");
-                    pass.superseded += 1;
-                    did_work = true;
-                    continue;
-                };
-
-                if let Some(not_before) =
-                    self.try_get_regional_chat_delay(&sub.channel_chat_id, item_now_utc)
-                {
-                    pass.throttled += 1;
-                    pass.queue.push_back(RegionalPassItem {
-                        subscription_id: item.subscription_id,
-                        not_before_utc: not_before,
-                        retry_regular_turn: item.retry_regular_turn,
-                        attempts: item.attempts,
-                    });
-                    continue;
-                }
-
-                let mut skip_reason = self.evaluate_regional_candidate(
-                    &pass,
-                    &sub,
-                    &root,
-                    &day_epochs,
-                    config,
-                    state,
-                );
-
-                // Cold recipient on replay hint: delegate to full regular turn
-                if pass.confirm_cold_recipients
-                    && (skip_reason == Some("unconfirmed")
-                        || (item.retry_regular_turn
-                            && !matches!(
-                                skip_reason,
-                                Some("gone" | "paused" | "region" | "route")
-                            )))
-                {
-                    let item_ctx = ctx.with_now_utc(item_now_utc);
-                    let report =
-                        sync_subscription_batch(&item_ctx, &[sub], &enabled, false, pass.use_api)
-                            .await?;
-                    did_work = true;
-                    let completed = report.completed;
+            let result = if cold {
+                item.retry_regular_turn = true;
+                sync_subscription_batch(
+                    &ctx,
+                    std::slice::from_ref(&sub),
+                    &enabled,
+                    false,
+                    pass.use_api,
+                )
+                .await
+                .map(|report| {
+                    let confirmed = !report.confirmed.is_empty();
                     newly_confirmed.extend(report.confirmed);
-                    if !completed {
-                        let next_attempts = item.attempts.saturating_add(1);
-                        if next_attempts < MAX_REGIONAL_ITEM_RETRIES {
-                            pass.queue.push_back(RegionalPassItem {
-                                subscription_id: item.subscription_id,
-                                not_before_utc: item_now_utc + Duration::seconds(30),
-                                retry_regular_turn: true,
-                                attempts: next_attempts,
-                            });
-                        } else {
-                            pass.failed += 1;
-                        }
+                    if report.failed > 0 {
+                        RegionalCandidateOutcome::Failed
+                    } else if !report.completed {
+                        // A pending send guard is not a failed attempt. Recheck
+                        // after its cooldown instead of exhausting all retries.
+                        RegionalCandidateOutcome::Throttled
+                    } else if hook.accepted.lock().first.is_some() {
+                        RegionalCandidateOutcome::Published
+                    } else if confirmed {
+                        RegionalCandidateOutcome::Unchanged
                     } else {
-                        pass.published += report.processed;
+                        RegionalCandidateOutcome::Superseded
                     }
+                })
+            } else {
+                if skip.is_none() && is_known_unchanged_group(&pass, &sub, ports) {
+                    pass.decide(id, "unchanged", "unchanged", hook.now(), None);
                     continue;
                 }
-
-                if skip_reason.is_none() && is_known_unchanged_group(&pass, &sub, ports) {
-                    pass.unchanged += 1;
-                    did_work = true;
-                    continue;
+                if skip.is_none() {
+                    let check = Instant::now();
+                    skip = evaluate_regional_house(&ctx, &pass, &sub).await;
+                    *pass.stages.entry("access".into()).or_default() +=
+                        check.elapsed().as_secs_f64() * 1000.0;
                 }
-
-                let item_ctx = ctx.with_now_utc(item_now_utc);
-                if skip_reason.is_none() {
-                    skip_reason = evaluate_regional_house(&item_ctx, &pass, &sub).await;
-                }
-
-                if let Some(reason) = skip_reason {
-                    pass.record_skip(reason);
-                    did_work = true;
+                if let Some(reason) = skip {
                     if reason == "house-unreadable" {
-                        let next_attempts = item.attempts.saturating_add(1);
-                        if next_attempts < MAX_REGIONAL_ITEM_RETRIES {
-                            pass.queue.push_back(RegionalPassItem {
-                                subscription_id: item.subscription_id,
-                                not_before_utc: item_now_utc + Duration::seconds(30),
-                                retry_regular_turn: item.retry_regular_turn,
-                                attempts: next_attempts,
-                            });
-                        } else {
-                            pass.failed += 1;
-                        }
-                    } else if matches!(reason, "paused" | "region" | "house-inactive") {
-                        pass.superseded += 1;
+                        pass.retry_or_fail(item, reason, hook.now());
+                    } else {
+                        pass.decide(id, "superseded", reason, hook.now(), None);
                     }
                     continue;
                 }
-
-                let outcome = publish_regional_candidate(
-                    &item_ctx,
+                publish_regional_candidate(
+                    &ctx,
                     &pass,
                     &mut sub,
                     &RegionalCandidateContext {
@@ -1167,83 +1629,120 @@ impl RegionalWatchCoordinator {
                         enabled_subscriptions: &enabled,
                     },
                 )
-                .await?;
-                did_work = true;
+                .await
+            };
 
-                match outcome {
-                    RegionalCandidateOutcome::Published => {
-                        pass.published += 1;
-                        if pass.first_published_utc.is_none() {
-                            pass.first_published_utc = Some(item_now_utc);
-                        }
-                        pass.last_published_utc = Some(item_now_utc);
-                        published_in_slice += 1;
+            let finished = hook.now();
+            let render_ms = hook.render.lock().as_secs_f64() * 1000.0;
+            if render_ms > 0.0 {
+                *pass.stages.entry("render".into()).or_default() += render_ms;
+            }
+            let window = *hook.accepted.lock();
+            pass.record_acceptance(id, window);
+            if window.first.is_some() {
+                published_in_slice += 1;
+            }
+            if !hook.is_current_version()
+                && window.last.is_none()
+                && matches!(&result, Ok(RegionalCandidateOutcome::Superseded))
+            {
+                // Release the coordinator for the new hint. A hint can be a duplicate,
+                // so keep the unsent item unless the pass is actually replaced.
+                item.not_before_utc = finished + Duration::seconds(1);
+                pass.decide(
+                    id,
+                    "pending",
+                    "source-refresh",
+                    finished,
+                    Some(item.not_before_utc),
+                );
+                pass.queue.push_front(item);
+                break;
+            }
+            match result {
+                Ok(RegionalCandidateOutcome::Published | RegionalCandidateOutcome::Unchanged) => {
+                    // Never infer Telegram acceptance from processed counts, cached message
+                    // IDs, or the number of changed days. The hook is the only positive proof.
+                    pass.decide(id, "unchanged", "unchanged", finished, None);
+                }
+                Ok(RegionalCandidateOutcome::Superseded) => {
+                    let reason = if cold { "unconfirmed" } else { "superseded" };
+                    pass.decide(id, "superseded", reason, finished, None);
+                }
+                Ok(RegionalCandidateOutcome::Throttled) => {
+                    pass.throttled += 1;
+                    let cooldown = self
+                        .cooldowns
+                        .cooldown_until(&sub.channel_chat_id, finished);
+                    let retry = cooldown.unwrap_or_else(|| finished + Duration::seconds(30));
+                    let reason = if cooldown.is_some() {
+                        "rate-limited"
+                    } else {
+                        "pending-publication"
+                    };
+                    item.not_before_utc = retry;
+                    pass.decide(id, "pending", reason, finished, Some(retry));
+                    pass.queue.push_back(item);
+                }
+                Ok(RegionalCandidateOutcome::Blocked) => {
+                    pass.decide(id, "excluded", "blocked", finished, None);
+                }
+                Ok(RegionalCandidateOutcome::FailedPermanent) => {
+                    pass.decide(id, "failed", "telegram-error", finished, None);
+                }
+                Ok(RegionalCandidateOutcome::UnknownSend) => {
+                    // The publication guard owns the uncertain interval. A retry at
+                    // the next normal sync must recheck that guard before resending.
+                    pass.decide(id, "failed", "unknown-send", finished, None);
+                }
+                Ok(RegionalCandidateOutcome::Failed) => {
+                    pass.retry_or_fail(item, if cold { "sync-error" } else { "failed" }, finished);
+                }
+                Err(err) => {
+                    // One failed SQLite/transport call must not discard the rest of the pass.
+                    if let Some(row) = pass.recipients.get_mut(id) {
+                        row.progress.last_error = Some(err.kind_name().to_owned());
                     }
-                    RegionalCandidateOutcome::Unchanged => {
-                        pass.unchanged += 1;
+                    if err.is_cancelled() {
+                        pass.decide(id, "pending", "pending-publication", finished, None);
+                        pass.queue.push_front(item);
+                        pass.checkpoint(ports, config, "pending", None, &mut self.deferred)
+                            .await;
+                        self.pending_passes.insert(key.to_owned(), pass);
+                        return Err(err);
                     }
-                    RegionalCandidateOutcome::Superseded => {
-                        pass.record_skip("superseded");
-                        pass.superseded += 1;
-                    }
-                    RegionalCandidateOutcome::Throttled => {
-                        pass.throttled += 1;
-                        let retry_at = self
-                            .cooldowns
-                            .cooldown_until(&sub.channel_chat_id, item_now_utc)
-                            .unwrap_or_else(|| item_now_utc + Duration::seconds(30));
-                        pass.queue.push_back(RegionalPassItem {
-                            subscription_id: item.subscription_id,
-                            not_before_utc: retry_at,
-                            retry_regular_turn: item.retry_regular_turn,
-                            attempts: item.attempts,
-                        });
-                    }
-                    RegionalCandidateOutcome::Failed => {
-                        let next_attempts = item.attempts.saturating_add(1);
-                        if next_attempts < MAX_REGIONAL_ITEM_RETRIES {
-                            pass.queue.push_back(RegionalPassItem {
-                                subscription_id: item.subscription_id,
-                                not_before_utc: item_now_utc + Duration::seconds(30),
-                                retry_regular_turn: item.retry_regular_turn,
-                                attempts: next_attempts,
-                            });
-                        } else {
-                            pass.failed += 1;
-                        }
-                    }
-                    RegionalCandidateOutcome::FailedPermanent => {
-                        pass.failed += 1;
+                    tracing::warn!(
+                        error_type = err.kind_name(),
+                        "Regional delivery attempt failed"
+                    );
+                    if window.last.is_some() {
+                        // Acknowledge the side effect, but surface failure to persist the result.
+                        pass.decide(id, "failed", "post-send-error", finished, None);
+                    } else {
+                        pass.retry_or_fail(item, "delivery-exception", finished);
                     }
                 }
             }
         }
         self.record_regular_confirmations(newly_confirmed);
 
-        let finish_now_utc = now_utc
-            + Duration::from_std(started.elapsed()).unwrap_or_else(|_| Duration::zero());
-        let source_name = config.region_display_name(&pass.region_id);
-        let db_path = config.state_db_path();
         if pass.queue.is_empty() {
-            let status = if pass.failed > 0 {
-                "partial"
-            } else {
-                "completed"
-            };
-            let metric = pass.to_delivery_metric(&source_name, status, Some(finish_now_utc));
-            let _ = ports
-                .ops_store
-                .save_delivery_metric(&db_path, &metric)
-                .await;
+            let finished = now_utc + Duration::from_std(started.elapsed()).unwrap_or_default();
+            pass.checkpoint(
+                ports,
+                config,
+                "completed",
+                Some(finished),
+                &mut self.deferred,
+            )
+            .await;
         } else {
-            let metric = pass.to_delivery_metric(&source_name, "pending", None);
-            let _ = ports
-                .ops_store
-                .save_delivery_metric(&db_path, &metric)
-                .await;
-            self.pending_passes.insert(key.to_string(), pass);
+            if !pass.dirty.is_empty() {
+                pass.checkpoint(ports, config, "pending", None, &mut self.deferred)
+                    .await;
+            }
+            self.pending_passes.insert(key.to_owned(), pass);
         }
-
         Ok(did_work)
     }
 
@@ -1367,6 +1866,7 @@ impl RegionalWatchCoordinator {
         config: &BotRuntimeConfig,
         source_id: &str,
         snapshot_id: i64,
+        epoch: RegionalEpoch,
         now_utc: DateTime<Utc>,
     ) -> Option<bool> {
         if !config.bot.enabled
@@ -1375,7 +1875,10 @@ impl RegionalWatchCoordinator {
         {
             return Some(true);
         }
-        if snapshot_id <= 0 || source_id.trim().is_empty() {
+        if snapshot_id <= 0
+            || source_id.trim().is_empty()
+            || state.scoped_reminder_epoch(source_id, false, None) != epoch
+        {
             return Some(false);
         }
         self.refresh_probe_keys(state, config, now_utc);
@@ -1386,18 +1889,36 @@ impl RegionalWatchCoordinator {
             .map(|(k, _)| k.clone())
             .collect();
 
-        if route_keys.iter().all(|k| {
-            self.probe_states
-                .get(k)
-                .is_some_and(|s| s.reconciled_hint_snapshot_id >= snapshot_id)
-        }) {
-            return Some(
-                route_keys
-                    .iter()
-                    .all(|k| !self.pending_passes.contains_key(k)),
-            );
+        // A concurrent poll must not re-enable an older snapshot while the
+        // change-feed request is outside the coordinator lock.
+        let mut needs_fetch = false;
+        let mut pending = false;
+        for key in &route_keys {
+            let Some(probe) = self.probe_states.get_mut(key) else {
+                continue;
+            };
+            probe.prepared_epoch = Some(epoch);
+            probe.newest_api_snapshot_id = probe.newest_api_snapshot_id.max(snapshot_id);
+            if probe.reconciled_hint_snapshot_id < snapshot_id {
+                needs_fetch = true;
+            } else if let Some(pass) = self.pending_passes.get_mut(key) {
+                pending = true;
+                // A retry of an already validated snapshot does not require
+                // another API call, unless a newer revision is outstanding.
+                if pass
+                    .data
+                    .api_snapshot
+                    .as_ref()
+                    .is_some_and(|s| s.snapshot_id >= probe.newest_api_snapshot_id)
+                    && pass.data.source_epoch.is_some_and(|old| old.0 == epoch.0)
+                {
+                    pass.data.source_epoch = Some(epoch);
+                } else {
+                    needs_fetch = true;
+                }
+            }
         }
-        None
+        (!needs_fetch).then_some(!pending)
     }
 
     /// Reconciles a pre-fetched Data API region schedule for a regional change hint.
@@ -1409,10 +1930,14 @@ impl RegionalWatchCoordinator {
         config: &BotRuntimeConfig,
         source_id: &str,
         snapshot_id: i64,
+        epoch: RegionalEpoch,
         region: &dtek_core::models::DtekDataApiRegionSchedule,
         now_utc: DateTime<Utc>,
     ) -> BotResult<bool> {
-        if region.snapshot_id < snapshot_id || region.is_stale {
+        if region.snapshot_id < snapshot_id
+            || region.is_stale
+            || state.scoped_reminder_epoch(source_id, false, None) != epoch
+        {
             return Ok(false);
         }
         let route_keys: Vec<String> = self
@@ -1434,7 +1959,7 @@ impl RegionalWatchCoordinator {
             else {
                 return Ok(false);
             };
-            if already_reconciled {
+            if already_reconciled && !self.pending_passes.contains_key(key) {
                 continue;
             }
             let empty_subs = HashMap::new();
@@ -1490,8 +2015,9 @@ impl RegionalWatchCoordinator {
                 || !config.bot.fast_regional_publication_enabled
                 || !config.data_api_configured());
         };
+        let epoch = state.scoped_reminder_epoch(source_id, false, None);
         if let Some(done) =
-            self.prepare_regional_change_hint(state, config, source_id, snapshot_id, now_utc)
+            self.prepare_regional_change_hint(state, config, source_id, snapshot_id, epoch, now_utc)
         {
             return Ok(done);
         }
@@ -1502,6 +2028,7 @@ impl RegionalWatchCoordinator {
             config,
             source_id,
             snapshot_id,
+            epoch,
             &region,
             now_utc,
         )
@@ -1598,7 +2125,7 @@ pub async fn publish_address_house_change_hint_unlocked(
                 {
                     continue;
                 }
-                if !process_house_outage_notification(
+                match process_house_outage_notification(
                     house_coordinator,
                     &ctx,
                     &sub,
@@ -1606,9 +2133,17 @@ pub async fn publish_address_house_change_hint_unlocked(
                     &expected_target,
                     Some(event_id),
                 )
-                .await?
+                .await
                 {
-                    completed = false;
+                    Ok(done) => completed &= done,
+                    Err(err) if err.is_cancelled() => return Err(err),
+                    Err(err) => {
+                        tracing::warn!(
+                            error_type = err.kind_name(),
+                            "Address notification deferred"
+                        );
+                        completed = false;
+                    }
                 }
             }
             Err(crate::error::BotLogicError::DataApi {
@@ -1628,7 +2163,9 @@ pub async fn publish_address_house_change_hint_unlocked(
                 completed = false;
                 break;
             }
-            Err(_) => {
+            Err(err) if err.is_cancelled() => return Err(err),
+            Err(err) => {
+                tracing::warn!(error_type = err.kind_name(), "Address lookup deferred");
                 completed = false;
             }
         }
@@ -1664,8 +2201,46 @@ pub async fn collect_address_change_hint_report(
         SendLane::Background,
         now_utc,
     );
-    let report = sync_subscription_batch(&ctx, &subs, &enabled, false, true).await?;
-    Ok((report.completed, report.confirmed))
+    sync_address_hint_recipients(&ctx, &subs, &enabled).await
+}
+
+async fn sync_address_hint_recipients(
+    ctx: &PublishContext<'_>,
+    subs: &[ChannelSubscriptionState],
+    enabled: &[ChannelSubscriptionState],
+) -> BotResult<(bool, Vec<ConfirmedRegularPublication>)> {
+    // A single address can feed several different chats. Keep successful
+    // confirmations even if one target fails, and retry the hint via the feed.
+    let mut completed = true;
+    let mut confirmed = Vec::new();
+    let started = Instant::now();
+    for sub in subs {
+        let now = ctx.now_utc + Duration::from_std(started.elapsed()).unwrap_or_default();
+        let current = ctx.with_now_utc(now);
+        match sync_subscription_batch(&current, std::slice::from_ref(sub), enabled, false, true)
+            .await
+        {
+            Ok(report) => {
+                completed &= report.completed;
+                confirmed.extend(report.confirmed);
+                if report.data_api_rate_limited {
+                    break;
+                }
+            }
+            Err(err) if err.is_cancelled() => return Err(err),
+            Err(err) => {
+                completed = false;
+                tracing::warn!(
+                    error_type = err.kind_name(),
+                    "Address schedule sync deferred"
+                );
+                if super::source_sync::is_data_api_rate_limited_error(&err) {
+                    break;
+                }
+            }
+        }
+    }
+    Ok((completed, confirmed))
 }
 
 // ── Internal Regional Watch Helpers ──────────────────────────────────────────
@@ -1780,16 +2355,12 @@ fn resolve_regional_watch_interval(
         };
         return Duration::seconds(i64::from(watch_secs.max(cache_secs.max(5))));
     }
-    let mykolaiv = is_mykolaiv_schedule_source(Some(source_url));
-    let cache_secs = if mykolaiv {
-        120
-    } else {
-        config.bot.dtek_schedule_cache_seconds.clamp(0, 60)
-    };
+    if is_mykolaiv_schedule_source(Some(source_url)) {
+        return Duration::seconds(dtek_net::mykolaiv::MYKOLAIV_CONFIRM_SECS);
+    }
+    let cache_secs = config.bot.dtek_schedule_cache_seconds.clamp(0, 60);
     let configured = if config.bot.regional_schedule_watch_seconds > 0 {
         config.bot.regional_schedule_watch_seconds
-    } else if mykolaiv {
-        120
     } else {
         90
     };
@@ -2081,6 +2652,7 @@ struct CreateRegionalPassParams<'a> {
     now_utc: DateTime<Utc>,
     previous_schedule_json: Option<&'a str>,
     confirm_cold_recipients: bool,
+    recovery: Option<DeliveryRecovery>,
 }
 
 struct RegionalCandidateContext<'a> {
@@ -2154,6 +2726,7 @@ async fn publish_regional_candidate(
                 previous_group_key: gk.as_deref(),
                 current_group_key: gk.as_deref(),
                 publish_no_outages_today_notice: false,
+                fresh_outage_info: None,
             },
         )
         .await?
@@ -2186,6 +2759,16 @@ async fn publish_regional_candidate(
                 if handled {
                     permanent = true;
                 }
+            }
+            if crate::state::is_blocked_user_telegram_failure(
+                &sub.channel_chat_id,
+                failure.status_code,
+                failure.error_text.as_deref(),
+            ) {
+                return Ok(RegionalCandidateOutcome::Blocked);
+            }
+            if !failure.is_explicit_rejection {
+                return Ok(RegionalCandidateOutcome::UnknownSend);
             }
             if matches!(failure.status_code, Some(400 | 403)) && failure.is_explicit_rejection {
                 permanent = true;
@@ -2268,10 +2851,11 @@ async fn publish_regional_candidate(
                 tz,
             });
             let quiet = ctx.state.is_quiet_chat(&sub.channel_chat_id, ctx.now_utc);
+            let expected = publication_snapshot_fingerprint(sub);
             let send_res = ctx
                 .ports
                 .telegram
-                .send_text(
+                .send_publication_text(
                     &ctx.config.bot.bot_token,
                     SendTextRequest {
                         chat_id: sub.channel_chat_id.clone(),
@@ -2282,11 +2866,38 @@ async fn publish_regional_candidate(
                         message_thread_id: sub.message_thread_id,
                         disable_notification: quiet,
                     },
+                    &|| {
+                        ctx.is_publication_snapshot_current(
+                            &sub.subscription_id,
+                            &expected,
+                            user_revision,
+                        )
+                    },
                 )
                 .await?;
-            if !send_res.success {
-                let _ = handle_telegram_chat_failure(ctx, sub, &send_res).await?;
+            if send_res.success && send_res.message_id.is_some_and(|id| id > 0) {
+                if let Some(hook) = ctx.regional_quota {
+                    hook.record_accepted_send(&sub.channel_chat_id, ctx.now_utc);
+                }
+                return Ok(RegionalCandidateOutcome::Published);
             }
+            if send_res.status_code == Some(409)
+                && send_res.error_text.as_deref() == Some("publication_superseded")
+            {
+                return Ok(RegionalCandidateOutcome::Superseded);
+            }
+            if is_rate_limited(&send_res) {
+                ctx.cooldowns
+                    .start_cooldown(&sub.channel_chat_id, &send_res, ctx.now_utc, None);
+                return Ok(RegionalCandidateOutcome::Throttled);
+            }
+            if !send_res.is_explicit_rejection {
+                return Ok(RegionalCandidateOutcome::UnknownSend);
+            }
+            if ctx.is_requested_publication_current(&sub.subscription_id, &target, user_revision) {
+                handle_telegram_chat_failure(ctx, sub, &send_res).await?;
+            }
+            return Ok(RegionalCandidateOutcome::FailedPermanent);
         }
     }
 
@@ -2295,4 +2906,369 @@ async fn publish_regional_candidate(
     } else {
         RegionalCandidateOutcome::Unchanged
     })
+}
+
+#[cfg(test)]
+mod delivery_tests {
+    use super::*;
+    use crate::state::BotRuntimeState;
+    use crate::test_doubles::MockBotHarness;
+    use dtek_core::time::{local_day_epoch, KYIV_TZ};
+    use serde_json::json;
+
+    #[test]
+    fn quota_times_start_at_acknowledgement_even_after_a_slow_request() {
+        let origin = DateTime::<Utc>::UNIX_EPOCH;
+        let (_runtime, state) = BotRuntimeState::new();
+        let hook = CoordinatorQuotaHook {
+            state: &state,
+            source_epoch: Some((
+                "dtek-kyiv",
+                state.scoped_reminder_epoch("dtek-kyiv", false, None),
+            )),
+            tracker: Arc::default(),
+            started: Instant::now() - std::time::Duration::from_secs(5),
+            origin,
+            accepted: Mutex::default(),
+            render: Mutex::default(),
+        };
+        hook.record_accepted_send("test", origin);
+        let first = hook.accepted.lock().first;
+        assert!(first.is_some_and(|at| at >= origin + Duration::seconds(5)));
+        hook.record_accepted_send("test", origin);
+        let window = *hook.accepted.lock();
+        assert_eq!(first, window.first);
+        assert!(window.last >= window.first);
+        state.bump_region_change_epoch("dtek-dnipro");
+        assert!(hook.is_current_version());
+        state.bump_region_change_epoch("dtek-kyiv");
+        assert!(!hook.is_current_version());
+    }
+
+    fn setup_delivery_fixture(
+        harness: &MockBotHarness,
+        cfg: &mut BotRuntimeConfig,
+        runtime: &mut BotRuntimeState,
+    ) -> (DateTime<Utc>, DtekRegionSnapshot) {
+        cfg.bot.enabled = true;
+        cfg.bot.fast_regional_publication_enabled = true;
+        cfg.bot.fast_regional_publication_site_probe_enabled = true;
+        cfg.bot.regional_publication_slice_limit = 8;
+        cfg.bot
+            .region_sources
+            .insert("kyiv".into(), "https://example.test".into());
+        cfg.data_api.enabled = false;
+        let now = DateTime::<Utc>::UNIX_EPOCH + Duration::days(20_000) + Duration::hours(7);
+        let today = local_day_epoch(now.with_timezone(&KYIV_TZ).date_naive(), KYIV_TZ);
+        let mut hours = serde_json::Map::new();
+        let mut tz = serde_json::Map::new();
+        for h in 0..24 {
+            hours.insert(
+                (h + 1).to_string(),
+                json!(if h == 15 { "no" } else { "yes" }),
+            );
+            tz.insert(
+                (h + 1).to_string(),
+                json!([
+                    format!("{h:02}-{:02}", h + 1),
+                    format!("{h:02}:00"),
+                    format!("{:02}:00", h + 1)
+                ]),
+            );
+        }
+        let root = json!({
+            "fact": {"today": today, "data": {(today.to_string()): {"GPV1.1": hours}}},
+            "preset": {"time_zone": tz, "sch_names": {"GPV1.1": "Група 1.1"}}
+        });
+        let snapshot = DtekRegionSnapshot::ok(root.to_string(), HashMap::new(), None, None);
+        harness
+            .collector
+            .snapshots
+            .lock()
+            .insert("kyiv".into(), snapshot.clone());
+        for id in ["1", "2", "3"] {
+            let sub = ChannelSubscriptionState {
+                subscription_id: id.to_owned(),
+                owner_user_id: 42,
+                channel_chat_id: format!("-10{id}"),
+                region_id: "kyiv".into(),
+                enabled: true,
+                group_key: Some("GPV1.1".into()),
+                manual_group_key: Some("GPV1.1".into()),
+                ..Default::default()
+            };
+            runtime.persistent.subscriptions.insert(id.to_owned(), sub);
+        }
+        runtime.publish_snapshot();
+        (now, snapshot)
+    }
+
+    #[tokio::test]
+    async fn stale_slice_stays_paused_until_a_current_snapshot_arrives() -> anyhow::Result<()> {
+        let harness = MockBotHarness::new();
+        let ports = harness.ports();
+        let mut cfg = BotRuntimeConfig::default();
+        let (mut runtime, handle) = BotRuntimeState::new();
+        let (now, snapshot) = setup_delivery_fixture(&harness, &mut cfg, &mut runtime);
+        cfg.data_api.enabled = true;
+        cfg.data_api.base_url = "https://example.test".into();
+        cfg.data_api.service_token = "test".into();
+        let key = RegionalWatchCoordinator::regional_key("kyiv", true);
+        let source = "dtek-kyiv";
+        let root: Value = serde_json::from_str(&snapshot.schedule_json)?;
+        let mut region = dtek_core::models::DtekDataApiRegionSchedule {
+            source_id: source.into(),
+            snapshot_id: 1,
+            fact: root["fact"].clone(),
+            preset: root["preset"].clone(),
+            observed_at: now.to_rfc3339(),
+            ..Default::default()
+        };
+        let mut coord = RegionalWatchCoordinator::new();
+        coord.refresh_probe_keys(&handle, &cfg, now);
+        let before = handle.scoped_reminder_epoch(source, false, None);
+        coord
+            .apply_regional_change_hint(&ports, &handle, &cfg, source, 1, before, &region, now)
+            .await?;
+        let pass_id = coord.pending_passes[&key].update_id.clone();
+
+        // The feed invalidates before waiting for the coordinator lock.
+        handle.bump_region_change_epoch(source);
+        assert!(
+            !coord
+                .run_regional_publication_burst(&ports, &handle, &cfg, now)
+                .await?
+        );
+        assert_eq!(coord.pending_passes[&key].queue.len(), 3);
+        assert!(harness.telegram.recorded_calls().is_empty());
+
+        let current = handle.scoped_reminder_epoch(source, false, None);
+        assert_eq!(
+            coord.prepare_regional_change_hint(&handle, &cfg, source, 2, current, now),
+            None
+        );
+        // Neither an old poll nor a request started before the hint may resume the pass.
+        coord
+            .apply_regional_change_hint(&ports, &handle, &cfg, source, 1, current, &region, now)
+            .await?;
+        region.snapshot_id = 2;
+        coord
+            .apply_regional_change_hint(&ports, &handle, &cfg, source, 2, before, &region, now)
+            .await?;
+        assert!(
+            !coord
+                .run_regional_publication_slice(&ports, &handle, &cfg, now)
+                .await?
+        );
+
+        // A new snapshot with identical contents resumes the same pending recipients.
+        coord
+            .apply_regional_change_hint(&ports, &handle, &cfg, source, 2, current, &region, now)
+            .await?;
+        let pending = &coord.pending_passes[&key];
+        assert_eq!(pending.update_id, pass_id);
+        assert_eq!(pending.data.source_epoch, Some(current));
+        assert_eq!(pending.queue.len(), 3);
+
+        handle.bump_region_change_epoch(source);
+        let duplicate = handle.scoped_reminder_epoch(source, false, None);
+        assert_eq!(
+            coord.prepare_regional_change_hint(&handle, &cfg, source, 2, duplicate, now),
+            Some(false)
+        );
+        assert_eq!(
+            coord.pending_passes[&key].data.source_epoch,
+            Some(duplicate)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn interrupted_pass_recovers_only_pending_and_retries_terminal_write(
+    ) -> anyhow::Result<()> {
+        use crate::adapters::SqliteOperationalStoresAdapter;
+        let temp = tempfile::tempdir()?;
+        let harness = MockBotHarness::new();
+        let mut ports = harness.ports();
+        ports.ops_store = Arc::new(SqliteOperationalStoresAdapter::default());
+        let mut cfg = BotRuntimeConfig::default();
+        let (mut runtime, handle) = BotRuntimeState::new();
+        let (now, snapshot) = setup_delivery_fixture(&harness, &mut cfg, &mut runtime);
+        cfg.bot.data_directory = temp.path().to_string_lossy().into_owned();
+        cfg.bot.regional_publication_slice_limit = 1;
+        let key = RegionalWatchCoordinator::regional_key("kyiv", false);
+        let mut coord = RegionalWatchCoordinator::new();
+        coord.refresh_probe_keys(&handle, &cfg, now);
+        let observation = RegionalProbeObservation {
+            key: &key,
+            snapshot: &snapshot,
+            now_utc: now,
+            reconcile_hint: true,
+        };
+        coord
+            .observe_regional_probe_result(&ports, &handle, &cfg, &observation)
+            .await?;
+        coord
+            .run_regional_publication_slice(&ports, &handle, &cfg, now)
+            .await?;
+        let first = &coord.pending_passes[&key];
+        assert_eq!((first.published, first.queue.len()), (1, 2));
+        let update_id = first.update_id.clone();
+        runtime.drain_commands();
+        drop(coord);
+        ports.ops_store = Arc::new(SqliteOperationalStoresAdapter::default());
+        let mut resumed = RegionalWatchCoordinator::new();
+        let then = now + Duration::seconds(15);
+        resumed.refresh_probe_keys(&handle, &cfg, then);
+        resumed
+            .observe_regional_probe_result(
+                &ports,
+                &handle,
+                &cfg,
+                &RegionalProbeObservation {
+                    now_utc: then,
+                    reconcile_hint: false,
+                    ..observation
+                },
+            )
+            .await?;
+        let recovered = &resumed.pending_passes[&key];
+        assert_eq!(recovered.update_id, update_id);
+        assert_eq!((recovered.published, recovered.queue.len()), (1, 2));
+        let path = cfg.state_db_path();
+        rusqlite::Connection::open(&path)?.execute_batch(
+            "CREATE TRIGGER simulate_busy BEFORE UPDATE ON schedule_delivery_updates
+             BEGIN SELECT RAISE(ABORT, 'simulated contention'); END;",
+        )?;
+        cfg.bot.regional_publication_slice_limit = 8;
+        resumed
+            .run_regional_publication_slice(&ports, &handle, &cfg, then)
+            .await?;
+        assert_eq!(resumed.pending_pass_count(), 0);
+        assert_eq!(resumed.deferred.len(), 1);
+        let sent = harness.telegram.recorded_calls().len();
+        rusqlite::Connection::open(&path)?.execute_batch("DROP TRIGGER simulate_busy;")?;
+        resumed
+            .run_regional_publication_slice(&ports, &handle, &cfg, then + Duration::seconds(15))
+            .await?;
+        assert_eq!(sent, harness.telegram.recorded_calls().len());
+        assert!(resumed.deferred.is_empty());
+        let (metric, _) = ports
+            .ops_store
+            .load_delivery_update(&path, &update_id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("missing delivery summary"))?;
+        assert!(metric.is_complete());
+        assert_eq!(metric.delivered, 3);
+        assert!(ports
+            .ops_store
+            .load_delivery_recovery(&path, &metric.source_key)
+            .await?
+            .is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn address_hint_preserves_confirmations_after_one_sqlite_failure() -> BotResult<()> {
+        let harness = MockBotHarness::new();
+        let ports = harness.ports();
+        let mut cfg = BotRuntimeConfig::default();
+        let (mut runtime, handle) = BotRuntimeState::new();
+        let (now, _) = setup_delivery_fixture(&harness, &mut cfg, &mut runtime);
+        let cooldowns = ChatCooldownTracker::new();
+        let ctx = PublishContext::new(&ports, &handle, &cfg, &cooldowns, SendLane::Background, now);
+        let subs = ["1", "2", "3"].map(|id| runtime.persistent.subscriptions[id].clone());
+        *harness.state_store.fail_delivery_once.lock() = Some("2".into());
+        let (done, confirmed) = sync_address_hint_recipients(&ctx, &subs, &subs).await?;
+        assert!(!done);
+        let ids: Vec<_> = confirmed
+            .iter()
+            .map(|c| c.subscription_id.as_str())
+            .collect();
+        assert_eq!(ids, ["1", "3"]);
+        runtime.drain_commands();
+        let (done, confirmed) = sync_address_hint_recipients(&ctx, &subs, &subs).await?;
+        assert!(done);
+        assert_eq!(confirmed.len(), 3);
+        let photos = harness
+            .telegram
+            .recorded_calls()
+            .into_iter()
+            .filter(|call| {
+                matches!(
+                    call,
+                    crate::test_doubles::RecordedTelegramCall::SendPhoto { .. }
+                )
+            })
+            .count();
+        assert_eq!(photos, 3);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cold_sync_does_not_count_noop_as_sent_and_one_error_keeps_the_tail() -> BotResult<()> {
+        let harness = MockBotHarness::new();
+        let ports = harness.ports();
+        let mut cfg = BotRuntimeConfig::default();
+        let (mut runtime, handle) = BotRuntimeState::new();
+        let (now, snapshot) = setup_delivery_fixture(&harness, &mut cfg, &mut runtime);
+        let key = RegionalWatchCoordinator::regional_key("kyiv", false);
+        *harness.state_store.fail_delivery_once.lock() = Some("2".into());
+        for replay in [false, true] {
+            let mut coord = RegionalWatchCoordinator::new();
+            coord.refresh_probe_keys(&handle, &cfg, now);
+            coord
+                .observe_regional_probe_result(
+                    &ports,
+                    &handle,
+                    &cfg,
+                    &RegionalProbeObservation {
+                        key: &key,
+                        snapshot: &snapshot,
+                        now_utc: now,
+                        reconcile_hint: true,
+                    },
+                )
+                .await?;
+            assert_eq!(coord.pending_pass_count(), 1);
+            coord
+                .run_regional_publication_slice(&ports, &handle, &cfg, now)
+                .await?;
+            runtime.drain_commands();
+            if !replay {
+                let latest = harness.ops_store.delivery_metrics.lock().last().cloned();
+                assert!(latest.is_some_and(|m| m.delivered == 2 && m.remaining() == 1));
+                let pending = &coord.pending_passes[&key];
+                assert_eq!(
+                    pending.recipients["2"].progress.last_error.as_deref(),
+                    Some("StorageError")
+                );
+                assert_eq!(pending.recipients["3"].status, "delivered");
+                coord
+                    .run_regional_publication_slice(
+                        &ports,
+                        &handle,
+                        &cfg,
+                        now + Duration::seconds(32),
+                    )
+                    .await?;
+                runtime.drain_commands();
+            }
+            let metrics = harness.ops_store.delivery_metrics.lock();
+            let last = &metrics[metrics.len() - 1];
+            assert!(last.is_complete(), "{last:?}");
+            assert_eq!(last.remaining(), 0);
+            if replay {
+                assert_eq!((last.delivered, last.unchanged), (0, 3));
+                assert!(last.first_delivery_milliseconds.is_none());
+            } else {
+                assert_eq!((last.delivered, last.unchanged), (3, 0));
+                let rows = harness.ops_store.delivery_rows.lock();
+                let row = &rows[&last.update_id]["2"];
+                assert_eq!(row.progress.attempts, 2);
+                assert!(row.accepted_at_utc > row.progress.first_attempt_at_utc);
+            }
+        }
+        Ok(())
+    }
 }

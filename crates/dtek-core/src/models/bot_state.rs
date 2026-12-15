@@ -147,10 +147,38 @@ impl<'de> Deserialize<'de> for SetupStep {
     }
 }
 
+/// Anonymous correlation key for a setup flow. No Telegram IDs or address data.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetupAttempt {
+    pub id: String,
+    pub started_ms: i64,
+    pub route: String,
+    pub edited: bool,
+    #[serde(skip)]
+    pub recorded: std::sync::Arc<std::sync::atomic::AtomicU8>,
+}
+
+impl SetupAttempt {
+    pub fn via(&mut self, session: &SetupSessionState) {
+        self.route = if session.assistant_funnel_id.is_some() {
+            "assistant"
+        } else if session.web_app_preferences.is_some() || session.setup_web_app_launch_consumed {
+            "web"
+        } else if session.group_only_setup || !session.setup_manual_group_key.trim().is_empty() {
+            "group"
+        } else {
+            "chat"
+        }
+        .into();
+    }
+}
+
 /// Interactive setup wizard session (`SetupSessionState`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct SetupSessionState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_attempt: Option<SetupAttempt>,
     pub user_id: i64,
     pub chat_id: i64,
     pub step: SetupStep,
@@ -197,6 +225,7 @@ pub struct SetupSessionState {
 impl Default for SetupSessionState {
     fn default() -> Self {
         Self {
+            setup_attempt: None,
             user_id: 0,
             chat_id: 0,
             step: SetupStep::AwaitRegion,
@@ -246,6 +275,8 @@ impl Default for SetupSessionState {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct ChannelSubscriptionState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_attempt: Option<SetupAttempt>,
     pub assistant_funnel_id: Option<String>,
     pub assistant_first_delivery_at_utc: Option<DateTime<Utc>>,
     pub subscription_id: String,
@@ -290,6 +321,7 @@ impl Default for ChannelSubscriptionState {
     fn default() -> Self {
         let now = Utc::now();
         Self {
+            setup_attempt: None,
             assistant_funnel_id: None,
             assistant_first_delivery_at_utc: None,
             subscription_id: String::new(),
@@ -333,6 +365,31 @@ impl Default for ChannelSubscriptionState {
 }
 
 impl ChannelSubscriptionState {
+    /// A manually selected queue can also override a real house's group.
+    /// Only subscriptions without a street and a house use the synthetic region label.
+    #[must_use]
+    pub fn is_group_only(&self) -> bool {
+        Self::is_group_only_location(
+            self.is_all_groups_subscription,
+            &self.street,
+            &self.house,
+            self.manual_group_key.as_deref(),
+        )
+    }
+
+    /// Also used when loading a partial subscription from a legacy settings database.
+    pub fn is_group_only_location(
+        all_groups: bool,
+        street: &str,
+        house: &str,
+        manual_group: Option<&str>,
+    ) -> bool {
+        !all_groups
+            && street.trim().is_empty()
+            && house.trim().is_empty()
+            && manual_group.is_some_and(|g| !g.trim().is_empty())
+    }
+
     /// Normalizes reminder minutes matching C#'s property setter (`15 | 30`, otherwise `0`).
     pub fn normalize_reminder_minutes(value: i32) -> i32 {
         match value {
@@ -346,6 +403,24 @@ impl ChannelSubscriptionState {
     }
 }
 
+/// One local, half-open quiet period. An end before the start crosses midnight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuietHoursRange {
+    #[serde(alias = "Start")]
+    pub start: i32,
+    #[serde(alias = "End")]
+    pub end: i32,
+}
+
+impl QuietHoursRange {
+    pub const MAX_RANGES: usize = 12;
+
+    #[must_use]
+    pub fn is_valid(self) -> bool {
+        (0..=23).contains(&self.start) && (0..=23).contains(&self.end) && self.start != self.end
+    }
+}
+
 /// Customizable post caption, image template, and quiet-hours settings (`PostAppearanceSettings`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
@@ -353,9 +428,26 @@ pub struct PostAppearanceSettings {
     pub image_template_id: String,
     pub custom_image_template_html: Option<String>,
     pub show_schedule_changes: bool,
+    /// Include the changed time ranges on the image, independently of the caption.
+    #[serde(alias = "showChangeIntervals")]
+    pub show_change_intervals: bool,
+    /// None respects the template. True frames cells, false underlines them.
+    #[serde(alias = "changeFrame")]
+    pub change_frame: Option<bool>,
+    pub emergency_sound_enabled: bool,
+    #[serde(alias = "emergencyDeleteMinutes")]
+    pub emergency_delete_minutes: u16,
+    #[serde(alias = "selectedGroupKeys")]
+    pub selected_group_keys: Vec<String>,
+    #[serde(alias = "quietHoursEnabled")]
     pub quiet_hours_enabled: bool,
+    #[serde(alias = "quietHoursStart")]
     pub quiet_hours_start: i32,
+    #[serde(alias = "quietHoursEnd")]
     pub quiet_hours_end: i32,
+    /// All periods, including the first. Older records have only the scalar pair.
+    #[serde(alias = "quietHoursRanges", skip_serializing_if = "Vec::is_empty")]
+    pub quiet_hours_ranges: Vec<QuietHoursRange>,
     pub show_date_line: bool,
     pub show_address_line: bool,
     pub show_group_line: bool,
@@ -382,15 +474,43 @@ pub struct PostAppearanceSettings {
     pub footer_text: Option<String>,
 }
 
+impl PostAppearanceSettings {
+    /// Iterate in user order, even while quiet mode is disabled.
+    pub fn quiet_ranges(&self) -> impl Iterator<Item = (i32, i32)> + '_ {
+        self.quiet_hours_ranges
+            .iter()
+            .map(|range| (range.start, range.end))
+            .chain(
+                self.quiet_hours_ranges
+                    .is_empty()
+                    .then_some((self.quiet_hours_start, self.quiet_hours_end)),
+            )
+    }
+
+    /// Keep readers that know only a single interval on the first configured period.
+    pub fn sync_quiet_hours_legacy(&mut self) {
+        if let Some(range) = self.quiet_hours_ranges.first() {
+            self.quiet_hours_start = range.start;
+            self.quiet_hours_end = range.end;
+        }
+    }
+}
+
 impl Default for PostAppearanceSettings {
     fn default() -> Self {
         Self {
             image_template_id: "standard".to_string(),
             custom_image_template_html: None,
             show_schedule_changes: false,
+            show_change_intervals: false,
+            change_frame: None,
+            emergency_sound_enabled: true,
+            emergency_delete_minutes: 0,
+            selected_group_keys: Vec::new(),
             quiet_hours_enabled: false,
             quiet_hours_start: 22,
             quiet_hours_end: 7,
+            quiet_hours_ranges: Vec::new(),
             show_date_line: true,
             show_address_line: true,
             show_group_line: true,
@@ -497,6 +617,8 @@ pub struct SetupWebAppPreferences {
     pub dtek_outage_emergency_only: Option<bool>,
     pub reminder_minutes: i32,
     pub delete_old_message_on_schedule_update: bool,
+    pub show_address_line: Option<bool>,
+    pub custom_address_text: Option<String>,
     pub pending_private_setup_fingerprint: Option<String>,
 }
 
@@ -509,6 +631,8 @@ impl Default for SetupWebAppPreferences {
             dtek_outage_emergency_only: None,
             reminder_minutes: 0,
             delete_old_message_on_schedule_update: false,
+            show_address_line: None,
+            custom_address_text: None,
             pending_private_setup_fingerprint: None,
         }
     }
@@ -608,6 +732,10 @@ pub struct DtekAddressLookupResult {
 }
 
 impl DtekAddressLookupResult {
+    /// Also identifies a legacy source-error marker persisted by older workers.
+    pub const PENDING_ADDRESS_DETAILS: &'static str =
+        "Додаткові дані цієї адреси ще перевіряються.";
+
     pub fn is_deferred(&self) -> bool {
         matches!(
             self.disposition,

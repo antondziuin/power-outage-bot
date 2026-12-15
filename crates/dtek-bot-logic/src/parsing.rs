@@ -13,9 +13,18 @@ use sha2::{Digest, Sha256};
 
 // ── Main menu button labels ──────────────────────────────────────────────────
 
+pub const MAIN_MENU_SCHEDULE_BUTTON: &str = "📅 Мій графік";
+pub const MAIN_MENU_SCHEDULES_BUTTON: &str = "📅 Мої графіки";
+pub const MAIN_MENU_ISSUES_BUTTON: &str = "⚠️ Потребують уваги";
+pub const MAIN_MENU_NEW_BUTTON: &str = "➕ Додати графік";
+pub const MAIN_MENU_MORE_BUTTON: &str = "☰ Ще";
+pub const MAIN_MENU_SAVED_BUTTON: &str = "📍 Збережені адреси";
+pub const MANAGE_CONFIGURE_BUTTON: &str = "⚙️ Налаштувати";
+// Old reply keyboards remain on Telegram clients until the next menu is sent.
 pub const MAIN_MENU_MANAGE_BUTTON: &str = "📋 Мої адреси";
 pub const MAIN_MENU_CHANNELS_BUTTON: &str = "📣 Канали/групи";
 pub const MAIN_MENU_ADD_BUTTON: &str = "➕ Додати адресу";
+pub const MAIN_MENU_GROUP_BUTTON: &str = "🔢 Знаю свою групу";
 pub const MAIN_MENU_ASSISTANT_BUTTON: &str = "🤖 GPT-помічник";
 pub const MAIN_MENU_STATUS_BUTTON: &str = "📊 Статус";
 pub const MAIN_MENU_CABINET_BUTTON: &str = "🔑 API та MQTT";
@@ -35,8 +44,12 @@ pub const MANAGE_SHOW_TOMORROW_BUTTON: &str = "📆 Розклад на завт
 pub const MANAGE_SEND_TO_CHANNEL_BUTTON: &str = "📣 Відправити в канал/групу";
 
 pub const SUPPORTED_INTENT_ROUTING_COMMANDS: &[&str] = &[
+    "/schedule",
+    "/add",
     "/setup",
+    "/group",
     "/manage",
+    "/settings",
     "/status",
     "/sync",
     "/help",
@@ -188,9 +201,17 @@ pub fn try_resolve_input_command(input: &str) -> Option<(String, String)> {
 
     let cmd = if eq(MAIN_MENU_ADD_BUTTON) {
         "/setup"
-    } else if eq(MAIN_MENU_SETTINGS_BUTTON) {
+    } else if eq(MAIN_MENU_NEW_BUTTON) {
+        "/add"
+    } else if eq(MAIN_MENU_GROUP_BUTTON) {
+        "/group"
+    } else if eq(MAIN_MENU_SCHEDULE_BUTTON) || eq(MAIN_MENU_SCHEDULES_BUTTON) {
+        "/schedule"
+    } else if eq(MAIN_MENU_ISSUES_BUTTON) {
+        "/issues"
+    } else if eq(MAIN_MENU_MORE_BUTTON) || eq(MAIN_MENU_SETTINGS_BUTTON) {
         "/settings"
-    } else if eq(MAIN_MENU_MANAGE_BUTTON) || eq("📋 Адреси") {
+    } else if eq(MAIN_MENU_MANAGE_BUTTON) || eq(MAIN_MENU_SAVED_BUTTON) || eq("📋 Адреси") {
         "/manage"
     } else if eq(MAIN_MENU_CHANNELS_BUTTON) || eq("📣 Мої канали/групи") {
         "/channels"
@@ -256,6 +277,7 @@ pub fn try_parse_manage_callback_data(data: Option<&str>) -> Option<(String, Str
         "rc" => "reminder_minutes",
         "de" => "dtek_emergency_only",
         "re" => "notify_restoration",
+        "es" => "emergency_sound",
         "do" => "delete_old_on_update",
         "x" => "delete_ok",
         "ga" => "group_auto",
@@ -267,6 +289,11 @@ pub fn try_parse_manage_callback_data(data: Option<&str>) -> Option<(String, Str
     };
     match expanded {
         "add"
+        | "new"
+        | "help"
+        | "move"
+        | "known_group"
+        | "emergency_sound"
         | "menu"
         | "settings"
         | "advanced"
@@ -276,6 +303,9 @@ pub fn try_parse_manage_callback_data(data: Option<&str>) -> Option<(String, Str
         | "service"
         | "toggle"
         | "sync"
+        | "schedules"
+        | "schedule"
+        | "issues"
         | "show_day"
         | "send_day"
         | "edit"
@@ -743,10 +773,11 @@ pub fn kind_token(value: Option<&str>, separator: char) -> String {
 /// Whole-hour quiet window check in Kyiv time (`end` is exclusive; supports overnight e.g. 22..7).
 #[must_use]
 pub fn is_within_quiet_hours(hour: u32, start: i32, end: i32) -> bool {
+    if hour >= 24 || !(dtek_core::models::QuietHoursRange { start, end }).is_valid() {
+        return false;
+    }
     let h = hour as i32;
-    if start == end {
-        false
-    } else if start < end {
+    if start < end {
         h >= start && h < end
     } else {
         h >= start || h < end
@@ -949,6 +980,9 @@ mod tests {
         assert!(!is_within_quiet_hours(12, 10, 10));
         assert!(is_within_quiet_hours(10, 10, 14));
         assert!(!is_within_quiet_hours(14, 10, 14));
+        assert!(!is_within_quiet_hours(12, -1, 14));
+        assert!(!is_within_quiet_hours(23, 22, 24));
+        assert!(!is_within_quiet_hours(24, 22, 7));
     }
 
     #[test]

@@ -12,14 +12,15 @@
     const DESIGN_FIELDS = [...Object.keys(COLOR_DEFAULTS), 'Font', 'Size', 'Radius', 'Heading', 'Footer',
         'BodySize', 'Weight', 'LineHeight', 'LetterSpacing', 'FontStyle', 'TextDecoration', 'Align', 'Gap', 'SlotHeight',
         'TableLayout', 'CellContent', 'HourLabels', 'HeaderPosition', 'Corner', 'GroupNames', 'GridColumns', 'HeaderSize',
-        'ChangeLine', 'ChangeWidth', 'ChangeFill', 'ChangeAdded', 'ChangeAddedOpacity', 'ChangeRemoved', 'ChangeRemovedOpacity',
+        'ChangeShape', 'ChangeLine', 'ChangeWidth', 'ChangeFill', 'ChangeAdded', 'ChangeAddedOpacity', 'ChangeRemoved', 'ChangeRemovedOpacity',
         'ChangeChanged', 'ChangeChangedOpacity'];
     // How the marks of a schedule change look. The fields set CSS variables that the bot's change rules read
     // (ScheduleHtmlRenderStyles and schedule-shared.css), so the editor, the preview and the bot draw the same marks.
     const CHANGE_FIELDS = {
-        ChangeLine: ['line-style', 'dashed', value => ['dashed', 'dotted', 'solid', 'none'].includes(value) ? value : null],
-        ChangeWidth: ['line-width', '2', value => /^[1-6]$/.test(value) ? value + 'px' : null],
-        ChangeFill: ['stripe', 'hatch', value => ({ hatch: '3px', solid: '8px', none: '0px' })[value] || null],
+        ChangeShape: ['frame', 'line', value => value === 'frame' ? '1' : value === 'line' ? '0' : null],
+        ChangeLine: ['line-style', 'solid', value => ['dashed', 'dotted', 'solid', 'none'].includes(value) ? value : null],
+        ChangeWidth: ['line-width', '3', value => /^[1-6]$/.test(value) ? value + 'px' : null],
+        ChangeFill: ['stripe', 'none', value => ({ hatch: '3px', solid: '8px', none: '0px' })[value] || null],
         ChangeAdded: ['added', '#f97316', value => /^#[a-f0-9]{6}$/i.test(value) ? value : null],
         ChangeRemoved: ['removed', '#16a34a', value => /^#[a-f0-9]{6}$/i.test(value) ? value : null],
         ChangeChanged: ['changed', '#7c3aed', value => /^#[a-f0-9]{6}$/i.test(value) ? value : null],
@@ -32,6 +33,7 @@
         const [variable, fallback] = CHANGE_FIELDS[name];
         const raw = [...html.matchAll(new RegExp('--schedule-change-' + variable + '\\s*:\\s*([^;}!]+)', 'gi'))].at(-1)?.[1].trim();
         if (!raw) return fallback;
+        if (name === 'ChangeShape') return raw === '1' ? 'frame' : 'line';
         if (name === 'ChangeFill') return ({ '3px': 'hatch', '8px': 'solid', '0px': 'none', '0': 'none' })[raw] || fallback;
         if (name === 'ChangeWidth' || name.endsWith('Opacity')) {
             const value = raw.replace(/(?:px|%)$/i, '');
@@ -312,9 +314,9 @@
         const $ = id => document.getElementById(id);
         const state = { apiBase: '/api', scope: 'address', scopeLocked: false, sourceScope: 'address', catalog: new Map(), defaultCss: '', source: '', baseline: '', presetId: '', revision: 0,
             catalogRevision: 0, downloadRevision: 0, valid: false, importPending: false, savedDraft: null, native: null, timer: null,
-            past: [], future: [], historyGroup: null, historyAt: 0, assistantToken: '', grant: '', previewMeta: null, regionGroups: null, applying: false, botSource: null };
+            hasDocument: false, acceptedVersion: 0, past: [], future: [], historyGroup: null, historyAt: 0, assistantToken: '', grant: '', previewMeta: null, regionGroups: null, applying: false, botSource: null };
         let assistant = null, gptAssistant = null, canvasEditor = null, properties = null, codeEditor = null, revealed = null, elementsNavigator = null;
-        let inspectorView = 'properties', inspectorOpen = false, selectingFromList = false;
+        let inspectorView = 'elements', inspectorOpen = false, selectingFromList = false;
         // The same message appears next to the code, where the eyes are while typing HTML.
         const status = (message, error = false) => {
             for (const id of ['editorStatus', 'codeStatus']) { $(id).textContent = message; $(id).className = 'editor-status' + (error ? ' error' : ''); }
@@ -325,7 +327,7 @@
             catch { return null; } // Invalid/empty code is still an undoable document state.
         }
         const capture = (canvasState = captureCanvasState()) => ({ source: state.source, scope: state.sourceScope,
-            baseline: state.baseline, presetId: state.presetId, native: state.native, canvasState });
+            baseline: state.baseline, acceptedVersion: state.acceptedVersion, presetId: state.presetId, native: state.native, canvasState });
         function syncHistory() {
             $('undoEdit').disabled = !state.past.length || state.importPending;
             $('redoEdit').disabled = !state.future.length || state.importPending;
@@ -354,13 +356,38 @@
             (redo ? state.past : state.future).push(capture());
             const entry = from.pop();
             state.historyGroup = null;
-            state.baseline = entry.baseline;
+            // Undo can cross an acknowledged save. It changes the document, never
+            // the bot's last accepted reset point.
+            state.baseline = entry.acceptedVersion === state.acceptedVersion ? entry.baseline : state.botSource ?? entry.baseline;
             setSource(entry.source, { presetId: entry.presetId, native: entry.native, recordHistory: false,
                 restoreCanvasState: entry.canvasState, newLineage: !entry.canvasState });
+            if (state.catalog.has(entry.presetId)) $('preset').value = entry.presetId;
+            if (!state.valid && $('codePanel').hidden) setTab(true);
         }
-        const readLocalDraft = () => {
+        let draftKey = DRAFT_KEY, pending = null, draftFailed = false;
+        // The grant is a bearer credential. Only a one-way fingerprint may enter local storage.
+        async function selectBoundStorage(grant) {
+            draftKey = null;
             try {
-                const draft = JSON.parse(global.localStorage?.getItem(DRAFT_KEY) || 'null');
+                const digest = await global.crypto.subtle.digest('SHA-256', new TextEncoder().encode(grant));
+                draftKey = DRAFT_KEY + ':bot:' + Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
+                const saved = JSON.parse(global.sessionStorage?.getItem(draftKey + ':pending') || 'null');
+                if (saved && typeof saved.id === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(saved.id) && typeof saved.sent === 'string'
+                    && bytes(saved.sent) <= MAX_BYTES) pending = saved;
+            } catch { /* Without Web Crypto or storage, keep changes in this page only. */ }
+        }
+        function setPending(value) {
+            pending = value;
+            if (!draftKey || draftKey === DRAFT_KEY) return;
+            try {
+                if (pending) global.sessionStorage?.setItem(draftKey + ':pending', JSON.stringify(pending));
+                else global.sessionStorage?.removeItem(draftKey + ':pending');
+            } catch { /* The in-memory status check still works. */ }
+        }
+        const readLocalDraft = (key = draftKey) => {
+            if (!key) return null;
+            try {
+                const draft = JSON.parse(global.localStorage?.getItem(key) || 'null');
                 return draft?.version === 1 && typeof draft.html === 'string' && bytes(draft.html) <= MAX_BYTES
                     && typeof draft.baseline === 'string' && bytes(draft.baseline) <= MAX_BYTES
                     && ['address', 'region'].includes(draft.scope) ? draft : null;
@@ -368,14 +395,23 @@
         };
         const persist = () => {
             try {
-                if (bytes(state.source) > MAX_BYTES) throw new Error();
-                global.localStorage.setItem(DRAFT_KEY, JSON.stringify({ version: 1, html: state.source, baseline: state.baseline, scope: state.scope, presetId: state.presetId }));
+                if (!draftKey || bytes(state.source) > MAX_BYTES) throw new Error();
+                const previous = draftKey === DRAFT_KEY && readLocalDraft();
+                if (previous && previous.scope !== state.scope)
+                    global.localStorage.setItem(DRAFT_KEY + ':' + previous.scope, JSON.stringify(previous));
+                global.localStorage.setItem(draftKey, JSON.stringify({ version: 1, html: state.source, baseline: state.baseline, scope: state.scope, presetId: state.presetId }));
+                draftFailed = false;
                 // Only a local copy: saving into the bot is the separate button beside this note.
                 $('draftStatus').textContent = 'Чернетка в браузері ✓';
-            } catch { $('draftStatus').textContent = 'Автозбереження в браузері недоступне.'; }
+            } catch { draftFailed = true; $('draftStatus').textContent = 'Чернетку не збережено. Збережіть HTML перед виходом.'; }
         };
 
+        const invalidNumbers = new Map();
+        function clearNumberError(input) {
+            if (invalidNumbers.delete(input)) input.removeAttribute?.('aria-invalid');
+        }
         function syncFields() {
+            for (const input of invalidNumbers.keys()) clearNumberError(input);
             for (const [name, value] of Object.entries(COLOR_DEFAULTS)) $('design' + name).value = value;
             $('designFont').value = 'system'; $('designSize').value = '15'; $('designRadius').value = '8';
             $('designBodySize').value = '16'; $('designWeight').value = '400'; $('designLineHeight').value = '1.4';
@@ -427,7 +463,7 @@
             $('tableHint').hidden = table || grid;
             for (const name of Object.keys(CHANGE_FIELDS)) $('design' + name).value = changeFieldValue(html, name);
             const radial = layoutOf(html) === 'radial';
-            for (const name of ['ChangeFill', 'ChangeAddedOpacity', 'ChangeRemovedOpacity', 'ChangeChangedOpacity'])
+            for (const name of ['ChangeShape', 'ChangeFill', 'ChangeAddedOpacity', 'ChangeRemovedOpacity', 'ChangeChangedOpacity'])
                 $('design' + name).disabled = radial;
             $('radialChangeHint').hidden = !radial;
             $('designBorder').disabled = $('designRadius').disabled = $('designGap').disabled = $('designSlotHeight').disabled = radial;
@@ -447,6 +483,60 @@
                 : state.regionGroups || undefined;
             return { ...base, isAllGroupsSubscription: scope === 'region', groupKeys };
         }
+        let previewExpanded = false, returnControl = null, previousScroll = 0, previousZoom = 'fit';
+        const syncZoomButton = () => {
+            const actual = $('previewZoom').value === '1';
+            const button = $('toggleActualSize');
+            button.setAttribute('aria-pressed', String(actual));
+            button.textContent = actual ? 'Умістити' : '100 %';
+            button.title = actual ? 'За шириною екрана' : 'Справжній розмір';
+            button.setAttribute('aria-label', actual ? 'Умістити за шириною' : '100 % — справжній розмір');
+        };
+        function expandPreview(expand) {
+            if (expand === previewExpanded) return;
+            if (expand) {
+                previousScroll = global.scrollY || 0;
+                previousZoom = $('previewZoom').value;
+                returnControl = document.activeElement;
+                canvasEditor?.clear();
+            }
+            previewExpanded = expand;
+            if (expand && phoneInspector()) $('previewZoom').value = '1';
+            else if (!expand) $('previewZoom').value = previousZoom;
+            syncZoomButton();
+            closeInspector();
+            $('previewOptions').open = false;
+            const control = $('expandPreview');
+            control.title = expand ? 'Згорнути приклад' : 'Розгорнути приклад';
+            control.setAttribute('aria-label', control.title);
+            control.setAttribute('aria-pressed', String(expand));
+            document.body.classList?.toggle('preview-expanded', expand);
+            $('previewCanvas').inert = expand;
+            if (state.source) render();
+            $('previewViewport').scrollTo?.(0, 0);
+            global.scrollTo?.(0, expand ? 0 : previousScroll);
+            const target = !expand && returnControl?.isConnected ? returnControl : control;
+            target.focus?.({ preventScroll: true });
+        }
+        function startViewControls() {
+            const preview = $('previewOptions');
+            const review = $('reviewDesign');
+            if (typeof global.IntersectionObserver === 'function') {
+                new global.IntersectionObserver(([entry]) => {
+                    if (!previewExpanded) review.hidden = entry.isIntersecting || entry.boundingClientRect.bottom > 0;
+                }, { rootMargin: '-60px 0px 0px' }).observe($('previewViewport'));
+            }
+            review.addEventListener('click', () => expandPreview(true));
+            $('toggleActualSize').addEventListener('click', () => {
+                const zoom = $('previewZoom');
+                zoom.value = zoom.value === '1' ? 'fit' : '1';
+                zoom.dispatchEvent(new Event('change'));
+            });
+            $('expandPreview').addEventListener('click', () => expandPreview(!previewExpanded));
+            for (const event of ['click', 'focusin']) document.addEventListener(event, e => {
+                if (preview.open && !preview.contains?.(e.target)) preview.open = false;
+            });
+        }
         function syncPreviewGroups() {
             $('previewGroups').disabled = state.scope !== 'region';
             // One address has no groups to count; the control only takes room there.
@@ -454,22 +544,56 @@
             $('previewGroupsAuto').textContent = state.regionGroups ? 'Як у регіоні (' + state.regionGroups.length + ')' : 'Типово (12)';
         }
 
-        // Everything that writes the HTML out of the page waits for a valid, fully read template.
+        let syncPalettes = null;
+        function initPalettes() {
+            syncPalettes = global.ScheduleTemplateWizard?.mountPalettes?.({
+                document, root: $('editorPalettes'), read: key => $('design' + key).value,
+                apply: palette => {
+                    if (!state.valid || state.importPending) return;
+                    designBatch(palette);
+                    const box = $('previewViewport').getBoundingClientRect?.();
+                    if (phoneInspector() && box && box.bottom < 90) $('previewTitle').scrollIntoView?.({ block: 'start' });
+                }
+            });
+            syncPalettes?.(!state.valid || state.importPending);
+        }
+
         function syncFileActions(disabled = !state.valid || state.importPending) {
+            syncPalettes?.(disabled);
             for (const id of ['downloadHtml', 'copyHtml', 'saveFile']) $(id).disabled = disabled;
+        }
+
+        // The phone wizard covers the canvas. Show a second, inert, sandboxed thumbnail
+        // using the same validated source, demo data and CSS instead of a static illustration.
+        function renderGuide() {
+            const container = $('guidePreview');
+            container.hidden = !narrow() || $('helperDrawer').hidden || $('editorGuide').hidden || !state.valid;
+            if (container.hidden || !container.clientWidth) return;
+            const html = core.preview(core.normalize(state.source), {
+                subscriptionMeta: previewMeta(), defaultCss: state.defaultCss,
+                sampleSplits: $('previewSplits').checked, sampleChanges: $('previewChanges').checked,
+                showChangeIntervals: $('previewChangeIntervals')?.checked === true
+            });
+            const h = state.measuredHeight || 1050;
+            const zoom = Math.min(container.clientWidth / 1120, Math.max(115, global.innerHeight * .24) / h);
+            const frame = core.updatePreview($('guideFrame'), html, { width:1120, height:Math.max(h, state.previewHeight || 1050),
+                scale:zoom, availableWidth:container.clientWidth });
+            if (frame?.parentElement) frame.parentElement.style.height = Math.ceil(h * zoom) + 'px';
         }
 
         function render() {
             try {
                 const html = core.normalize(state.source);
                 const frame = $('templatePreview');
+                if ($('previewIntervalsOption')) $('previewIntervalsOption').hidden = !$('previewChanges').checked;
                 const rendered = core.preview(canvasEditor ? canvasEditor.prepare(html) : html, {
                     subscriptionMeta: previewMeta(), defaultCss: state.defaultCss,
-                    sampleSplits: $('previewSplits').checked === true, sampleChanges: $('previewChanges').checked === true });
+                    sampleSplits: $('previewSplits').checked === true, sampleChanges: $('previewChanges').checked === true,
+                    showChangeIntervals: $('previewChangeIntervals')?.checked === true });
                 const width = 1120;
                 const layout = layoutOf(html);
-                const height = state.scope === 'region' ? ({ radial: 2300, mosaic: 1950, agenda: 2100, timeline: 1500, standard: 1000 })[layout] || 1500
-                    : ({ radial: 1400, mosaic: 1100, agenda: 1250, timeline: 900 })[layout] || 1050;
+                const height = state.scope === 'region' ? ({ radial: 2300, mosaic: 1950, agenda: 2100, clean: 1960, timeline: 1500, standard: 1000 })[layout] || 1500
+                    : ({ radial: 1400, mosaic: 1100, agenda: 1250, clean: 460, timeline: 900 })[layout] || 1050;
                 const available = Math.max(1, ($('previewViewport').clientWidth || 600) - 2);
                 const sizing = { width, height, availableWidth: available, scale: $('previewZoom').value === '1' ? 1 : 'fit' };
                 // A short design leaves an empty page below it. Only the visible canvas is trimmed: the frame keeps
@@ -480,8 +604,8 @@
                     const canvas = current?.parentElement, used = state.canvasHeight;
                     if (!canvas?.style || !used || used >= height) return;
                     const zoom = sizing.scale === 'fit' ? Math.min(1, sizing.availableWidth / width) : Number(sizing.scale) || 1;
-                    // Screen pixels below the design: room for the bottom resize handle and the selection toolbar.
-                    canvas.style.height = Math.ceil(used * zoom) + 48 + 'px';
+                    // The floating toolbar fits inside the canvas. Only the resize handles need extra room.
+                    canvas.style.height = Math.ceil(used * zoom) + 6 + 'px';
                 };
                 trim(core.updatePreview(frame, rendered, { ...sizing, sameOrigin: Boolean(canvasEditor),
                     onReady: current => {
@@ -491,8 +615,10 @@
                             if (measured > height + 1) core.fitPreview(current, { ...sizing, height: Math.min(32768, measured + 8) });
                             // The size the bot crops to, framed by a dashed line on the canvas.
                             const box = (child.querySelector('[data-schedule-container]') || child.body)?.getBoundingClientRect?.();
-                            if ($('imageSize')) $('imageSize').textContent = box?.width ? 'Зображення: ' + Math.round(box.width) + ' × ' + Math.round(box.height) + ' px' : '';
+                            if ($('imageSize')) $('imageSize').textContent = box?.width ? Math.round(box.width) + ' × ' + Math.round(box.height) + ' px' : '';
                             const used = Math.ceil(Math.max(child.body?.getBoundingClientRect?.().bottom || 0, box?.bottom || 0) + 8);
+                            state.measuredHeight = Math.min(32768, used);
+                            state.previewHeight = height;
                             state.canvasHeight = measured <= height + 1 && used < height ? used : 0;
                             trim(current);
                         }
@@ -500,6 +626,7 @@
                         elementsNavigator?.render();
                         // The canvas may have just changed size under an open tour step.
                         queueTourPlacement();
+                        renderGuide();
                     } }));
                 state.valid = true;
                 status('');
@@ -520,7 +647,9 @@
             recordHistory = true, historyGroup = null, syncControls = true, canvasEdit = false,
             previousCanvasState, restoreCanvasState = null, newLineage = !canvasEdit } = {}) {
             if (!canvasEdit) { canvasEditor?.cancelGesture?.(); elementsNavigator?.cancelGesture(); }
-            if (recordHistory && state.source && html !== state.source) remember(historyGroup, previousCanvasState);
+            // A deliberately empty code editor is an undoable document too.
+            if (recordHistory && state.hasDocument && html !== state.source) remember(historyGroup, previousCanvasState);
+            state.hasDocument = true;
             if (!canvasEdit && !restoreCanvasState && (newLineage || !canvasEditor?.captureState)) {
                 resetCanvasLineage(); closeInspector();
             }
@@ -578,11 +707,12 @@
             if (code) { canvasEditor?.clear(); closeInspector(); }
             if (!code) { if (!render()) return; syncFields(); }
             $('codePanel').hidden = !code; $('designControls').hidden = code;
+            if (code && phoneInspector()) $('codeTab').scrollIntoView?.({ block: 'start' });
             // Code needs room: the source takes the wide column and the canvas refits beside it.
             $('editorWorkspace').classList.toggle('code-mode', code);
             codeEditor?.refresh();
             if (state.source) render();
-            for (const [id, selected] of [['codeTab', code], ['designTab', !code]]) { $(id).classList.toggle('active', selected); $(id).setAttribute('aria-selected', String(selected)); }
+            for (const [id, selected] of [['codeTab', code], ['designTab', !code]]) { $(id).classList.toggle('active', selected); $(id).setAttribute('aria-selected', String(selected)); $(id).tabIndex = selected ? 0 : -1; }
         }
 
         function sourceInput() {
@@ -600,7 +730,11 @@
         function resetField(name) {
             try {
                 const html = resetDesign(state.source, name);
-                if (html === state.source) { status('Це поле вже таке, як у шаблоні.'); return false; }
+                if (html === state.source) {
+                    if (invalidNumbers.has($('design' + name))) syncFields();
+                    status('Це поле вже таке, як у шаблоні.');
+                    return false;
+                }
                 setSource(html, { historyGroup: null, newLineage: false });
                 return state.valid;
             } catch (error) { status(error.message, true); return false; }
@@ -619,32 +753,42 @@
         }
 
         // A bound editor shows whether the bot still has an older design than the one on screen.
-        const unsaved = () => Boolean(state.grant) && state.botSource !== null && state.source !== state.botSource;
+        // The API strips outer whitespace. Preserve cursor positions in the text
+        // editor while comparing the same document that the server receives.
+        const unsaved = () => Boolean(state.grant) && state.botSource !== null && state.source.trim() !== state.botSource;
         // Nothing to save while the bot already has exactly this design.
-        const savedInBot = () => Boolean(state.grant) && state.botSource !== null && state.source === state.botSource;
+        const savedInBot = () => Boolean(state.grant) && state.botSource !== null && !unsaved();
         function syncApplyButton() {
             const button = $('applyToBot');
             if (!button) return;
             const same = savedInBot();
-            button.disabled = !state.grant || !state.valid || state.importPending || state.applying || same;
-            button.title = same ? 'У боті вже цей шаблон. Змініть щось, щоб зберегти' : 'Зберегти в бот (Ctrl+S / ⌘S)';
+            button.disabled = !state.grant || state.botSource === null || state.importPending || state.applying || (!pending && (!state.valid || same));
+            button.title = pending ? 'Перевірити попереднє збереження' : same ? 'У боті вже цей шаблон. Змініть щось, щоб зберегти' : 'Зберегти в бот (Ctrl+S / ⌘S)';
         }
         function syncUnsaved() {
             syncApplyButton();
             $('botDirty').hidden = !unsaved();
-            $('applyToBot').textContent = 'Зберегти' + (unsaved() ? ' •' : '');
+            $('applyToBot').textContent = pending ? 'Перевірити' : 'Зберегти' + (unsaved() ? ' •' : '');
         }
 
         function design(name, value) {
             try {
                 const html = alterDesign(state.source, name, value);
+                clearNumberError($('design' + name));
                 // Show the marks being styled: the change sample turns on with the first change setting.
                 if (Object.hasOwn(CHANGE_FIELDS, name) && !$('previewChanges').checked) $('previewChanges').checked = true;
                 if ($('design' + name).value !== value) $('design' + name).value = value;
                 // A new table arrangement changes which of the other table choices apply.
                 setSource(html, { historyGroup: 'design:' + name, syncControls: name === 'TableLayout', newLineage: false });
             }
-            catch (error) { status(error.message, true); }
+            catch (error) {
+                const input = $('design' + name);
+                if (input?.type === 'number') {
+                    invalidNumbers.set(input, error.message);
+                    input.setAttribute('aria-invalid', 'true');
+                }
+                status(error.message, true);
+            }
         }
 
         function designBatch(values, historyGroup = null) {
@@ -676,6 +820,7 @@
         async function importFile(file) {
             if (!file) return;
             const revision = ++state.revision; state.importPending = true;
+            syncApplyButton();
             syncHistory(); assistant?.refresh(); gptAssistant?.refresh();
             syncFileActions(true);
             status('Читаємо HTML-файл…');
@@ -689,7 +834,7 @@
                 if (revision !== state.revision) return;
                 status(error.message + ' Поточний шаблон збережено.', true);
             } finally {
-                if (revision === state.revision) { state.importPending = false; syncFileActions(); syncHistory(); assistant?.refresh(); gptAssistant?.refresh(); }
+                if (revision === state.revision) { state.importPending = false; syncFileActions(); syncApplyButton(); syncHistory(); assistant?.refresh(); gptAssistant?.refresh(); }
             }
         }
 
@@ -731,7 +876,7 @@
         }
 
         async function copy() {
-            if (!validateEditing()) return;
+            if (state.importPending || !validateEditing()) return;
             const html = render(); if (!html) return;
             try { await global.navigator.clipboard.writeText(html); status('HTML скопійовано.'); }
             catch { setTab(true); $('htmlSource').focus(); $('htmlSource').select(); status('HTML виділено. Скопіюйте його через меню браузера або Ctrl+C / ⌘C.'); }
@@ -745,23 +890,40 @@
             }
             const revision = ++state.revision;
             state.importPending = false;
-            if (!await catalog(scopeOf(draft.scope), { sourceRevision: revision }) || revision !== state.revision) return;
-            setSource(draft.html, { presetId: draft.presetId || '', persistDraft: false }); state.baseline = draft.baseline;
+            // Startup has just loaded this catalog. A manual restoration can
+            // refresh it, except for a bound subscription with a filtered catalog.
+            const manual = state.hasDocument;
+            if (manual && !state.grant && (!await catalog(scopeOf(draft.scope), { sourceRevision: revision }) || revision !== state.revision)) return;
+            setSource(draft.html, { presetId: draft.presetId || '', persistDraft: false });
+            state.baseline = state.botSource ?? draft.baseline;
+            if (state.catalog.has(state.presetId)) $('preset').value = state.presetId;
+            if (manual) persist();
             $('restoreBanner').hidden = true;
-            $('draftStatus').textContent = 'Чернетку відновлено.';
+            if (!draftFailed) $('draftStatus').textContent = 'Чернетку відновлено.';
             if (!state.valid) setTab(true);
         }
 
         function reset() {
-            setSource(state.baseline, { persistDraft: false, native: state.catalog.get(state.presetId)?.html === state.baseline ? state.catalog.get(state.presetId) : null });
-            try { global.localStorage?.removeItem(DRAFT_KEY); } catch {}
-            state.savedDraft = null; $('restoreBanner').hidden = true; $('draftStatus').textContent = 'Основу відновлено.';
+            // While a submission is in flight the old base is an intentional new
+            // edit. Without a draft a reload would resurrect the queued design.
+            const keepReset = state.applying || Boolean(pending);
+            setSource(state.baseline, { persistDraft: keepReset, native: state.catalog.get(state.presetId)?.html === state.baseline ? state.catalog.get(state.presetId) : null });
+            if (!keepReset) {
+                try {
+                    if (draftKey && readLocalDraft()?.scope === state.scope) global.localStorage?.removeItem(draftKey);
+                    if (draftKey === DRAFT_KEY) global.localStorage?.removeItem(DRAFT_KEY + ':' + state.scope);
+                    draftFailed = false;
+                } catch {}
+            }
+            state.savedDraft = null; $('restoreBanner').hidden = true;
+            if (!draftFailed) $('draftStatus').textContent = 'Основу відновлено.';
         }
 
         function startAssistant() {
             if (!global.ScheduleTemplateWizard) return;
             // The same time size range as the design panel (alterDesign), so a larger size set there stays valid here.
             assistant = global.ScheduleTemplateWizard.create({ document, prefix: 'editorGuide', fixedScope: true, sizeRange: [8, 120],
+                hasPreset: id => state.catalog.has(id),
                 getState: () => ({ scope: state.scope, presetId: state.presetId,
                     colors: Object.fromEntries(['Text', 'Panel', 'On', 'Off', 'Maybe'].map(name => [name, $('design' + name).value])),
                     size: Number($('designSize').value), heading: $('designHeading').value, footer: $('designFooter').value,
@@ -771,11 +933,12 @@
                     loadPreset(id); setTab(false);
                 },
                 onPalette: values => designBatch(values), onText: values => designBatch(values, 'wizard:text'), onFinish: save, onCopy: copy,
-                onFocus: () => { closeHelper(); setTab(false); $('designSize').focus(); $('designSize').scrollIntoView?.({ block: 'center' }); },
+                onFocus: () => { closeHelper(); setTab(false); $('fontFields').open = true; $('designSize').focus(); $('designSize').scrollIntoView?.({ block: 'center' }); },
                 finishLabel: state.grant ? 'Зберегти в бот' : 'Зберегти файл' });
         }
 
         function startGptAssistant() {
+            $('showGptAssistant').hidden = !global.TemplateGptAssistant || !state.assistantToken;
             if (!global.TemplateGptAssistant) return;
             gptAssistant = global.TemplateGptAssistant.create({ document, fetch: request, core, token: state.assistantToken,
                 apiBase: () => state.apiBase,
@@ -785,52 +948,34 @@
                 renderProposal: (frame, html, scope, viewport) => {
                     const rendered = core.preview(html, { subscriptionMeta: previewMeta(scope), defaultCss: state.defaultCss });
                     const layout = layoutOf(html);
-                    const height = scope === 'region' ? ({ radial: 2300, mosaic: 1950, agenda: 2100, timeline: 1500 })[layout] || 1500
-                        : ({ radial: 1400, mosaic: 1100, agenda: 1250, timeline: 900 })[layout] || 1050;
+                    const height = scope === 'region' ? ({ radial: 2300, mosaic: 1950, agenda: 2100, clean: 1960, timeline: 1500 })[layout] || 1500
+                        : ({ radial: 1400, mosaic: 1100, agenda: 1250, clean: 460, timeline: 900 })[layout] || 1050;
                     core.updatePreview(frame, rendered, { width: 1120, height, availableWidth: Math.max(1, viewport.clientWidth || 600) });
                 }
             });
             void gptAssistant?.start();
         }
 
-        const phoneInspector = () => global.matchMedia?.('(max-width:760px)')?.matches ?? (global.innerWidth || 1440) <= 760;
+        const phoneInspector = () => global.matchMedia?.('(max-width:1099px)')?.matches ?? (global.innerWidth || 1440) < 1100;
         function resetCanvasLineage() {
             if (canvasEditor?.resetLineage) canvasEditor.resetLineage(); else canvasEditor?.clear();
         }
         function syncInspectorLayout() {
-            const phone = phoneInspector(), panel = $('elementsPanel'), destination = $(phone ? 'elementsDrawerSlot' : 'elementsHome');
-            if (panel && destination && panel.parentElement !== destination) {
-                const focused = document.activeElement, restore = panel.contains?.(focused);
-                if (typeof destination.moveBefore === 'function' && panel.isConnected) destination.moveBefore(panel, null);
-                else destination.append?.(panel);
-                if (restore) focused?.focus?.({ preventScroll: true });
-            }
+            const phone = phoneInspector();
             $('templateInspector')?.classList?.toggle('is-open', phone && inspectorOpen);
             document.body.classList?.toggle('inspector-open', phone && inspectorOpen);
-            if ($('elementsDrawerSlot')) $('elementsDrawerSlot').hidden = !phone || inspectorView !== 'elements';
-            if ($('templateProperties')) $('templateProperties').hidden = phone && inspectorView !== 'properties';
-            for (const [id, tab] of [['elementsDrawerSlot', 'elementsPanelTab'], ['templateProperties', 'propertiesPanelTab']]) {
-                if (phone) { $(id)?.setAttribute?.('role', 'tabpanel'); $(id)?.setAttribute?.('aria-labelledby', tab); }
-                else { $(id)?.removeAttribute?.('role'); $(id)?.removeAttribute?.('aria-labelledby'); }
-            }
+            $('elementsDrawerSlot').hidden = inspectorView !== 'elements';
+            $('templateProperties').hidden = inspectorView !== 'properties';
             for (const [id, active] of [['elementsPanelTab', inspectorView === 'elements'], ['propertiesPanelTab', inspectorView === 'properties']]) {
                 $(id)?.setAttribute?.('aria-selected', String(active));
                 if ($(id)) $(id).tabIndex = active ? 0 : -1;
             }
-            $('showElements')?.setAttribute?.('aria-expanded', String(!phone || inspectorOpen && inspectorView === 'elements'));
+            $('showElements')?.setAttribute?.('aria-expanded', String((!phone || inspectorOpen) && inspectorView === 'elements'));
             const label = $('botBindingLabel');
             if (phone) {
                 label?.setAttribute?.('role', 'button'); label?.setAttribute?.('aria-expanded', String(Boolean($('botBinding')?.classList?.contains?.('is-expanded'))));
                 if (label) label.tabIndex = 0;
             } else for (const name of ['role', 'aria-expanded', 'tabindex']) label?.removeAttribute?.(name);
-            syncHeaderStick();
-        }
-        // On a phone the header scrolls away up to its last row (save, undo, redo), which stays pinned.
-        function syncHeaderStick() {
-            const header = document.querySelector?.('.app-header'), row = header?.querySelector?.('.editor-history');
-            if (!header?.style?.setProperty) return;
-            if (phoneInspector() && row) header.style.setProperty('--header-stick', -Math.max(0, row.offsetTop - 6) + 'px');
-            else header.style.removeProperty('--header-stick');
         }
         function toggleBindingLabel() {
             if (!phoneInspector()) return;
@@ -838,14 +983,24 @@
             $('botBindingLabel').setAttribute('aria-expanded', String(expanded));
         }
         function showInspector(view = 'properties') {
+            if (previewExpanded) return;
             inspectorView = view; inspectorOpen = true; syncInspectorLayout();
         }
         function closeInspector() {
-            inspectorOpen = false; syncInspectorLayout();
+            inspectorOpen = false; inspectorView = 'elements'; syncInspectorLayout();
         }
         function validateEditing() {
             if (canvasEditor?.isGestureActive?.() || elementsNavigator?.isGestureActive()) {
                 status('Завершіть або скасуйте перетягування перед збереженням.', true); return false;
+            }
+            if (!$('helperDrawer').hidden && !$('editorGuide').hidden && assistant?.validate?.() === false) return false;
+            if (!$('designControls').hidden && invalidNumbers.size) {
+                const [input, message] = invalidNumbers.entries().next().value;
+                const section = input.closest?.('details');
+                if (section) section.open = true;
+                status(message, true);
+                input.focus();
+                return false;
             }
             if (properties?.validate?.({ focus: false }) === false) {
                 showInspector('properties'); properties.validate(); return false;
@@ -891,8 +1046,9 @@
             syncInspectorLayout();
             $('showElements')?.addEventListener('click', () => {
                 if (!$('codePanel').hidden) setTab(false);
+                if (!$('codePanel').hidden) { $('htmlSource').focus(); return; }
                 showInspector('elements');
-                if (!phoneInspector()) $('elementsPanel')?.scrollIntoView?.({ block: 'nearest' });
+                $('elementsPanelTab')?.focus?.({ preventScroll: true });
             });
             $('selectCanvasParent')?.addEventListener('click', () => {
                 selectingFromList = true;
@@ -914,76 +1070,120 @@
             $('botStatus').className = 'bot-status' + (error ? ' error' : '');
         };
         const grantHeaders = extra => ({ ...extra, 'X-Template-Editor-Grant': state.grant });
+        const requestTimeout = () => global.AbortSignal?.timeout?.(20000);
 
         // A link from the bot binds the editor to one subscription: it opens with the design the bot uses
         // now (custom HTML included), and "Save to bot" sends the result back.
+        const expiredLink = 'Посилання недійсне. Відкрийте редактор із бота ще раз.';
+        function detachBot() {
+            setPending(null);
+            state.grant = '';
+            try { global.sessionStorage?.removeItem(GRANT_KEY); } catch {}
+            $('botBinding').hidden = true;
+            $('applyToBot').hidden = true;
+            if ($('saveOptions')) $('saveOptions').hidden = true;
+            $('saveFile').hidden = false;
+            $('errorState').hidden = false;
+            $('errorState').textContent = expiredLink + ' Можна зберегти HTML-файл.';
+        }
         async function loadBoundSubscription() {
             // Ask for a GPT session only when this tab has none, so reloads do not pile up sessions.
             const response = await request(state.apiBase + '/template-editor/subscription' + (state.assistantToken ? '' : '?assistant=1'),
-                { headers: grantHeaders(), cache: 'no-store', credentials: 'omit' });
+                { headers: grantHeaders(), cache: 'no-store', credentials: 'omit', signal: requestTimeout() });
             const data = await response.json().catch(() => ({}));
-            if (!response.ok || typeof data.html !== 'string') {
-                state.grant = '';
-                try { global.sessionStorage?.removeItem(GRANT_KEY); } catch {}
-                throw new Error(data.error || 'Не вдалося завантажити шаблон із бота. Відкрийте редактор із бота ще раз.');
-            }
+            if ([401, 403, 404].includes(response.status)) { detachBot(); return null; }
+            if (!response.ok || typeof data.html !== 'string' || !['address', 'region'].includes(data.scope))
+                throw new Error('Не вдалося завантажити шаблон із бота.');
             if (!state.assistantToken && CAPABILITY.test(data.assistantToken || '')) {
                 state.assistantToken = data.assistantToken;
                 try { global.sessionStorage?.setItem(ASSISTANT_TOKEN_KEY, state.assistantToken); } catch {}
             }
             const meta = data.subscription || {};
             state.previewMeta = { isAllGroupsSubscription: data.scope === 'region', groupKey: meta.groupKey || 'GPV1.1',
-                groupLabel: meta.groupLabel || '', addressLabel: meta.addressLabel || 'Приклад адреси' };
+                groupLabel: meta.groupLabel || '', addressLabel: typeof meta.addressLabel === 'string' ? meta.addressLabel : '' };
             const groups = data.scope === 'region' && Array.isArray(meta.groupKeys)
                 ? meta.groupKeys.filter(key => typeof key === 'string' && /^GPV\d{1,4}\.\d{1,4}$/.test(key)).slice(0, 240) : [];
             state.regionGroups = groups.length ? groups : null;
-            $('botBindingLabel').textContent = 'Підключено до бота: ' + [meta.addressLabel, meta.destinationLabel].filter(Boolean).join(' · ')
-                + '. Відкрито шаблон, який зараз використовує бот.'
-                + (data.scope !== 'region' ? '' : state.regionGroups
-                    ? ' У прикладі ' + state.regionGroups.length + ' груп — стільки, скільки в цьому регіоні.'
-                    : ' Кількість груп регіону зараз дізнатися не вдалося: у прикладі їх 12. Оберіть свою в полі «Груп» над прикладом.')
+            $('botBindingLabel').textContent = [meta.addressLabel || meta.groupLabel || meta.groupKey, meta.destinationLabel].filter(Boolean).join(' · ') || 'Шаблон у боті';
+            $('botBindingLabel').textContent += (data.scope !== 'region' ? '' : state.regionGroups
+                    ? ' · У прикладі ' + state.regionGroups.length + ' груп'
+                    : ' · Кількість груп дізнатися не вдалося. У прикладі 12.')
                 + (Array.isArray(data.unsuitableImageTemplates) && data.unsuitableImageTemplates.length
-                    ? ' Готові дизайни з групами в колонках приховано: стільки груп у них не вміщається.' : '');
+                    ? ' Завузькі шаблони приховано.' : '');
             $('botBinding').hidden = false; $('applyToBot').hidden = false;
             if ($('saveOptions')) $('saveOptions').hidden = false;
             return data;
         }
 
         async function applyToBot() {
-            if (!state.grant || state.applying) return false;
-            if (!validateEditing()) return false;
-            if (savedInBot()) { botStatus('Змін немає: у боті вже цей шаблон.'); return false; }
-            if (!render()) return false;
-            const html = core.normalize(state.source), sent = state.source;
+            if (!state.grant || state.botSource === null || state.applying || state.importPending) return false;
+            if (!pending) {
+                if (!validateEditing()) return false;
+                if (savedInBot()) { botStatus('Змін немає: у боті вже цей шаблон.'); return false; }
+                if (!render()) return false;
+            }
             state.applying = true; $('applyToBot').disabled = true;
-            botStatus('Зберігаю шаблон у боті…');
+            const recheck = Boolean(pending);
             try {
-                const response = await request(state.apiBase + '/template-editor/apply', { method: 'POST', cache: 'no-store', credentials: 'omit',
-                    headers: grantHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify({ html, presetId: state.presetId || '', delivery: delivery() }) });
-                const queued = await response.json().catch(() => ({}));
-                if (!response.ok || typeof queued.submissionId !== 'string') throw new Error(queued.error || 'Не вдалося передати шаблон боту. Спробуйте ще раз.');
-                botStatus('Шаблон передано боту, чекаю підтвердження…');
+                if (!pending) {
+                    botStatus('Зберігаю в боті…');
+                    const sent = core.normalize(state.source);
+                    // A new keystroke while awaiting the server belongs after this
+                    // checkpoint, even inside the 750 ms typing coalescing window.
+                    state.historyGroup = null;
+                    const response = await request(state.apiBase + '/template-editor/apply', { method: 'POST', cache: 'no-store', credentials: 'omit',
+                        headers: grantHeaders({ 'Content-Type': 'application/json' }), signal: requestTimeout(),
+                        body: JSON.stringify({ html: sent, presetId: state.presetId || '', delivery: delivery() }) });
+                    const queued = await response.json().catch(() => ({}));
+                    if ([401, 403, 404].includes(response.status)) { detachBot(); return false; }
+                    if (!response.ok || typeof queued.submissionId !== 'string' || !queued.submissionId) {
+                        botStatus(queued.error || 'Не вдалося передати шаблон у бот.', true);
+                        return false;
+                    }
+                    setPending({ id: queued.submissionId, sent });
+                }
+                botStatus('Чекаю підтвердження бота…');
                 for (let attempt = 0; attempt < 40; attempt++) {
-                    await new Promise(resolve => global.setTimeout(resolve, 1500));
-                    const check = await request(state.apiBase + '/template-editor/apply/' + encodeURIComponent(queued.submissionId),
-                        { headers: grantHeaders(), cache: 'no-store', credentials: 'omit' });
+                    if (!recheck || attempt) await new Promise(resolve => setTimeout(resolve, 1500));
+                    const check = await request(state.apiBase + '/template-editor/apply/' + encodeURIComponent(pending.id),
+                        { headers: grantHeaders(), cache: 'no-store', credentials: 'omit', signal: requestTimeout() });
                     const result = await check.json().catch(() => ({}));
-                    if (!check.ok) throw new Error(result.error || 'Не вдалося перевірити збереження.');
+                    if ([401, 403].includes(check.status)) { detachBot(); return false; }
+                    if (check.status === 404) {
+                        setPending(null);
+                        botStatus('Запит уже недоступний. Перевірте шаблон у боті.', true);
+                        return false;
+                    }
+                    if (!check.ok) break;
                     if (result.status === 'completed') {
-                        // Reset now returns to the design the bot uses.
-                        state.baseline = html;
-                        state.botSource = sent; syncUnsaved();
-                        botStatus(result.message || 'Шаблон збережено в боті.');
+                        state.botSource = core.normalize(pending.sent);
+                        state.acceptedVersion++;
+                        setPending(null);
+                        try { global.sessionStorage?.removeItem(TOKEN_KEY); } catch {}
+                        state.baseline = state.botSource;
+                        if (!unsaved()) {
+                            draftFailed = false;
+                            if (readLocalDraft()?.html.trim() === state.botSource) {
+                                try { global.localStorage?.removeItem(draftKey); } catch {}
+                            }
+                            $('draftStatus').textContent = 'Збережено в боті.';
+                        }
+                        botStatus(unsaved() ? 'Збережено попередню версію. Є нові зміни.' : result.message || 'Збережено в боті.');
                         return true;
                     }
-                    if (result.status === 'rejected') throw new Error(result.message || 'Бот не прийняв шаблон.');
+                    if (result.status === 'rejected') {
+                        setPending(null);
+                        botStatus(result.message || 'Бот не прийняв шаблон.', true);
+                        return false;
+                    }
+                    if (result.status !== 'pending') break;
                 }
-                botStatus('Бот ще обробляє шаблон. Результат надійде в чат із ботом.');
+                botStatus('Ще немає підтвердження. Натисніть «Перевірити».');
                 return false;
-            } catch (error) {
-                botStatus(error.message || 'Не вдалося зберегти шаблон у боті.', true);
+            } catch {
+                botStatus(pending ? 'Зв’язок перервано. Натисніть «Перевірити».' : 'Не отримано відповіді. Перевірте шаблон у боті.', true);
                 return false;
-            } finally { state.applying = false; syncApplyButton(); }
+            } finally { state.applying = false; syncUnsaved(); }
         }
 
         // One "Save" for both ways of opening the editor: a link from the bot saves into the bot,
@@ -1098,6 +1298,7 @@
                 } catch {}
             }
             syncHelperButtons(true);
+            renderGuide();
             $('closeHelper').focus?.();
         }
         // A modal dialog returns focus by itself; the non-modal one returns it to the button that opened it.
@@ -1105,6 +1306,7 @@
             const drawer = $('helperDrawer');
             if (drawer.hidden) return;
             drawer.hidden = true;
+            $('guidePreview').hidden = true;
             syncHelperButtons(false);
             if (returnFocus) helperOpener?.focus?.();
             helperOpener = null;
@@ -1117,23 +1319,22 @@
             helperClosed(returnFocus);
         }
 
-        // A first visit gets a short tour of the four zones; "How it works?" replays it. The card is a
-        // non-modal popover: it never takes focus on page load, only when the user starts the tour.
+        // Help is opt-in, so the first visit starts with the editable schedule.
         let tourStep = -1, tourTarget = null;
         const tourSteps = () => [
-            { target: 'previewCanvas', title: 'Тут ваш графік',
-                text: 'Посередині — приклад картинки, яку надсилатиме бот. Усе, що ви змінюєте, одразу видно на ньому.' },
-            { target: 'previewCanvas', title: 'Змінюйте прямо на прикладі',
-                text: 'Натисніть напис чи блок на прикладі — праворуч з’являться його властивості: текст, колір, розмір. Квадратики по краях змінюють розмір, Delete видаляє вибране.' },
-            { target: 'editorPanel', title: 'Кольори й шрифти — на панелі «Шаблон»',
-                text: 'Тут готові дизайни, кольори станів, шрифт і вигляд таблиці для всього шаблону. Помилилися — «Скасувати» або Ctrl+Z.' },
-            { target: 'editorTools', title: 'Не знаєте, з чого почати?',
-                text: '«Майстер» за 4 кроки підбере основу, палітру й підписи. «GPT» змінить дизайн за описом звичайними словами. У «Ще» — відкрити чи скачати HTML-файл.' },
+            { target: 'previewCanvas', title: 'Приклад графіка',
+                text: 'У допис потрапить частина всередині пунктиру. Час на прикладі умовний.' },
+            { target: 'previewCanvas', title: 'Змінюйте прямо на графіку',
+                text: 'Натисніть напис чи клітинку, щоб змінити текст, розмір або колір.' },
+            { target: 'editorPanel', title: 'Дизайн',
+                text: 'Виберіть шаблон і палітру. Стрілки вгорі скасовують і повертають зміни.' },
+            { target: 'editorTools', title: 'Майстер',
+                text: 'За чотири кроки виберіть основу, кольори й текст, а потім перевірте вигляд.' },
             state.grant
-                ? { target: 'applyToBot', title: 'Збережіть у бот',
-                    text: 'Натисніть «Зберегти» (або Ctrl+S). Шаблон застосується до цього підключення, а зображення в останніх постах оновляться самі; це можна вимкнути за стрілкою біля кнопки. Крапка • на кнопці означає, що в боті ще старий дизайн.' }
-                : { target: 'saveFile', title: 'Як застосувати в боті',
-                    text: 'Найпростіше — відкрити редактор кнопкою з бота: тоді тут буде «Зберегти в бот». Зараз натисніть «Зберегти файл», а в боті оберіть «Вигляд» → «Шаблон зображення» → «Власний шаблон із файлу».' }
+                ? { target: 'applyToBot', title: 'Збереження в боті',
+                    text: '«Зберегти» змінить дизайн цього підключення. Стрілка поруч дозволяє вимкнути оновлення поточних дописів.' }
+                : { target: 'saveFile', title: 'Збереження файлу',
+                    text: 'Натисніть «Зберегти файл». У боті відкрийте «Вигляд» → «Шаблон зображення» та завантажте файл.' }
         ];
         // The spotlight is its own top-layer element: a ring around the zone that no neighbour can paint
         // over, with the rest of the page dimmed. It ignores the pointer, so the page stays usable.
@@ -1207,10 +1408,9 @@
                 panel.hidden = true;
             }
             // Focus moves to the control the last step was about, or back to the button that replays the tour.
-            if (returnFocus) (target?.tagName === 'BUTTON' && !target.hidden && !target.disabled ? target : $('startTour')).focus?.();
+            if (returnFocus) (target?.tagName === 'BUTTON' && !target.hidden && !target.disabled ? target : $('moreTrigger')).focus?.();
             try { global.localStorage?.setItem(TOUR_KEY, '1'); } catch {}
         }
-        const tourSeen = () => { try { return global.localStorage?.getItem(TOUR_KEY) === '1'; } catch { return true; } };
 
         async function start() {
             let handoffReloading = false;
@@ -1240,6 +1440,10 @@
             if (CAPABILITY.test(grant)) {
                 state.grant = grant;
                 try { global.sessionStorage?.setItem(GRANT_KEY, grant); } catch {}
+                await selectBoundStorage(grant);
+            } else if (suppliedGrant.length) {
+                $('errorState').hidden = false;
+                $('errorState').textContent = expiredLink;
             }
             let token = supplied.length === 1 && /^[A-Za-z0-9_-]{43}$/.test(supplied[0]) ? supplied[0] : '';
             if (supplied.length && !token) {
@@ -1248,6 +1452,7 @@
             }
             if (!newHandoff) { try { token = global.sessionStorage?.getItem(TOKEN_KEY) || ''; } catch {} }
             if (!/^[A-Za-z0-9_-]{43}$/.test(token)) token = '';
+            if (token) { try { global.sessionStorage?.setItem(TOKEN_KEY, token); } catch {} }
             let assistantToken = suppliedAssistant.length === 1 ? suppliedAssistant[0] : '';
             if (!newHandoff) { try { assistantToken = global.sessionStorage?.getItem(ASSISTANT_TOKEN_KEY) || ''; } catch {} }
             if (/^[A-Za-z0-9_-]{43}$/.test(assistantToken)) {
@@ -1256,22 +1461,28 @@
             }
             try {
                 try {
-                    const prefix = await request('/api-prefix', { cache: 'no-store', credentials: 'omit' });
+                    const prefix = await request('/api-prefix', { cache: 'no-store', credentials: 'omit', signal: requestTimeout() });
                     if (prefix.ok) { const data = await prefix.json(); if (typeof data.apiPrefix === 'string' && /^[a-z0-9/_-]+$/i.test(data.apiPrefix)) state.apiBase = '/' + data.apiPrefix.replace(/^\/+|\/+$/g, ''); }
                 } catch { /* The same-host default API remains available. */ }
                 let handed = null;
                 if (token) {
-                    const response = await request(state.apiBase + '/template-editor/draft', { headers: { 'X-Template-Editor-Token': token }, cache: 'no-store', credentials: 'omit' });
-                    if (response.ok) { handed = await response.json(); handed.html = core.normalize(handed.html); try { global.sessionStorage?.setItem(TOKEN_KEY, token); } catch {} }
+                    const response = await request(state.apiBase + '/template-editor/draft', { headers: { 'X-Template-Editor-Token': token }, cache: 'no-store', credentials: 'omit', signal: requestTimeout() });
+                    if (response.ok) { handed = await response.json(); handed.html = core.normalize(handed.html); }
+                    else if (response.status >= 500 || response.status === 429) throw new Error('Не вдалося отримати передану чернетку.');
                     else { try { global.sessionStorage?.removeItem(TOKEN_KEY); } catch {} $('errorState').hidden = false; $('errorState').textContent = 'Посилання на шаблон уже недоступне. Можна відкрити редактор із бота ще раз або імпортувати HTML-файл.'; }
                 }
-                let bound = null;
-                if (state.grant) {
-                    try { bound = await loadBoundSubscription(); }
-                    catch (error) { $('errorState').hidden = false; $('errorState').textContent = error.message; }
+                const bound = state.grant ? await loadBoundSubscription() : null;
+                if (bound && handed && bound.scope !== handed.scope) {
+                    handed = null;
+                    try { global.sessionStorage?.removeItem(TOKEN_KEY); } catch {}
+                    $('errorState').hidden = false;
+                    $('errorState').textContent = 'Передана чернетка для іншого типу графіка. Відкрито шаблон із бота.';
                 }
                 state.savedDraft = readLocalDraft();
-                await catalog(scopeOf(bound?.scope || handed?.scope || url.searchParams.get('scope') || state.savedDraft?.scope), { data: bound });
+                const requestedScope = scopeOf(bound?.scope || handed?.scope || url.searchParams.get('scope') || state.savedDraft?.scope);
+                if (draftKey === DRAFT_KEY && state.savedDraft?.scope !== requestedScope)
+                    state.savedDraft = readLocalDraft(DRAFT_KEY + ':' + requestedScope) || state.savedDraft;
+                await catalog(requestedScope, { data: bound });
                 state.scopeLocked = true;
                 const matchingDraft = state.savedDraft && scopeOf(state.savedDraft.scope) === state.scope;
                 const requestedPreset = url.searchParams.get('preset');
@@ -1285,20 +1496,44 @@
                 else loadPreset(state.catalog.has(requestedPreset) ? requestedPreset : state.catalog.has('standard') ? 'standard' : state.catalog.keys().next().value, false);
                 // Also when a handed-over draft opened instead of the bot's design: that draft is not in the bot yet.
                 if (bound) { try { state.botSource = core.normalize(bound.html); } catch { state.botSource = bound.html; } syncUnsaved(); }
+                if (bound && pending) {
+                    // A reload can still return the old server copy while this submission is queued.
+                    // Preserve any newer local edits and never write that stale copy back by mistake.
+                    const working = matchingDraft ? state.savedDraft.html : pending.sent;
+                    if ((!handed || !newHandoff) && working !== state.source) {
+                        setSource(working, { presetId: matchingDraft ? state.savedDraft.presetId : '', persistDraft: false, recordHistory: false });
+                        if (!state.valid) setTab(true);
+                    }
+                    botStatus('Є непідтверджене збереження. Натисніть «Перевірити».');
+                }
                 $('restoreBanner').hidden = !matchingDraft || state.savedDraft.html === state.source;
                 // Without a link from the bot the same place saves the file instead.
                 $('saveFile').hidden = Boolean(state.grant);
                 $('loadingState').hidden = true; $('editorWorkspace').hidden = false; render();
             } catch (error) {
                 if (handoffReloading) return;
-                $('loadingState').hidden = true; $('errorState').hidden = false; $('errorState').textContent = error.message || 'Не вдалося відкрити редактор. Оновіть сторінку.';
+                $('loadingState').hidden = true; $('editorWorkspace').hidden = true; $('errorState').hidden = false;
+                $('errorState').textContent = state.grant ? 'Не вдалося завантажити шаблон із бота. Спробуйте ще раз.' : 'Не вдалося відкрити редактор. Спробуйте ще раз.';
+                for (const id of ['applyToBot', 'saveFile', 'saveOptions', 'botBinding']) if ($(id)) $(id).hidden = true;
+                const retry = $('retryLoad');
+                if (retry) {
+                    retry.hidden = false;
+                    retry.addEventListener('click', () => global.location.reload());
+                }
+                return;
             }
 
             if (handoffReloading) return;
-            startAssistant(); startGptAssistant(); syncHistory();
+            startAssistant(); startGptAssistant(); syncHistory(); initPalettes(); startViewControls();
             codeEditor = global.TemplateCodeEditor?.create({ document, textarea: $('htmlSource') }) || null;
             global.TemplateFieldTags?.create({ document, rootId: 'editorFieldTags', fields: ['designHeading', 'designFooter'] });
             $('loadPreset').addEventListener('click', () => loadPreset());
+            for (const id of ['designTab', 'codeTab']) $(id).addEventListener('keydown', event => {
+                if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+                event.preventDefault();
+                setTab(event.key === 'End' || (id === 'designTab' && event.key !== 'Home'));
+                $($('codePanel').hidden ? 'designTab' : 'codeTab').focus();
+            });
             $('codeTab').addEventListener('click', () => setTab(true)); $('designTab').addEventListener('click', () => setTab(false));
             $('htmlSource').addEventListener('input', sourceInput);
             DESIGN_FIELDS.forEach(name => $('design' + name).addEventListener('input', event => design(name, event.target.value)));
@@ -1317,11 +1552,11 @@
                 event.preventDefault(); saveOptions.open = false; saveOptions.querySelector?.('summary')?.focus?.();
             });
             $('saveFile').addEventListener('click', download);
-            for (const id of ['previewSplits', 'previewChanges', 'previewGroups']) $(id).addEventListener('change', () => {
+            for (const id of ['previewSplits', 'previewChanges', 'previewChangeIntervals', 'previewGroups']) $(id)?.addEventListener('change', () => {
                 canvasEditor?.cancelGesture?.(); elementsNavigator?.cancelGesture(); render();
             });
             // Leaving with a design the bot has not received yet asks first.
-            global.addEventListener('beforeunload', event => { if (unsaved()) { event.preventDefault(); event.returnValue = ''; } });
+            global.addEventListener('beforeunload', event => { if (unsaved() || draftFailed || state.applying) { event.preventDefault(); event.returnValue = ''; } });
             for (const name of Object.keys(FIELD_STYLES)) {
                 const label = $('design' + name).parentElement;
                 if (!label?.append) continue;
@@ -1331,13 +1566,11 @@
                 button.addEventListener('click', event => { event.preventDefault(); resetField(name); });
                 label.classList?.add('has-reset'); label.append(button);
             }
-            $('previewZoom').addEventListener('change', () => { canvasEditor?.cancelGesture?.(); render(); });
+            $('previewZoom').addEventListener('change', () => { canvasEditor?.cancelGesture?.(); syncZoomButton(); render(); });
             global.addEventListener('resize', () => {
                 canvasEditor?.cancelGesture?.(); elementsNavigator?.cancelGesture(); syncInspectorLayout();
                 if (state.source) render();
             });
-            const header = document.querySelector?.('.app-header');
-            if (header && typeof global.ResizeObserver === 'function') new global.ResizeObserver(syncHeaderStick).observe(header);
             $('botBindingLabel')?.addEventListener?.('click', toggleBindingLabel);
             $('botBindingLabel')?.addEventListener?.('keydown', event => {
                 if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); toggleBindingLabel(); }
@@ -1363,21 +1596,32 @@
             $('redoEdit').addEventListener('click', () => travelHistory(true));
             document.addEventListener('keydown', event => {
                 const target = event.target;
-                if (event.key === 'Escape' && !event.defaultPrevented) {
+                if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+                if (event.key === 'Escape') {
                     // The topmost layer closes first: the menu, then the tour, then the helper drawer.
                     if (menuOpen) closeMenu({ restore: true }); else if (tourStep >= 0) endTour(); else if (!$('helperDrawer').hidden) closeHelper();
+                    else if ($('previewOptions').open) {
+                        $('previewOptions').open = false;
+                        $('previewOptions').querySelector?.('summary')?.focus();
+                    } else if (inspectorOpen && phoneInspector()) closeInspector();
+                    else if (previewExpanded) expandPreview(false);
+                    return;
+                }
+                // Inspection is read-only, including for Delete and keyboard shortcuts.
+                if (previewExpanded) {
+                    if ((event.ctrlKey || event.metaKey) && event.code === 'KeyS') event.preventDefault();
                     return;
                 }
                 // Save works from anywhere, the code editor included, as in any editor.
                 if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && !event.isComposing
                     && (String(event.key || '').toLowerCase() === 's' || event.code === 'KeyS')) {
                     event.preventDefault();
-                    if (state.valid && !state.importPending && !state.applying) void save();
+                    if (!event.repeat && !state.importPending && !state.applying && (pending || state.source)) void save();
                     return;
                 }
                 const textInput = target?.tagName === 'TEXTAREA' || target?.tagName === 'INPUT'
                     && !['color', 'range', 'checkbox', 'radio', 'button', 'submit'].includes(target.type || 'text');
-                if (event.altKey || event.defaultPrevented || event.isComposing || textInput || target?.isContentEditable) return;
+                if (event.altKey || textInput || target?.isContentEditable) return;
                 if (!event.ctrlKey && !event.metaKey) {
                     // Delete removes the element picked on the canvas, as in any layout editor.
                     if ((event.key === 'Delete' || event.key === 'Backspace') && target?.tagName !== 'SELECT' && canvasEditor?.getSelection?.()?.canDelete) {
@@ -1399,22 +1643,20 @@
             // Esc on the modal (phone) panel closes it natively and returns focus by itself.
             $('helperDrawer').addEventListener('close', () => helperClosed(false));
             startMenu();
-            $('startTour').addEventListener('click', () => startTour());
+            $('startTour').addEventListener('click', () => { closeMenu(); startTour(); });
             $('tourSkip').addEventListener('click', endTour);
             $('tourBack').addEventListener('click', () => { if (tourStep > 0) showTourStep(tourStep - 1); });
             $('tourNext').addEventListener('click', () => { if (tourStep < tourSteps().length - 1) showTourStep(tourStep + 1); else endTour(); });
             // The spotlight and the card follow their zone while the page scrolls or resizes.
             global.addEventListener('resize', queueTourPlacement);
             global.addEventListener('scroll', queueTourPlacement, { capture: true, passive: true });
-            // The first-visit tour appears without taking focus: the user may have come to do something else.
-            if (!tourSeen() && !$('editorWorkspace').hidden) startTour({ focus: false });
             $('selectCanvasGlobal').addEventListener('click', () => {
                 // Properties live beside the canvas, so leave the code view first.
                 if (!$('codePanel').hidden) setTab(false);
                 if (!state.valid) { status('Спочатку виправте помилку в HTML: загальні властивості працюють лише з коректним шаблоном.', true); return; }
                 canvasEditor?.selectGlobal();
                 showInspector('properties');
-                $('templateProperties').scrollIntoView?.({ block: 'nearest' });
+                $('propertiesPanelTab')?.focus?.({ preventScroll: true });
             });
         }
 

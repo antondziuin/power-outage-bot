@@ -12,6 +12,9 @@ use crate::sqlite::{normalize_db_path, open_rw_create, run_blocking};
 
 /// Maximum lateness accepted for a scheduled outage reminder (matches `ScheduleReminderPlanner.MaximumLateness`).
 pub const SCHEDULE_REMINDER_MAXIMUM_LATENESS_SECONDS: i64 = 90;
+// Before the worker starts Telegram transport, an abandoned reservation can
+// safely be reclaimed within the next normal reminder tick.
+const PRE_SEND_LEASE_SECONDS: i64 = 20;
 
 /// Wire DTO matching C# `System.Text.Json` PascalCase serialization of `ScheduleReminderOccurrence`.
 #[derive(Debug, Serialize, Deserialize)]
@@ -139,7 +142,7 @@ impl ScheduleReminderStore {
                 let wire: ScheduleReminderOccurrenceWire = serde_json::from_str(&json)?;
                 let occ = ScheduleReminderOccurrence::from(wire);
                 let claim_token = Uuid::new_v4().simple().to_string();
-                let guard_ms = (now + Duration::minutes(10)).timestamp_millis();
+                let guard_ms = (now + Duration::seconds(PRE_SEND_LEASE_SECONDS)).timestamp_millis();
                 tx.execute(
                     "UPDATE schedule_reminders SET pending_token = ?1, uncertain_until = ?2
                      WHERE publication_id = ?3 AND event_key = ?4 AND target = ?5;",
@@ -157,6 +160,42 @@ impl ScheduleReminderStore {
 
             tx.commit()?;
             Ok(claim)
+        })
+        .await
+    }
+
+    /// Fence this specific claim immediately before handing off to Telegram.
+    /// A second worker may have reclaimed an abandoned preflight, so checking
+    /// the token, active schedule, lease and deadline in one UPDATE is essential.
+    pub async fn mark_sending(
+        &self,
+        database_path: &Path,
+        claim: ScheduleReminderClaim,
+        now: DateTime<Utc>,
+    ) -> StorageResult<bool> {
+        let _guard = self.gate.lock().await;
+        let path = normalize_db_path(database_path)?;
+        run_blocking(move || {
+            let conn = open_and_init(&path)?;
+            let updated = conn.execute(
+                "UPDATE schedule_reminders SET uncertain_until = ?1
+                 WHERE publication_id = ?2 AND event_key = ?3 AND target = ?4
+                   AND pending_token = ?5 AND active = 1 AND delivered = 0
+                   AND uncertain_until > ?6 AND uncertain_until <= ?7
+                   AND due_at BETWEEN ?8 AND ?6 AND start_at > ?6",
+                params![
+                    (now + Duration::minutes(10)).timestamp_millis(),
+                    claim.publication_id,
+                    claim.occurrence.event_key(),
+                    claim.target_fingerprint,
+                    claim.token,
+                    now.timestamp_millis(),
+                    (now + Duration::seconds(PRE_SEND_LEASE_SECONDS)).timestamp_millis(),
+                    (now - Duration::seconds(SCHEDULE_REMINDER_MAXIMUM_LATENESS_SECONDS))
+                        .timestamp_millis(),
+                ],
+            )?;
+            Ok(updated == 1)
         })
         .await
     }
@@ -247,4 +286,45 @@ fn open_and_init(path: &Path) -> StorageResult<Connection> {
             ON schedule_reminders(start_at);",
     )?;
     Ok(conn)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn reminder_recovers_preflight_crash_but_never_replays_uncertain_send(
+    ) -> StorageResult<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("reminders.db");
+        open_rw_create(&path, 1_000, true)?.execute_batch(
+            "CREATE TABLE subscriptions(subscription_id TEXT PRIMARY KEY);
+             INSERT INTO subscriptions VALUES ('s');",
+        )?;
+        let now = DateTime::<Utc>::UNIX_EPOCH + Duration::days(10);
+        let events = vec![ScheduleReminderOccurrence {
+            group: "GPV1.1".into(),
+            start_utc: now + Duration::minutes(15),
+            end_utc: now + Duration::minutes(75),
+            minutes: 15,
+        }];
+        let old = ScheduleReminderStore::new()
+            .observe_and_claim(&path, "s", "target", events.clone(), now)
+            .await?
+            .ok_or_else(|| StorageError::InvalidState("initial claim".into()))?;
+        let store = ScheduleReminderStore::new();
+        let resumed = now + Duration::seconds(30);
+        let retry = store
+            .observe_and_claim(&path, "s", "target", events.clone(), resumed)
+            .await?
+            .ok_or_else(|| StorageError::InvalidState("expected lease recovery".into()))?;
+        assert!(!store.mark_sending(&path, old, resumed).await?);
+        assert!(store.mark_sending(&path, retry.clone(), resumed).await?);
+        assert!(!store.mark_sending(&path, retry, resumed).await?);
+        assert!(ScheduleReminderStore::new()
+            .observe_and_claim(&path, "s", "target", events, now + Duration::seconds(70))
+            .await?
+            .is_none());
+        Ok(())
+    }
 }

@@ -67,3 +67,57 @@ test('a single-group preview keeps one row of the same table', () => {
   assert.equal(table.length, 1);
   assert.match(html, /<span class="schedule-group-prefix">Група <\/span>2\.2<\/th>/);
 });
+
+test('Half-hour samples agree across the timeline, clock, agenda and hour cards', () => {
+  const renderer = core();
+  for (const isAllGroupsSubscription of [false, true]) {
+    const subscriptionMeta = { isAllGroupsSubscription, groupKeys: ['GPV1.1'] };
+    for (const layout of ['timeline', 'radial', 'agenda', 'mosaic', 'splitday']) {
+      const doc = template.replace('"intervals"', '"' + layout + '"');
+      const plain = renderer.preview(doc, { subscriptionMeta });
+      const split = renderer.preview(doc, { subscriptionMeta, sampleSplits: true });
+      const marked = renderer.preview(doc, { subscriptionMeta, sampleSplits: true, sampleChanges: true });
+      assert.ok(plain !== split, layout);
+      if (layout === 'timeline' || layout === 'radial') {
+        assert.match(plain, /03:30–04:00 · Немає світла/);
+        assert.match(split, /03:30–04:00 · Можливе відключення/);
+        assert.match(marked, /schedule-state-maybe schedule-change-changed/);
+      } else if (layout === 'agenda') {
+        assert.match(split, /00:00–03:30/);
+        assert.match(split, /03:30–05:30/);
+        assert.match(marked, /schedule-state-maybe schedule-change-changed"><strong class="interval-range">03:30–04:30/);
+      } else {
+        assert.match(marked, /schedule-state-nmfirst schedule-change-half schedule-change-second-changed" title="03:00–03:30 · Немає світла; 03:30–04:00 · Можливе відключення">/);
+        if (layout === 'mosaic') assert.match(marked, /class="slot-caption">Зміна о 03:30<\/span>/);
+      }
+    }
+  }
+});
+
+test('A regional image leaves the address token empty, like render_all_groups', () => {
+  const doc = template.replace('{{group}}', '<h1>{{group}}</h1><p>{{address}}</p>');
+  const html = core().preview(doc, { subscriptionMeta: { isAllGroupsSubscription: true, addressLabel: 'Private' } });
+  assert.ok(html.includes('<h1>Усі групи</h1><p></p>'));
+});
+
+test('clean preview uses all 48 slots and prints changes once under the correct row', () => {
+  const clean = template.replace('"intervals"', '"clean"');
+  const subscriptionMeta = { groupKey: 'GPV3.2', isAllGroupsSubscription: false };
+  const html = core().preview(clean, { subscriptionMeta });
+  assert.equal((html.match(/class="schedule-segment /g) || []).length, 48);
+  assert.match(html, /class="schedule-group-title">3\.2</);
+  assert.match(html, /class="clean-times">/);
+  assert.doesNotMatch(html, /class="delta-time/);
+  for (const doc of [clean, template]) {
+    const marked = core().preview(doc, { subscriptionMeta, sampleChanges: true });
+    assert.match(marked, /class="schedule-change-legend"/);
+    assert.doesNotMatch(marked, /class="delta-(?:time|row)/);
+    if (doc === clean) assert.match(marked, /class="clean-times"><span class="off">/);
+  }
+  const updated = core().preview(clean, { subscriptionMeta, sampleChanges: true, showChangeIntervals: true });
+  assert.match(updated, /class="delta-time delta-added">\+ /);
+  assert.match(updated, /class="delta-time delta-removed">− /);
+  assert.doesNotMatch(updated, /class="delta-row"/);
+  const intervals = core().preview(template, { subscriptionMeta, sampleChanges: true, showChangeIntervals: true });
+  assert.equal((intervals.match(/class="delta-row"/g) || []).length, 1);
+});

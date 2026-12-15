@@ -589,12 +589,10 @@ body.day-template {
 
 /* Changes against the version the subscription last published (only for subscriptions that show them).
    Mirrors the schedule-change rules of Shared/ScheduleHtmlRenderStyles.cs used by the other designs. */
-:root { --schedule-change-added:#f97316; --schedule-change-removed:#16a34a; --schedule-change-changed:#7c3aed; --schedule-change-line-style:dashed; --schedule-change-line-width:2px; --schedule-change-stripe:3px; --schedule-change-added-opacity:40%; --schedule-change-removed-opacity:22%; --schedule-change-changed-opacity:30%; }
+:root { --schedule-change-added:#f97316; --schedule-change-removed:#16a34a; --schedule-change-changed:#7c3aed; --schedule-change-line-style:solid; --schedule-change-line-width:3px; --schedule-change-stripe:0px; --schedule-change-added-opacity:40%; --schedule-change-removed-opacity:22%; --schedule-change-changed-opacity:30%; }
 .schedule-change-added, .schedule-change-removed, .schedule-change-changed {
   position: relative;
   isolation: isolate;
-  outline: var(--schedule-change-line-width) var(--schedule-change-line-style) var(--schedule-change-color);
-  outline-offset: calc(-1 * var(--schedule-change-line-width));
 }
 .schedule-change-added { --schedule-change-color: var(--schedule-change-added); --schedule-change-opacity: var(--schedule-change-added-opacity); }
 .schedule-change-removed { --schedule-change-color: var(--schedule-change-removed); --schedule-change-opacity: var(--schedule-change-removed-opacity); }
@@ -606,7 +604,7 @@ body.day-template {
   z-index: -1;
   border-radius: inherit;
   pointer-events: none;
-  background-image: repeating-linear-gradient(135deg,color-mix(in srgb,var(--schedule-change-color) var(--schedule-change-opacity),transparent) 0 var(--schedule-change-stripe),transparent 0 8px);
+  border:calc(var(--schedule-change-frame,0) * var(--schedule-change-line-width)) var(--schedule-change-line-style) var(--schedule-change-color);border-bottom:var(--schedule-change-line-width) var(--schedule-change-line-style) var(--schedule-change-color);background-image:repeating-linear-gradient(135deg,color-mix(in srgb,var(--schedule-change-color) var(--schedule-change-opacity),transparent) 0 var(--schedule-change-stripe),transparent 0 8px);
 }
 /* Only one half of an hour changed, or the halves changed differently: each changed half is marked alone. */
 .schedule-change-half { position: relative; isolation: isolate; }
@@ -615,15 +613,18 @@ body.day-template {
   top: 0;
   bottom: 0;
   z-index: -1;
-  border: var(--schedule-change-line-width) var(--schedule-change-line-style) var(--schedule-change-color);
-  background-image: repeating-linear-gradient(135deg,color-mix(in srgb,var(--schedule-change-color) var(--schedule-change-opacity),transparent) 0 var(--schedule-change-stripe),transparent 0 8px);
+  border:calc(var(--schedule-change-frame,0) * var(--schedule-change-line-width)) var(--schedule-change-line-style) var(--schedule-change-color);border-bottom:var(--schedule-change-line-width) var(--schedule-change-line-style) var(--schedule-change-color);background-image:repeating-linear-gradient(135deg,color-mix(in srgb,var(--schedule-change-color) var(--schedule-change-opacity),transparent) 0 var(--schedule-change-stripe),transparent 0 8px);
 }
 .schedule-change-half::before { left: 0; right: 50%; border-radius: inherit; border-top-right-radius: 0; border-bottom-right-radius: 0; }
 .schedule-change-half::after { left: 50%; right: 0; border-radius: inherit; border-top-left-radius: 0; border-bottom-left-radius: 0; }
 .schedule-change-first-added::before, .schedule-change-second-added::after { content: ""; --schedule-change-color: var(--schedule-change-added); --schedule-change-opacity: var(--schedule-change-added-opacity); }
 .schedule-change-first-removed::before, .schedule-change-second-removed::after { content: ""; --schedule-change-color: var(--schedule-change-removed); --schedule-change-opacity: var(--schedule-change-removed-opacity); }
 .schedule-change-first-changed::before, .schedule-change-second-changed::after { content: ""; --schedule-change-color: var(--schedule-change-changed); --schedule-change-opacity: var(--schedule-change-changed-opacity); }
-.schedule-change-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; margin-top: 12px; font-size: 13px; color: #475569; }
+.schedule-change-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; margin-top: 12px; font-size: 17px; color: #475569; }
 .schedule-change-title { font-weight: 700; }
 .schedule-change-key { display: inline-flex; align-items: center; gap: 6px; }
 .schedule-change-swatch { display: inline-block; width: 24px; height: 14px; border-radius: 3px; background-color: #ffffff; }
+
+.delta-row{display:flex;flex-wrap:wrap;gap:5px 22px;align-items:baseline;padding:4px 10px;font-size:18px}
+.delta-time{white-space:nowrap;font-variant-numeric:tabular-nums;font-weight:600;border-bottom:3px solid var(--delta-color)}
+.delta-added{--delta-color:var(--schedule-change-added)}.delta-removed{--delta-color:var(--schedule-change-removed)}.delta-changed{--delta-color:var(--schedule-change-changed)}

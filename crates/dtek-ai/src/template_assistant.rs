@@ -45,8 +45,8 @@ Never invent real outage data. Never add scripts, event handlers, links, images,
 Allowed elements: main section article header footer div span table caption colgroup col thead tbody tfoot tr th td
 p h1 h2 h3 h4 h5 h6 small strong em b i u br hr ul ol li, plus html head title meta style body.
 Allowed attributes: class id style title lang dir role aria-label aria-hidden colspan rowspan scope, body data-schedule-layout,
-and data-schedule-container on the schedule container. data-schedule-layout: standard numeric intervals timeline agenda splitday radial mosaic markup.
-The layouts standard numeric intervals timeline agenda splitday radial mosaic generate the schedule markup themselves: with them
+and data-schedule-container on the schedule container. data-schedule-layout: standard numeric intervals clean timeline agenda splitday radial mosaic markup.
+The layouts standard numeric intervals clean timeline agenda splitday radial mosaic generate the schedule markup themselves: with them
 only style their generated classes; their header and time text cannot be changed, and the server keeps the supplied layout.
 To change the structure or any schedule text (headers, labels, rows, cards, bars), or when the request needs a new kind of view,
 set body data-schedule-layout=\"markup\" and write the schedule yourself in exactly one <div data-schedule-markup>...</div> placed

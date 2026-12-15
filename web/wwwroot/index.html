@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <title>Налаштування графіків</title>
-  <link rel="stylesheet" href="/app.css?v=20261115-1" />
+  <link rel="stylesheet" href="/app.css?v=20261212-5" />
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
   <script>
     (function () {
@@ -19,126 +19,174 @@
 </head>
 <body>
   <main class="shell">
-    <section class="card">
+    <section class="card" role="form" aria-labelledby="wizardTitle">
       <header class="hero">
-        <p class="eyebrow" id="wizardEyebrow">Графіки світла</p>
-        <h1 id="wizardTitle" tabindex="-1">Оберіть адресу</h1>
-        <p class="sub" id="wizardDescription">Вкажіть адресу — допоможемо знайти вашу групу відключень.</p>
-        <nav id="wizardProgress" class="wizard-progress" aria-label="Кроки налаштування" hidden>
-          <span data-step="1">Адреса</span><span data-step="2">Доставка</span><span data-step="3">Сповіщення</span><span data-step="4">Готово</span>
-        </nav>
+        <div class="steps" id="wizardSteps" hidden>
+          <p id="wizardEyebrow">Крок 1 із 4</p>
+          <progress id="wizardProgress" max="4" value="1" aria-labelledby="wizardEyebrow"></progress>
+        </div>
+        <h1 id="wizardTitle" tabindex="-1">Знайти графік</h1>
+        <p class="sub" id="wizardDescription" hidden></p>
       </header>
 
-      <!-- Region first: it decides whether the address search is available at all. -->
       <div class="field">
         <label for="regionSelect">Регіон</label>
-        <select id="regionSelect"></select>
+        <select id="regionSelect" required></select>
       </div>
 
-      <div class="field">
-        <label for="modeSelect">Як знайти графік</label>
-        <select id="modeSelect">
-          <option value="address" selected>За адресою — рекомендовано</option>
-          <option value="group">Я вже знаю свою групу</option>
+      <fieldset class="field mode-picker">
+        <legend class="sr-only">Як знайти графік</legend>
+        <label for="addressMode"><input id="addressMode" type="radio" name="searchMode" value="address" checked /><span>За адресою</span></label>
+        <label for="groupMode"><input id="groupMode" type="radio" name="searchMode" value="group" /><span>За групою</span></label>
+        <select id="modeSelect" aria-label="Спосіб пошуку" hidden>
+          <option value="address" selected>За адресою</option>
+          <option value="group">За групою</option>
         </select>
-      </div>
+      </fieldset>
 
       <div class="field" id="cityField">
-        <label for="cityInput">Місто</label>
+        <label for="cityInput">Населений пункт</label>
         <div class="autocomplete" id="cityWrap">
-          <input id="cityInput" type="text" autocomplete="off" placeholder="Почніть вводити місто" />
+          <input id="cityInput" type="text" autocomplete="off" placeholder="Назва міста чи села" enterkeyhint="next" aria-describedby="cityResult" />
           <div id="cityDropdown" class="dropdown" hidden></div>
+          <p id="cityResult" class="hint result" role="status"></p>
         </div>
       </div>
 
       <div class="field">
         <label for="streetInput">Вулиця</label>
         <div class="autocomplete" id="streetWrap">
-          <input id="streetInput" type="text" autocomplete="off" placeholder="Почніть вводити вулицю" />
+          <input id="streetInput" type="text" autocomplete="off" placeholder="Назва вулиці" enterkeyhint="next" aria-describedby="streetHint streetResult" />
           <div id="streetDropdown" class="dropdown" hidden></div>
+          <p id="streetResult" class="hint result" role="status"></p>
         </div>
-        <p id="streetHint" class="hint" hidden>Спочатку оберіть місто зі списку.</p>
+        <p id="streetHint" class="hint" hidden>Спочатку виберіть населений пункт.</p>
       </div>
 
       <div class="field">
         <label for="houseInput">Будинок</label>
         <div class="autocomplete" id="houseWrap">
-          <input id="houseInput" type="text" autocomplete="off" placeholder="Наприклад 13 або 38/А" />
+          <input id="houseInput" type="text" autocomplete="off" placeholder="Наприклад, 12А" enterkeyhint="done" aria-describedby="houseHint houseResult" />
           <div id="houseDropdown" class="dropdown" hidden></div>
+          <p id="houseResult" class="hint result" role="status"></p>
         </div>
-        <p id="houseHint" class="hint" hidden>Спочатку оберіть вулицю зі списку.</p>
-        <button id="houseRetryBtn" type="button" class="ghost-btn" hidden>Повторити завантаження будинків</button>
+        <p id="houseHint" class="hint" hidden>Спочатку виберіть вулицю.</p>
+        <button id="houseRetryBtn" type="button" class="ghost-btn" hidden>Завантажити ще раз</button>
       </div>
 
       <div class="field" id="groupField" hidden>
         <label for="groupInput">Група відключень</label>
         <div class="autocomplete" id="groupWrap">
-          <input id="groupInput" type="text" autocomplete="off" placeholder="Наприклад 3.2" />
+          <input id="groupInput" type="text" autocomplete="off" placeholder="Наприклад, 3.2" enterkeyhint="done" aria-describedby="groupHint groupResult" />
           <div id="groupDropdown" class="dropdown" hidden></div>
+          <p id="groupResult" class="hint result" role="status"></p>
         </div>
-        <p id="groupHint" class="hint">Спочатку оберіть населений пункт, потім групу зі списку (або введіть 3.2).</p>
+        <p id="groupHint" class="hint">Спочатку виберіть населений пункт.</p>
       </div>
 
       <div class="actions">
-        <button id="confirmBtn" disabled>Підтвердити вибір</button>
+        <button id="confirmBtn" type="button" class="primary-btn" disabled>Знайти групу</button>
       </div>
 
       <div class="field review-panel" id="addressReviewField" hidden>
-        <p class="field-title">Підтвердження адреси</p>
         <p id="addressReviewText" class="review-text"></p>
         <div class="review-actions">
           <button id="addressReviewBackBtn" type="button" class="ghost-btn">Змінити адресу</button>
-          <button id="addressReviewNextBtn" type="button" class="primary-btn">Так, знайти групу</button>
+          <button id="addressReviewNextBtn" type="button" class="primary-btn">Знайти групу</button>
         </div>
       </div>
 
       <div class="field review-panel" id="groupReviewField" hidden>
-        <p class="field-title">Підтвердження групи</p>
         <p id="groupReviewAddressText" class="review-text"></p>
-        <p id="groupReviewDetectedText" class="review-text"></p>
-        <div id="groupReviewLinesWrap" class="lines-options-wrap" hidden></div>
+        <p id="groupReviewDetectedText" class="review-text" aria-live="polite"></p>
+        <div id="groupReviewLinesWrap" class="lines-options-wrap" role="group" aria-label="Лінії живлення" hidden></div>
+        <details id="lineHelp" class="wizard-details" hidden>
+          <summary>Як визначити лінію?</summary>
+          <p>Звірте групу з даними оператора для квартири або запитайте в управителя будинку.</p>
+          <p>На шкалі доби суцільні ділянки показують планові вимкнення, штриховані — можливі.</p>
+        </details>
         <div class="review-actions">
-          <button id="groupReviewBackBtn" type="button" class="ghost-btn">Назад до адреси</button>
-          <button id="groupUseManualBtn" type="button" class="ghost-btn">Вказати групу вручну</button>
-          <button id="groupUseAutoBtn" type="button" class="ghost-btn" hidden>Використати автовизначення</button>
+          <button id="groupUseManualBtn" type="button" class="text-btn">Інша група</button>
+          <button id="groupUseAutoBtn" type="button" class="text-btn" hidden>Знайдена група</button>
         </div>
-        <div class="actions">
-          <button id="groupReviewConfirmBtn" type="button" class="primary-btn" disabled>Підтвердити та надіслати</button>
+        <div class="wizard-actions">
+          <button id="groupReviewBackBtn" type="button" class="ghost-btn">Назад</button>
+          <button id="groupReviewConfirmBtn" type="button" class="primary-btn" disabled>Підтвердити</button>
         </div>
       </div>
 
-      <section id="destinationStep" class="wizard-panel" aria-labelledby="destinationHeading" hidden>
-        <h2 id="destinationHeading">Де отримувати графіки?</h2>
+      <section id="destinationStep" class="wizard-panel" aria-labelledby="wizardTitle" hidden>
         <fieldset class="choice-list">
-          <legend class="sr-only">Місце отримання графіків</legend>
-          <label class="choice-card"><input type="radio" name="destination" value="private" checked />
-            <span><strong>У цьому боті <small>Рекомендуємо</small></strong><span>Графіки та сповіщення приходитимуть вам особисто. Додаткових дій не потрібно.</span></span>
+          <legend class="sr-only">Де отримувати графік</legend>
+          <label class="choice-card">
+            <input type="radio" name="destination" value="private" checked />
+            <span><strong>Особисто мені</strong><span>У цьому боті</span></span>
           </label>
-          <label class="choice-card"><input type="radio" name="destination" value="chat" />
-            <span><strong>У групі або каналі</strong><span>Для сусідів, родини чи ОСББ. Після збереження бот допоможе підключити потрібний чат.</span></span>
+          <label class="choice-card">
+            <input type="radio" name="destination" value="chat" />
+            <span><strong>У групу або канал</strong><span>Чат підключите після збереження</span></span>
           </label>
         </fieldset>
-        <div class="wizard-actions"><button id="destinationBackBtn" type="button" class="ghost-btn">Назад</button><button id="destinationNextBtn" type="button" class="primary-btn">Далі</button></div>
+        <div class="field" id="addressDisplayField" hidden>
+          <label for="addressDisplay">Що побачать підписники</label>
+          <select id="addressDisplay" aria-describedby="addressDisplayPreview">
+            <option value="hidden" selected>Лише групу відключень</option>
+            <option value="custom">Мою назву</option>
+            <option value="full">Повну адресу</option>
+          </select>
+          <div class="field" id="setupAliasField" hidden>
+            <label for="setupAlias">Назва для дописів</label>
+            <input id="setupAlias" aria-describedby="addressDisplayPreview" maxlength="120" placeholder="Наприклад, Наш будинок" autocomplete="off" enterkeyhint="done" />
+          </div>
+          <p id="addressDisplayPreview" class="hint" role="status"></p>
+        </div>
+        <div class="wizard-actions">
+          <button id="destinationBackBtn" type="button" class="ghost-btn">Назад</button>
+          <button id="destinationNextBtn" type="button" class="primary-btn">Далі</button>
+        </div>
       </section>
 
-      <section id="notificationsStep" class="wizard-panel" aria-labelledby="notificationsHeading" hidden>
-        <h2 id="notificationsHeading">Про що повідомляти?</h2>
-        <p class="sub">Можна залишити рекомендовані налаштування та змінити їх пізніше.</p>
-        <label class="choice-card"><input id="setupScheduleChanges" type="checkbox" checked /><span><strong>Зміни графіка</strong><span>Окреме повідомлення, коли години відключень зміняться.</span></span></label>
-        <div class="field" id="setupOutageRow"><label for="setupOutageMode">Повідомлення ДТЕК про вимкнення за адресою</label><select id="setupOutageMode"><option value="all" selected>Усі: аварійні, стабілізаційні та планові</option><option value="emergency">Лише аварійні</option><option value="off">Не надсилати</option></select><p class="hint">Окремі повідомлення ДТЕК саме для вашого будинку.</p></div>
-        <div class="field" id="setupReminderRow"><label for="setupReminderMinutes">Нагадати перед відключенням</label><select id="setupReminderMinutes"><option value="0">Без нагадувань</option><option value="15">За 15 хвилин</option><option value="30">За 30 хвилин</option></select><p class="hint">За актуальним графіком. Аварію передбачити неможливо.</p></div>
-        <details class="wizard-details"><summary>Додатково</summary><label class="choice-card"><input id="setupDeleteOld" type="checkbox" /><span><strong>Прибирати попередній графік</strong><span>Якщо бот надсилає оновлений графік новим повідомленням, видаляти попереднє.</span></span></label></details>
-        <div class="wizard-actions"><button id="notificationsBackBtn" type="button" class="ghost-btn">Назад</button><button id="notificationsNextBtn" type="button" class="primary-btn">Перевірити налаштування</button></div>
+      <section id="notificationsStep" class="wizard-panel" aria-labelledby="wizardTitle" hidden>
+        <label class="choice-card">
+          <input id="setupScheduleChanges" type="checkbox" checked />
+          <span><strong>Сповіщати окремо про зміни</strong><span>Оновлені графіки надходитимуть і без цієї позначки.</span></span>
+        </label>
+        <div class="field" id="setupOutageRow">
+          <label for="setupOutageMode">Вимкнення в будинку</label>
+          <select id="setupOutageMode">
+            <option value="all">Усі повідомлення ДТЕК</option>
+            <option value="emergency" selected>Лише аварійні</option>
+            <option value="off">Не надсилати</option>
+          </select>
+        </div>
+        <div class="field" id="setupReminderRow">
+          <label for="setupReminderMinutes">Нагадати перед вимкненням за графіком</label>
+          <select id="setupReminderMinutes">
+            <option value="0">Без нагадувань</option>
+            <option value="15">За 15 хвилин</option>
+            <option value="30">За 30 хвилин</option>
+          </select>
+        </div>
+        <label class="choice-card">
+          <input id="setupDeleteOld" type="checkbox" />
+          <span><strong>Видаляти попередню версію графіка на ту саму дату</strong></span>
+        </label>
+        <div class="wizard-actions">
+          <button id="notificationsBackBtn" type="button" class="ghost-btn">Назад</button>
+          <button id="notificationsNextBtn" type="button" class="primary-btn">Перевірити</button>
+        </div>
       </section>
 
-      <section id="summaryStep" class="wizard-panel" aria-labelledby="summaryHeading" hidden>
-        <h2 id="summaryHeading">Усе правильно?</h2>
+      <section id="summaryStep" class="wizard-panel" aria-labelledby="wizardTitle" hidden>
         <dl class="setup-summary" id="setupSummary"></dl>
         <p class="sub" id="setupFinishHint"></p>
-        <div class="wizard-actions"><button id="summaryBackBtn" type="button" class="ghost-btn">Назад</button><button id="setupSaveBtn" type="button" class="primary-btn">Підключити графіки</button></div>
+        <div class="wizard-actions">
+          <button id="summaryBackBtn" type="button" class="ghost-btn">Назад</button>
+          <button id="setupSaveBtn" type="button" class="primary-btn">Підключити</button>
+        </div>
       </section>
 
-      <p id="statusText" class="status" role="status" aria-live="polite"></p>
+      <p id="statusText" tabindex="-1" class="status" role="status" aria-live="polite"></p>
     </section>
   </main>
 
@@ -150,6 +198,6 @@
   </div>
 
   <script src="/telegram-request.js?v=20261017-3"></script>
-  <script src="/app.js?v=20261115-1"></script>
+  <script src="/app.js?v=20261213-1"></script>
 </body>
 </html>

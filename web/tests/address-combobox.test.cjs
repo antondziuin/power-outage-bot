@@ -100,6 +100,17 @@ test('Leaving the field closes its list, and picking an option keeps focus in th
   assert.equal(prevented, true);
 });
 
+test('Editing the search immediately retires a highlighted result before the next request', () => {
+  const { input, dropdown, show, key, selected } = combobox();
+  show(['12', '23']);
+  key('ArrowDown');
+  input.handlers.input();
+  assert.equal(dropdown.hidden, true);
+  assert.equal(input.getAttribute('aria-activedescendant'), null);
+  assert.equal(key('Enter').handled, false);
+  assert.deepEqual(selected, []);
+});
+
 test('Review panels title their content with text, not with a label that names no control', () => {
   const page = read('index.html');
   for (const match of page.matchAll(/<label\b[^>]*>/g)) {
@@ -132,4 +143,15 @@ test('The settings page names every field, presses its preview buttons and opens
   assert.doesNotMatch(script, /mainCard'\)\.inert/);
   assert.match(script, /addEventListener\('cancel'/);
   assert.match(script, /setAttribute\?\.\('aria-pressed'/);
+});
+
+test('Escape also retires results that arrive after the list was dismissed', () => {
+  const { input, dropdown, show, key } = combobox();
+  show(['А']);
+  key('Escape');
+  show(['А', 'Б']);
+  assert.equal(dropdown.hidden, true);
+  input.handlers.input();
+  show(['Б']);
+  assert.equal(dropdown.hidden, false);
 });

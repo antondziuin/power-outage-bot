@@ -26,13 +26,13 @@ use dtek_core::config::{
     TelegramWebAppAuthOptions, DTEK_CONFIG_FILE_ENV,
 };
 use dtek_core::display::{
-    ScheduleCaptionBuilder, ScheduleChangeTimeSnapshot, ScheduleNotificationTimeHelper,
-    SubscriptionDisplayLabel,
+    DayCaptionBuildResult, ScheduleCaptionBuilder, ScheduleChangeTimeSnapshot,
+    ScheduleNotificationTimeHelper, SubscriptionDisplayLabel,
 };
 use dtek_core::models::{
     ChannelSubscriptionState, DayMessageState, DtekDataApiDataStatus, DtekDataApiRegionSchedule,
     DtekDataApiSubscription, HalfHourState, HourState, HouseOutageObservation,
-    PostAppearanceSettings, SetupStep,
+    PostAppearanceSettings, QuietHoursRange, SetupStep,
 };
 use dtek_core::proxy::{ProviderProxy, REQUIRED_ENV_VAR, URL_ENV_VAR};
 use dtek_core::regions::{
@@ -929,7 +929,7 @@ fn display_labels_caption_builder_and_utf16_truncation() {
         .contains("Всього без світла: 1 год 30 хв (+1 год можливі)"));
     assert_eq!(
         built.schedule_slots_summary,
-        "відключення: 02:00-03:30; можливі: 04:00-05:00"
+        "неповний графік; відключення: 02:00-03:30; можливі: 04:00-05:00"
     );
     assert!(built.has_scheduled_outages);
     assert!(built.has_schedule_data);
@@ -944,6 +944,243 @@ fn display_labels_caption_builder_and_utf16_truncation() {
     let escaped = ScheduleCaptionBuilder::escape_telegram_caption(&boundary);
     assert_eq!(escaped.len(), 1023);
     assert!(!escaped.contains('📅'));
+}
+
+#[test]
+fn quiet_periods_accept_both_casings_and_keep_legacy_hours_when_empty() {
+    let defaults = PostAppearanceSettings::default();
+    assert!(!defaults.quiet_hours_enabled);
+    assert_eq!(defaults.quiet_ranges().collect::<Vec<_>>(), [(22, 7)]);
+    let mut settings: PostAppearanceSettings = serde_json::from_value(json!({
+        "quietHoursStart": 23,
+        "quietHoursEnd": 9,
+        "quietHoursRanges": []
+    }))
+    .unwrap();
+    settings.sync_quiet_hours_legacy();
+    assert_eq!(settings.quiet_ranges().collect::<Vec<_>>(), [(23, 9)]);
+
+    let mut settings: PostAppearanceSettings = serde_json::from_value(json!({
+        "QuietHoursEnabled": false,
+        "QuietHoursRanges": [
+            {"Start": 21, "End": 8},
+            {"start": 12, "end": 14},
+            {"start": 13, "end": 15}
+        ]
+    }))
+    .unwrap();
+    settings.sync_quiet_hours_legacy();
+    assert_eq!(
+        (settings.quiet_hours_start, settings.quiet_hours_end),
+        (21, 8)
+    );
+    assert_eq!(
+        settings.quiet_ranges().collect::<Vec<_>>(),
+        [(21, 8), (12, 14), (13, 15)]
+    );
+    let encoded = serde_json::to_string(&settings).unwrap();
+    assert_eq!(
+        serde_json::from_str::<PostAppearanceSettings>(&encoded).unwrap(),
+        settings
+    );
+    for (start, end, valid) in [
+        (23, 0, true),
+        (0, 23, true),
+        (-1, 3, false),
+        (1, 24, false),
+        (6, 6, false),
+    ] {
+        assert_eq!(QuietHoursRange { start, end }.is_valid(), valid);
+    }
+    assert!(serde_json::from_value::<QuietHoursRange>(json!({"start": 13})).is_err());
+}
+
+#[test]
+fn all_clear_requires_complete_known_slots_and_verified_group() {
+    let epoch = local_day_epoch(NaiveDate::from_ymd_opt(2026, 3, 29).unwrap(), KYIV_TZ);
+    let key = epoch.to_string();
+    let appearance = PostAppearanceSettings {
+        show_group_line: false,
+        ..Default::default()
+    };
+    let build = |root: &serde_json::Value, label: Option<&str>| {
+        ScheduleCaptionBuilder::build(
+            root,
+            "GPV1.1",
+            epoch,
+            None,
+            "Дім",
+            label,
+            Some("Старий прогноз до 18:25"),
+            KYIV_TZ,
+            Some(&appearance),
+        )
+    };
+    let mut root = json!({
+        "fact": {"data": {key.clone(): {"GPV1.1": {"1": "yes"}}}},
+        "preset": {"sch_names": {"GPV1.1": "Черга 1.1"}}
+    });
+    let partial = build(&root, None);
+    assert!(partial.has_schedule_data && !partial.has_complete_schedule);
+    assert!(!partial.confirms_no_outages());
+    assert!(partial.caption.contains("Графік неповний"));
+    assert!(!partial.caption.contains("не очікується"));
+    assert!(!partial.schedule_slots_summary.contains("не очікується"));
+
+    for h in 2..=24 {
+        root["fact"]["data"][&key]["GPV1.1"][h.to_string()] = json!("yes");
+    }
+    let clear = build(&root, None);
+    assert!(clear.confirms_no_outages());
+    assert_ne!(partial.caption_meta_signature, clear.caption_meta_signature);
+    assert_eq!(
+        DayCaptionBuildResult::strip_status(&clear.schedule_slots_summary),
+        ""
+    );
+    assert!(clear.caption.contains("не очікується"));
+    let reference = build(&root, Some("Група 1.1 (довідковий графік)"));
+    assert!(reference.has_complete_schedule && reference.reference_only);
+    assert!(!reference.confirms_no_outages());
+    assert!(reference.caption.starts_with("⚠️ Довідковий графік"));
+    assert!(!reference.caption.contains("18:25"));
+    assert!(!reference.caption.contains("не очікується"));
+    assert_eq!(reference.schedule_signature, clear.schedule_signature);
+    assert_ne!(
+        reference.caption_meta_signature,
+        clear.caption_meta_signature
+    );
+    assert_eq!(build(&root, None), clear);
+
+    root["fact"]["data"][&key]["GPV1.1"]["7"] = json!("new-token");
+    let unknown = build(&root, None);
+    assert!(!unknown.has_complete_schedule);
+    assert!(!unknown.caption.contains("не очікується"));
+    let all = ScheduleCaptionBuilder::build_all_groups(&root, epoch, None, "", KYIV_TZ, None);
+    assert!(!all.confirms_no_outages());
+    assert!(!all.caption.contains("не очікується"));
+    root["fact"]["data"][&key]["GPV1.1"]["10"] = json!("no");
+    let known = build(&root, None);
+    assert!(known.has_scheduled_outages && !known.has_complete_schedule);
+    assert!(known.caption.contains("09:00-10:00"));
+    assert!(known.caption.contains("Графік неповний"));
+    root["referenceOnly"] = json!(true);
+    let mixed = build(&root, None);
+    assert!(mixed.reference_only && !mixed.has_complete_schedule);
+    assert_eq!(
+        DayCaptionBuildResult::strip_status(&mixed.schedule_slots_summary),
+        DayCaptionBuildResult::strip_status(&known.schedule_slots_summary)
+    );
+    assert!(
+        DayCaptionBuildResult::strip_status(&mixed.schedule_slots_summary).contains("09:00-10:00")
+    );
+    let after = ScheduleNotificationTimeHelper::format_relevant_schedule_summary(
+        Some(&mixed.schedule_slots_summary),
+        epoch,
+        chrono::DateTime::from_timestamp(epoch + 14 * 3600, 0).unwrap(),
+        KYIV_TZ,
+    );
+    assert!(after.contains("неповний графік") && after.contains("довідковий графік"));
+    assert!(!after.contains("не очікується"));
+    assert_eq!(DayCaptionBuildResult::strip_status(&after), "");
+}
+
+#[test]
+fn supplier_windows_require_continuity_and_fallback_keeps_group_times() {
+    let epoch = local_day_epoch(NaiveDate::from_ymd_opt(2026, 10, 25).unwrap(), KYIV_TZ);
+    let key = epoch.to_string();
+    let mut root = json!({
+        "fact": {"data": {key.clone(): {"GPV1.1": {}}}},
+        "preset": {"sch_names": {"GPV1.1": "Район <1> & 2"}, "time_zone": {}}
+    });
+    for i in 0..48 {
+        let hhmm = |n: i32| format!("{:02}:{:02}", n / 2, (n % 2) * 30);
+        root["preset"]["time_zone"][(i + 1).to_string()] = json!(["", hhmm(i), hhmm(i + 1)]);
+        root["fact"]["data"][&key]["GPV1.1"][(i + 1).to_string()] = json!("yes");
+    }
+    let all = |root: &serde_json::Value| {
+        ScheduleCaptionBuilder::build_all_groups(root, epoch, None, "", KYIV_TZ, None)
+    };
+    let complete = all(&root);
+    assert!(complete.confirms_no_outages());
+    root["preset"]["time_zone"]["3"][2] = json!("01:20");
+    assert!(!all(&root).confirms_no_outages());
+    assert_ne!(
+        complete.caption_meta_signature,
+        all(&root).caption_meta_signature
+    );
+    root["preset"]["time_zone"]["3"][2] = json!("01:30");
+    root["preset"]["sch_names"]["GPV2.1"] = json!("Черга 2.1");
+    assert_eq!(
+        all(&root),
+        complete,
+        "a label alone does not add a daily row"
+    );
+    root["fact"]["data"][&key]["GPV1.1"]["48"] = json!("no");
+    let text = ScheduleCaptionBuilder::all_groups_text_fallback(&root, epoch, &all(&root).caption);
+    assert!(text.contains("Район &lt;1&gt; &amp; 2"));
+    assert!(text.contains("23:30-24:00"));
+    assert!(!text.contains("2.1 —"), "{text}");
+    assert!(!text.contains("Графік неповний"));
+    root["fact"]["data"][&key]["GPV1.1"]["1"] = json!(null);
+    let unreadable = all(&root);
+    assert!(!unreadable.has_complete_schedule);
+    assert!(unreadable.caption.contains("Не вдалося прочитати"));
+    assert!(!unreadable.confirms_no_outages());
+}
+
+#[test]
+fn regional_schedule_uses_published_rows_including_groups_without_outages() {
+    use dtek_core::schedule::active_group_keys;
+    let epoch = local_day_epoch(NaiveDate::from_ymd_opt(2026, 12, 12).unwrap(), KYIV_TZ);
+    let key = epoch.to_string();
+    let clear: serde_json::Value = (1..=24)
+        .map(|hour| (hour.to_string(), json!("yes")))
+        .collect::<serde_json::Map<_, _>>()
+        .into();
+    for (source, count, names) in [("dtek-kyiv", 60, 120), ("dtek-dnipro", 18, 48)] {
+        let mut root = json!({"fact":{"data":{key.clone(): {}}},"preset":{"sch_names":{}}});
+        let build = |doc: &serde_json::Value| {
+            ScheduleCaptionBuilder::build_all_groups(doc, epoch, None, "", KYIV_TZ, None)
+        };
+        for n in 1..=count {
+            let group = format!("GPV{n}.1");
+            root["preset"]["sch_names"][&group] = json!(format!("Група {n}.1"));
+            root["fact"]["data"][&key][&group] = clear.clone();
+        }
+        assert!(build(&root).confirms_no_outages());
+        root["fact"]["data"][&key]["GPV1.1"]["10"] = json!("no");
+        let mixed = build(&root);
+        assert!(mixed.has_complete_schedule && mixed.has_scheduled_outages);
+        assert!(!mixed.confirms_no_outages());
+        for n in 1..=count {
+            root["preset"]["sch_names"][format!("GPV{n}.2")] = json!("Стара група");
+        }
+        if source == "dtek-dnipro" {
+            for n in 1001..=1006 {
+                for i in 1..=2 {
+                    root["preset"]["sch_names"][format!("GPV{n}.{i}")] = json!("Стара група");
+                }
+            }
+        }
+        assert_eq!(
+            root["preset"]["sch_names"].as_object().unwrap().len(),
+            names
+        );
+        assert_eq!(
+            build(&root),
+            mixed,
+            "extra labels must not change signatures"
+        );
+        let groups = active_group_keys(source, &root["fact"], &root["preset"]);
+        assert_eq!(groups.len(), count);
+        assert_eq!(groups.last().unwrap(), &format!("GPV{count}.1"));
+        let text = ScheduleCaptionBuilder::all_groups_text_fallback(&root, epoch, &mixed.caption);
+        assert!(text.contains("09:00-10:00") && text.contains("не очікується"));
+        assert!(!text.contains("Стара група") && !text.contains("неповний"));
+        root["fact"]["data"] = json!({});
+        assert!(active_group_keys(source, &root["fact"], &root["preset"]).is_empty());
+        assert!(!build(&root).confirms_no_outages());
+    }
 }
 
 #[test]
@@ -1109,6 +1346,35 @@ fn schedule_changes_dedup_watch_and_reminders() {
     };
     let house_reminders = ScheduleReminderPlanner::for_house(&sub, &house, KYIV_TZ, remind_now);
     assert_eq!(house_reminders, reminders);
+}
+
+#[test]
+fn active_scheduled_outage_uses_verified_half_open_ranges() {
+    let date = NaiveDate::from_ymd_opt(2026, 3, 29).unwrap();
+    let day = local_day_epoch(date, KYIV_TZ);
+    let at = |h, m| local_to_utc_lenient(date.and_hms_opt(h, m, 0).unwrap(), KYIV_TZ);
+    let end = |summary: &str, now| {
+        ScheduleNotificationTimeHelper::active_outage_end(summary, day, now, KYIV_TZ)
+    };
+    let summary = "відключення: 08:00-09:30, 23:00-24:00";
+    assert_eq!(end(summary, at(7, 59)), None);
+    assert_eq!(end(summary, at(8, 0)), Some(at(9, 30)));
+    assert_eq!(end(summary, at(9, 30)), None);
+    let midnight = local_to_utc_lenient(
+        date.succ_opt().unwrap().and_hms_opt(0, 0, 0).unwrap(),
+        KYIV_TZ,
+    );
+    assert_eq!(end(summary, at(23, 59)), Some(midnight));
+    assert_eq!(end(summary, midnight), None);
+    for input in [
+        "можливі: 08:00-09:30",
+        "неповний графік; відключення: 08:00-09:30",
+        "довідковий графік, чергу не підтверджено; відключення: 08:00-09:30",
+        "відключення: 08:00-09:30, 10:00-25:00",
+        "відключення: 08:00-09:30, 09:00-11:00",
+    ] {
+        assert_eq!(end(input, at(8, 30)), None, "{input}");
+    }
 }
 
 #[test]
@@ -1709,8 +1975,21 @@ fn schedule_nmfirst_nmsecond_parity_and_sample_preview_local_epoch() {
     let ny_tz = chrono_tz::America::New_York;
     let preview_now = Utc.with_ymd_and_hms(2026, 6, 1, 12, 0, 0).unwrap(); // 2026-06-01 08:00 EDT
     let preview = ScheduleCaptionBuilder::build_sample_preview(&sub, ny_tz, preview_now);
-    assert!(preview.contains("01.06.2026"), "preview date drifted: {preview}");
-    assert!(!preview.contains("31.05.2026"), "preview used UTC midnight: {preview}");
+    assert!(!preview.contains("неповний"));
+    let mut regional = sub.clone();
+    regional.is_all_groups_subscription = true;
+    assert!(
+        !ScheduleCaptionBuilder::build_sample_preview(&regional, ny_tz, preview_now)
+            .contains("Не вдалося прочитати")
+    );
+    assert!(
+        preview.contains("01.06.2026"),
+        "preview date drifted: {preview}"
+    );
+    assert!(
+        !preview.contains("31.05.2026"),
+        "preview used UTC midnight: {preview}"
+    );
 }
 
 #[test]

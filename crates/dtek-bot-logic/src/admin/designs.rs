@@ -78,6 +78,11 @@ pub const BUILTIN_DESIGN_PRESETS: &[DesignPresetInfo] = &[
         description: "Світла таблиця: години колонками, сірі клітинки з перекресленою блискавкою.",
     },
     DesignPresetInfo {
+        id: "clean",
+        label: "Шкала доби з інтервалами",
+        description: "Добова шкала та години вимкнень для кожної черги.",
+    },
+    DesignPresetInfo {
         id: "timeline",
         label: "Часові смуги",
         description: "Горизонтальні смуги з кроком 30 хвилин.",
@@ -114,6 +119,7 @@ pub fn normalize_design_id(id: Option<&str>) -> &'static str {
         "contrast" => "contrast",
         "compact" => "compact",
         "bolt" => "bolt",
+        "clean" => "clean",
         "timeline" => "timeline",
         "agenda" => "agenda",
         "radial" | "splitday" => "radial",

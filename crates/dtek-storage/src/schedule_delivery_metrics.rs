@@ -1,11 +1,12 @@
 use chrono::{DateTime, Duration, Utc};
 use dtek_core::models::{
-    DataApiSnapshotObservation, ScheduleDeliveryMetric, ScheduleDeliveryObservation,
+    delivery_page_offset, DataApiSnapshotObservation, DeliveryHistoryPage, DeliveryRecipientsPage,
+    DeliveryRecovery, ScheduleDeliveryMetric, ScheduleDeliveryObservation,
     ScheduleDeliveryRecipientExclusion, ScheduleDeliveryRecipientKey,
     ScheduleDeliveryRecipientProgress, ScheduleDeliveryRecipientSnapshot,
 };
 use parking_lot::Mutex as SyncMutex;
-use rusqlite::{params, Transaction, TransactionBehavior};
+use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -140,7 +141,7 @@ impl From<&ScheduleDeliveryMetric> for ScheduleDeliveryMetricWire {
 
 impl From<ScheduleDeliveryMetricWire> for ScheduleDeliveryMetric {
     fn from(w: ScheduleDeliveryMetricWire) -> Self {
-        Self {
+        let mut metric = Self {
             source_key: w.source_key,
             source_name: w.source_name,
             update_id: w.update_id,
@@ -160,7 +161,13 @@ impl From<ScheduleDeliveryMetricWire> for ScheduleDeliveryMetric {
             worst_delivery_milliseconds: w.worst_delivery_milliseconds,
             worst_queue_wait_milliseconds: w.worst_queue_wait_milliseconds,
             stage_milliseconds: w.stage_milliseconds,
+        };
+        // Older workers marked a drained queue complete even when some recipients
+        // had no result. Do not present these historical rows as successful.
+        if metric.status == "completed" && !metric.is_complete() {
+            metric.status = "partial".into();
         }
+        metric
     }
 }
 
@@ -321,6 +328,7 @@ impl ScheduleDeliveryMetricsStore {
                 subscription_id: sub_id.clone(),
                 status: r.status.clone(),
                 accepted_at_utc: r.accepted_at_utc,
+                first_accepted_at_utc: r.first_accepted_at_utc,
                 progress: r
                     .progress
                     .clone()
@@ -337,6 +345,268 @@ impl ScheduleDeliveryMetricsStore {
     pub async fn initialize(&self, database_path: &Path) -> StorageResult<()> {
         let _gate = self.gate.lock().await;
         self.initialize_locked(database_path).await
+    }
+
+    /// Atomically checkpoint the worker's pass summary and only changed recipients.
+    /// This path shares the C# wire schema without loading all historical rows on startup.
+    pub async fn save_checkpoint(
+        &self,
+        database_path: &Path,
+        metric: &ScheduleDeliveryMetric,
+        changed: &[ScheduleDeliveryRecipientSnapshot],
+    ) -> StorageResult<()> {
+        self.save_pass(database_path, metric, changed, None).await
+    }
+
+    pub async fn save_pass(
+        &self,
+        database_path: &Path,
+        metric: &ScheduleDeliveryMetric,
+        changed: &[ScheduleDeliveryRecipientSnapshot],
+        fingerprint: Option<&str>,
+    ) -> StorageResult<()> {
+        let fingerprint = fingerprint.map(str::to_owned);
+        let _gate = self.gate.lock().await;
+        let path = normalize_db_path(database_path)?;
+        let mut metric = metric.clone();
+        if metric.status == "completed" && !metric.is_complete() {
+            metric.status = "partial".into();
+        }
+        let changed = changed.to_vec();
+        run_blocking(move || {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            // This diagnostic write shares the publication loop. Do not hold the
+            // loop for the normal 30s busy timeout when a writer is contending.
+            let mut conn = open_rw_create(&path, 500, true)?;
+            ensure_delivery_schema(&conn)?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            save_metric_snapshot(&tx, &metric)?;
+            if let Some(fingerprint) = fingerprint.filter(|_| metric.status == "pending") {
+                tx.execute(
+                    "INSERT INTO schedule_delivery_recovery(source_key, update_id, fingerprint)
+                     VALUES(?1,?2,?3) ON CONFLICT(source_key) DO UPDATE SET
+                     update_id = excluded.update_id, fingerprint = excluded.fingerprint",
+                    params![metric.source_key, metric.update_id, fingerprint],
+                )?;
+            }
+            for row in changed {
+                save_recipient(
+                    &tx,
+                    &metric.update_id,
+                    &row.subscription_id,
+                    &Recipient {
+                        status: row.status,
+                        accepted_at_utc: row.accepted_at_utc,
+                        first_accepted_at_utc: row.first_accepted_at_utc,
+                        publication_key: row.publication_key,
+                        progress: Some(row.progress),
+                    },
+                )?;
+            }
+            // A checkpoint is not authorization to delete historical delivery data.
+            // Bound the admin query separately from the retention policy.
+            tx.commit()?;
+            Ok(())
+        })
+        .await?;
+        // A later stateful observe() must reload changes written through this path.
+        self.memory.lock().loaded_path = None;
+        Ok(())
+    }
+
+    // Keep counts, page contents and percentiles on the same SQLite snapshot.
+    async fn read_page<T: Default + Send + 'static>(
+        path: &Path,
+        query: impl FnOnce(&rusqlite::Connection) -> StorageResult<T> + Send + 'static,
+    ) -> StorageResult<T> {
+        let path = normalize_db_path(path)?;
+        run_blocking(move || {
+            if !path.try_exists()? {
+                return Ok(T::default());
+            }
+            let conn = open_read_only(&path, 2_000)?;
+            let tx = conn.unchecked_transaction()?;
+            if !sqlite_table_exists(&tx, "schedule_delivery_updates")? {
+                return Ok(T::default());
+            }
+            query(&tx)
+        })
+        .await
+    }
+
+    pub async fn load_recovery(
+        path: &Path,
+        source: &str,
+    ) -> StorageResult<Option<DeliveryRecovery>> {
+        let source = source.to_owned();
+        Self::read_page(path, move |conn| {
+            if !sqlite_table_exists(conn, "schedule_delivery_recovery")? {
+                return Ok(None);
+            }
+            let data: Option<(String, String)> = conn
+                .query_row(
+                    "SELECT u.metric_json, r.fingerprint FROM schedule_delivery_recovery r
+                         JOIN schedule_delivery_updates u ON u.update_id = r.update_id
+                         WHERE r.source_key=?1 AND u.source_key=?1",
+                    params![source],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let Some((raw, fingerprint)) = data else {
+                return Ok(None);
+            };
+            let metric =
+                ScheduleDeliveryMetric::from(serde_json::from_str::<ScheduleDeliveryMetricWire>(&raw)?);
+            if metric.status != "pending" || metric.finished_at_utc.is_some() {
+                return Ok(None);
+            }
+            let mut stmt = conn.prepare("SELECT subscription_id,status,accepted_at_utc,first_accepted_at_utc,
+                        publication_key,progress_json FROM schedule_delivery_recipients WHERE update_id=?1 ORDER BY rowid")?;
+            let mut cursor = stmt.query(params![metric.update_id])?;
+            let mut rows = Vec::new();
+            while let Some(row) = cursor.next()? {
+                rows.push(read_recipient(row)?);
+            }
+            Ok(Some(DeliveryRecovery {
+                metric,
+                rows,
+                fingerprint,
+            }))
+        }).await
+    }
+
+    pub async fn overview(path: &Path) -> StorageResult<Vec<ScheduleDeliveryMetric>> {
+        Self::read_page(path, |conn| {
+            let mut stmt = conn.prepare(
+                        "SELECT u.metric_json FROM (SELECT DISTINCT source_key FROM schedule_delivery_updates) AS keys
+                         JOIN schedule_delivery_updates u ON u.rowid = (
+                             SELECT v.rowid FROM schedule_delivery_updates v WHERE v.source_key=keys.source_key
+                             ORDER BY v.detected_at_utc DESC,v.rowid DESC LIMIT 1
+                         )
+                         ORDER BY u.detected_at_utc DESC,u.rowid DESC")?;
+            let mut cursor = stmt.query([])?;
+            let mut metrics = Vec::new();
+            while let Some(row) = cursor.next()? {
+                metrics.push(
+                    serde_json::from_str::<ScheduleDeliveryMetricWire>(&row.get::<_, String>(0)?)?.into(),
+                );
+            }
+            Ok(metrics)
+        }).await
+    }
+
+    pub async fn history_page(
+        path: &Path,
+        source: &str,
+        page: usize,
+        size: usize,
+    ) -> StorageResult<DeliveryHistoryPage> {
+        let source = source.to_owned();
+        Self::read_page(path, move |conn| {
+            let total:usize = conn.query_row(
+                        "SELECT count(*) FROM (SELECT 1 FROM schedule_delivery_updates WHERE source_key=?1 LIMIT ?2)",
+                        params![source, Self::HISTORY_PER_SOURCE], |r| r.get(0))?;
+            let offset = delivery_page_offset(total, page, size);
+            let mut stmt = conn.prepare(
+                "SELECT metric_json FROM schedule_delivery_updates WHERE source_key=?1
+                                 ORDER BY detected_at_utc DESC,rowid DESC LIMIT ?2 OFFSET ?3",
+            )?;
+            let mut cursor = stmt.query(params![source, size.min(total - offset), offset])?;
+            let mut rows = Vec::new();
+            while let Some(row) = cursor.next()? {
+                rows.push(
+                    serde_json::from_str::<ScheduleDeliveryMetricWire>(&row.get::<_, String>(0)?)?.into(),
+                );
+            }
+            Ok(DeliveryHistoryPage { rows, total })
+        }).await
+    }
+
+    pub async fn load_update(
+        path: &Path,
+        id: &str,
+    ) -> StorageResult<Option<(ScheduleDeliveryMetric, usize)>> {
+        let id = id.to_owned();
+        Self::read_page(path, move |conn| {
+            let row:Option<(String,usize)>=conn.query_row(
+                        "SELECT metric_json, (SELECT COUNT(*) FROM schedule_delivery_updates v
+                         WHERE v.source_key=u.source_key AND (v.detected_at_utc,v.rowid) > (u.detected_at_utc,u.rowid))
+                         FROM schedule_delivery_updates u WHERE update_id=?1",
+                        params![id], |row| Ok((row.get(0)?,row.get(1)?))).optional()?;
+            let Some((raw, pos)) = row else {
+                return Ok(None);
+            };
+            Ok(Some((
+                serde_json::from_str::<ScheduleDeliveryMetricWire>(&raw)?.into(),
+                pos,
+            )))
+        }).await
+    }
+
+    pub async fn recipient_page(
+        path: &Path,
+        metric: &ScheduleDeliveryMetric,
+        all: bool,
+        page: usize,
+        size: usize,
+    ) -> StorageResult<DeliveryRecipientsPage> {
+        let id = metric.update_id.clone();
+        let detected = metric.detected_at_utc;
+        let legacy_id = id.clone();
+        let page_result=Self::read_page(path,move |conn| {
+            if !sqlite_table_exists(conn, "schedule_delivery_recipients")? {
+                return Ok(Some(DeliveryRecipientsPage::default()));
+            }
+            let mut stmt=match conn.prepare("SELECT subscription_id,status,accepted_at_utc,first_accepted_at_utc,
+                            publication_key,progress_json FROM schedule_delivery_recipients WHERE update_id=?1
+                            AND (?2 OR status IN ('pending','failed','superseded'))
+                            ORDER BY CASE status WHEN 'failed' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END,
+                            subscription_id COLLATE NOCASE,subscription_id LIMIT ?3 OFFSET ?4") {
+                        Ok(s)=>s,
+                        Err(rusqlite::Error::SqliteFailure(_,Some(msg))) if msg.contains("no such column") => return Ok(None),
+                        Err(error)=>return Err(error.into()),
+                    };
+            let (saved,total):(usize,usize)=conn.query_row(
+                        "SELECT count(*), count(CASE WHEN ?2 OR status IN ('pending','failed','superseded') THEN 1 END)
+                         FROM schedule_delivery_recipients WHERE update_id=?1",
+                        params![id,all],|r| Ok((r.get(0)?,r.get(1)?)))?;
+            let offset = delivery_page_offset(total, page, size);
+            let mut cursor = stmt.query(params![id, all, size.min(total - offset), offset])?;
+            let mut rows = Vec::new();
+            while let Some(row) = cursor.next()? {
+                rows.push(read_recipient(row)?);
+            }
+            // Only the two nearest-rank timestamps cross the SQLite boundary.
+            let mut ranks=conn.prepare("WITH times AS (
+                        SELECT accepted_at_utc, ROW_NUMBER() OVER (ORDER BY accepted_at_utc) AS pos,
+                        COUNT(*) OVER () AS n FROM schedule_delivery_recipients
+                        WHERE update_id=?1 AND status='delivered' AND julianday(accepted_at_utc)>=julianday(?2))
+                        SELECT n,accepted_at_utc FROM times WHERE pos IN ((n*50+99)/100,(n*95+99)/100) ORDER BY pos")?;
+            let mut times = ranks.query(params![id, format_dotnet_offset_o(detected)])?;
+            let mut percentiles = None;
+            while let Some(row) = times.next()? {
+                if let Some(value) = parse_dotnet_datetime_utc(&row.get::<_, String>(1)?) {
+                    let ms = (value - detected).num_milliseconds().max(0) as f64;
+                    let entry = percentiles.get_or_insert((row.get::<_, usize>(0)?, ms, ms));
+                    entry.2 = ms;
+                }
+            }
+            Ok(Some(DeliveryRecipientsPage {
+                rows,
+                total,
+                saved,
+                percentiles,
+            }))
+        }).await?;
+        if let Some(result) = page_result {
+            return Ok(result);
+        }
+        let legacy = Self::load_recipients_from_disk(path, &legacy_id).await?;
+        Ok(DeliveryRecipientsPage::paged(
+            legacy, detected, all, page, size,
+        ))
     }
 
     /// Lightweight read-only query for the most recent `limit` delivery update summaries.
@@ -786,65 +1056,66 @@ impl ScheduleDeliveryMetricsStore {
         let path = normalize_db_path(database_path)?;
         let key_ci = outcome.subscription_id.to_lowercase();
 
-        let (stored_id, prev_recipient, prev_metric, metric_snapshot, new_recipient) = {
-            let mut mem = self.memory.lock();
-            let Some(update) = mem.updates.get_mut(&obs.update_id) else {
-                return Ok(());
-            };
-            let Some((stored_id, previous)) = update.recipients.get(&key_ci).cloned() else {
-                return Ok(());
-            };
-            if is_final_recipient_status(&previous.status) {
-                return Ok(());
-            }
-            let prev_metric = update.metric.clone();
-            let status = if outcome.superseded {
-                "superseded"
-            } else if outcome.success {
-                if outcome.published || previous.accepted_at_utc.is_some() {
-                    "delivered"
+        let (stored_id, prev_recipient, prev_metric, metric_snapshot, new_recipient) =
+            {
+                let mut mem = self.memory.lock();
+                let Some(update) = mem.updates.get_mut(&obs.update_id) else {
+                    return Ok(());
+                };
+                let Some((stored_id, previous)) = update.recipients.get(&key_ci).cloned() else {
+                    return Ok(());
+                };
+                if is_final_recipient_status(&previous.status) {
+                    return Ok(());
+                }
+                let prev_metric = update.metric.clone();
+                let status = if outcome.superseded {
+                    "superseded"
+                } else if outcome.success {
+                    if outcome.published || previous.accepted_at_utc.is_some() {
+                        "delivered"
+                    } else {
+                        "unchanged"
+                    }
                 } else {
-                    "unchanged"
-                }
-            } else {
-                "failed"
-            };
+                    "failed"
+                };
 
-            let mut progress = previous.progress.clone().unwrap_or_else(|| {
-                ScheduleDeliveryRecipientProgress {
-                    has_complete_attempt_history: false,
-                    ..ScheduleDeliveryRecipientProgress::default()
+                let mut progress = previous.progress.clone().unwrap_or_else(|| {
+                    ScheduleDeliveryRecipientProgress {
+                        has_complete_attempt_history: false,
+                        ..ScheduleDeliveryRecipientProgress::default()
+                    }
+                });
+                progress.reason_code = if matches!(status, "delivered" | "unchanged") {
+                    status.to_owned()
+                } else if !matches!(progress.reason_code.as_str(), "queued" | "publishing") {
+                    progress.reason_code
+                } else {
+                    status.to_owned()
+                };
+                if status != "failed" {
+                    progress.retry_not_before_utc = None;
                 }
-            });
-            progress.reason_code = if matches!(status, "delivered" | "unchanged") {
-                status.to_owned()
-            } else if !matches!(progress.reason_code.as_str(), "queued" | "publishing") {
-                progress.reason_code
-            } else {
-                status.to_owned()
-            };
-            if status != "failed" {
-                progress.retry_not_before_utc = None;
-            }
-            progress.last_decision_at_utc = Some(outcome.completed_at_utc);
+                progress.last_decision_at_utc = Some(outcome.completed_at_utc);
 
-            let new_rec = Recipient {
-                status: status.to_owned(),
-                progress: Some(progress),
-                ..previous.clone()
+                let new_rec = Recipient {
+                    status: status.to_owned(),
+                    progress: Some(progress),
+                    ..previous.clone()
+                };
+                update
+                    .recipients
+                    .insert(key_ci.clone(), (stored_id.clone(), new_rec.clone()));
+                recalculate(update, outcome.completed_at_utc);
+                (
+                    stored_id,
+                    previous,
+                    prev_metric,
+                    build_metric_snapshot(update),
+                    new_rec,
+                )
             };
-            update
-                .recipients
-                .insert(key_ci.clone(), (stored_id.clone(), new_rec.clone()));
-            recalculate(update, outcome.completed_at_utc);
-            (
-                stored_id,
-                previous,
-                prev_metric,
-                build_metric_snapshot(update),
-                new_rec,
-            )
-        };
 
         let update_id = obs.update_id.clone();
         let sub_for_db = stored_id.clone();
@@ -1511,11 +1782,7 @@ fn try_capture_blocked(
 
 type LoadedMetricsState = (HashMap<String, Baseline>, HashMap<String, UpdateEntry>, i64);
 
-fn load_all_from_disk(path: &Path) -> StorageResult<LoadedMetricsState> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let conn = open_rw_create(path, 30_000, true)?;
+fn ensure_delivery_schema(conn: &rusqlite::Connection) -> StorageResult<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS schedule_delivery_baselines(
              source_key TEXT PRIMARY KEY,
@@ -1532,6 +1799,11 @@ fn load_all_from_disk(path: &Path) -> StorageResult<LoadedMetricsState> {
          );
          CREATE INDEX IF NOT EXISTS ix_schedule_delivery_source
              ON schedule_delivery_updates(source_key, detected_at_utc);
+         CREATE TABLE IF NOT EXISTS schedule_delivery_recovery(
+             source_key TEXT PRIMARY KEY,
+             update_id TEXT NOT NULL REFERENCES schedule_delivery_updates(update_id) ON DELETE CASCADE,
+             fingerprint TEXT NOT NULL
+         );
          CREATE TABLE IF NOT EXISTS schedule_delivery_recipients(
              update_id TEXT NOT NULL REFERENCES schedule_delivery_updates(update_id) ON DELETE CASCADE,
              subscription_id TEXT NOT NULL,
@@ -1544,23 +1816,33 @@ fn load_all_from_disk(path: &Path) -> StorageResult<LoadedMetricsState> {
          );",
     )?;
     ensure_column_exists(
-        &conn,
+        conn,
         "schedule_delivery_recipients",
         "first_accepted_at_utc",
         "TEXT NULL",
     )?;
     ensure_column_exists(
-        &conn,
+        conn,
         "schedule_delivery_recipients",
         "publication_key",
         "TEXT NULL",
     )?;
     ensure_column_exists(
-        &conn,
+        conn,
         "schedule_delivery_recipients",
         "progress_json",
         "TEXT NULL",
     )?;
+
+    Ok(())
+}
+
+fn load_all_from_disk(path: &Path) -> StorageResult<LoadedMetricsState> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let conn = open_rw_create(path, 30_000, true)?;
+    ensure_delivery_schema(&conn)?;
 
     let mut baselines = HashMap::new();
     {
@@ -1681,7 +1963,7 @@ fn sqlite_table_exists(conn: &rusqlite::Connection, table_name: &str) -> Storage
     let exists: Option<i32> = conn
         .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1;")?
         .query_row(params![table_name], |row| row.get(0))
-        .ok();
+        .optional()?;
     Ok(exists.is_some())
 }
 
@@ -1693,8 +1975,20 @@ fn load_recent_updates_read_only(
     if !sqlite_table_exists(&conn, "schedule_delivery_updates")? {
         return Ok(Vec::new());
     }
-    let mut stmt = conn.prepare("SELECT rowid, metric_json FROM schedule_delivery_updates;")?;
-    let mut rows = stmt.query([])?;
+    let mut stmt = conn.prepare(
+        "WITH ranked AS (
+           SELECT rowid AS seq,
+                  ROW_NUMBER() OVER (PARTITION BY source_key ORDER BY detected_at_utc DESC, rowid DESC) AS rank
+             FROM schedule_delivery_updates
+         )
+         SELECT u.rowid, u.metric_json FROM ranked AS r
+         JOIN schedule_delivery_updates AS u ON u.rowid = r.seq
+         WHERE r.rank <= ?1 ORDER BY u.detected_at_utc DESC, u.rowid DESC LIMIT ?2"
+    )?;
+    let mut rows = stmt.query(params![
+        ScheduleDeliveryMetricsStore::HISTORY_PER_SOURCE as i64,
+        i64::try_from(limit).unwrap_or(i64::MAX),
+    ])?;
     let mut entries: Vec<(i64, ScheduleDeliveryMetric)> = Vec::new();
     while let Some(row) = rows.next()? {
         let seq: i64 = row.get(0)?;
@@ -1709,6 +2003,39 @@ fn load_recent_updates_read_only(
     });
     entries.truncate(limit);
     Ok(entries.into_iter().map(|(_, m)| m).collect())
+}
+
+fn read_recipient(row: &rusqlite::Row<'_>) -> StorageResult<ScheduleDeliveryRecipientSnapshot> {
+    let sub_id: String = row.get(0)?;
+    let status: String = row.get(1)?;
+    let accepted_raw: Option<String> = row.get(2)?;
+    let first_raw: Option<String> = row.get(3)?;
+    let publication_key: Option<String> = row.get(4)?;
+    let progress_raw: Option<String> = row.get(5)?;
+
+    let accepted_at_utc = match accepted_raw {
+        Some(raw) => parse_dotnet_datetime_utc(&raw),
+        None => None,
+    };
+    let progress = match progress_raw {
+        Some(raw) => {
+            let wire: RecipientProgressWire = serde_json::from_str(&raw)?;
+            ScheduleDeliveryRecipientProgress::from(wire)
+        }
+        None => ScheduleDeliveryRecipientProgress {
+            reason_code: "unknown".to_owned(),
+            has_complete_attempt_history: false,
+            ..ScheduleDeliveryRecipientProgress::default()
+        },
+    };
+    Ok(ScheduleDeliveryRecipientSnapshot {
+        subscription_id: sub_id,
+        status,
+        accepted_at_utc,
+        first_accepted_at_utc: first_raw.as_deref().and_then(parse_dotnet_datetime_utc),
+        progress,
+        publication_key,
+    })
 }
 
 fn load_update_recipients_read_only(
@@ -1735,35 +2062,7 @@ fn load_update_recipients_read_only(
     let mut rows = stmt.query(params![update_id])?;
     let mut result = Vec::new();
     while let Some(row) = rows.next()? {
-        let sub_id: String = row.get(0)?;
-        let status: String = row.get(1)?;
-        let accepted_raw: Option<String> = row.get(2)?;
-        let _first_raw: Option<String> = row.get(3)?;
-        let publication_key: Option<String> = row.get(4)?;
-        let progress_raw: Option<String> = row.get(5)?;
-
-        let accepted_at_utc = match accepted_raw {
-            Some(raw) => parse_dotnet_datetime_utc(&raw),
-            None => None,
-        };
-        let progress = match progress_raw {
-            Some(raw) => {
-                let wire: RecipientProgressWire = serde_json::from_str(&raw)?;
-                ScheduleDeliveryRecipientProgress::from(wire)
-            }
-            None => ScheduleDeliveryRecipientProgress {
-                reason_code: "unknown".to_owned(),
-                has_complete_attempt_history: false,
-                ..ScheduleDeliveryRecipientProgress::default()
-            },
-        };
-        result.push(ScheduleDeliveryRecipientSnapshot {
-            subscription_id: sub_id,
-            status,
-            accepted_at_utc,
-            progress,
-            publication_key,
-        });
+        result.push(read_recipient(row)?);
     }
     Ok(Some(result))
 }
@@ -1847,4 +2146,155 @@ fn save_recipient(
         ],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod checkpoint_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn sql_pages_filter_before_limiting_and_include_unfiltered_percentiles(
+    ) -> StorageResult<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("paged.db");
+        let store = ScheduleDeliveryMetricsStore::new();
+        let now = DateTime::<Utc>::UNIX_EPOCH + Duration::days(10);
+        let mut metric = ScheduleDeliveryMetric::from(ScheduleDeliveryMetricWire {
+            source_key: "one".into(),
+            detected_at_utc: now,
+            update_id: "first".into(),
+            expected: 22,
+            delivered: 20,
+            failed: 1,
+            status: "pending".into(),
+            ..Default::default()
+        });
+        let rows: Vec<_> = (1..=22)
+            .map(|n| ScheduleDeliveryRecipientSnapshot {
+                subscription_id: format!("id-{n:02}"),
+                status: match n {
+                    21 => "pending",
+                    22 => "failed",
+                    _ => "delivered",
+                }
+                .into(),
+                accepted_at_utc: (n <= 20).then_some(now + Duration::seconds(n)),
+                first_accepted_at_utc: None,
+                publication_key: None,
+                progress: Default::default(),
+            })
+            .collect();
+        store
+            .save_pass(&path, &metric, &rows, Some("revision"))
+            .await?;
+        let open =
+            ScheduleDeliveryMetricsStore::recipient_page(&path, &metric, false, 0, 1).await?;
+        assert_eq!((open.saved, open.total, open.rows.len()), (22, 2, 1));
+        assert_eq!(open.rows[0].subscription_id, "id-22");
+        assert_eq!(open.percentiles, Some((20, 10_000.0, 19_000.0)));
+        let next =
+            ScheduleDeliveryMetricsStore::recipient_page(&path, &metric, false, usize::MAX, 1)
+                .await?;
+        assert_eq!(next.rows[0].subscription_id, "id-21");
+        let all = ScheduleDeliveryMetricsStore::recipient_page(&path, &metric, true, 1, 5).await?;
+        assert_eq!((all.total, all.rows.len()), (22, 5));
+        assert_eq!(all.rows[0].subscription_id, "id-04");
+        metric.update_id = "second".into();
+        store.save_checkpoint(&path, &metric, &[]).await?;
+        metric.update_id = "other".into();
+        metric.source_key = "two".into();
+        store.save_checkpoint(&path, &metric, &[]).await?;
+        let history = ScheduleDeliveryMetricsStore::history_page(&path, "one", 1, 1).await?;
+        assert_eq!(history.total, 2);
+        assert_eq!(history.rows[0].update_id, "first");
+        let overview = ScheduleDeliveryMetricsStore::overview(&path).await?;
+        assert_eq!(overview.len(), 2);
+        assert_eq!(overview[1].update_id, "second");
+        let update = ScheduleDeliveryMetricsStore::load_update(&path, "first").await?;
+        assert!(update.is_some_and(|(_, index)| index == 1));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn worker_checkpoint_keeps_recipient_deltas_and_rejects_false_completion(
+    ) -> StorageResult<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("delivery.db");
+        let store = ScheduleDeliveryMetricsStore::new();
+        let now = DateTime::<Utc>::UNIX_EPOCH + Duration::days(7);
+        let mut metric = ScheduleDeliveryMetric::from(ScheduleDeliveryMetricWire {
+            source_key: "test".into(),
+            detected_at_utc: now,
+            update_id: "update".into(),
+            expected: 2,
+            status: "completed".into(),
+            ..Default::default()
+        });
+        assert!(!metric.is_complete());
+        let mut first = ScheduleDeliveryRecipientSnapshot {
+            subscription_id: "a".into(),
+            status: "pending".into(),
+            publication_key: Some("target-a".into()),
+            progress: ScheduleDeliveryRecipientProgress::default(),
+            first_accepted_at_utc: None,
+            accepted_at_utc: None,
+        };
+        let mut other = first.clone();
+        other.subscription_id = "b".into();
+        other.publication_key = Some("target-b".into());
+        other.status = "unchanged".into();
+        other.progress.reason_code = "unchanged".into();
+        metric.unchanged = 1;
+        metric.status = "completed".into();
+        store
+            .save_checkpoint(&path, &metric, &[first.clone(), other.clone()])
+            .await?;
+        let summary = ScheduleDeliveryMetricsStore::load_recent_metrics_from_disk(&path, 1).await?;
+        assert_eq!(summary[0].status, "partial");
+        assert_eq!(summary[0].remaining(), 1);
+
+        first.first_accepted_at_utc = Some(now + Duration::seconds(2));
+        first.accepted_at_utc = Some(now + Duration::seconds(5));
+        first.status = "delivered".into();
+        first.progress.reason_code = "delivered".into();
+        first.progress.attempts = 2;
+        metric.delivered = 1;
+        metric.finished_at_utc = first.accepted_at_utc;
+
+        // A failure after writing both the summary and row A must roll both
+        // back. The next attempt should still be able to persist just row A.
+        let trigger_path = path.clone();
+        run_blocking(move || {
+            open_rw_create(&trigger_path, 500, true)?.execute_batch(
+                "CREATE TRIGGER reject_b BEFORE UPDATE ON schedule_delivery_recipients
+                 WHEN NEW.subscription_id = 'b'
+                 BEGIN SELECT RAISE(ABORT, 'reject second row'); END;",
+            )?;
+            Ok(())
+        })
+        .await?;
+        assert!(store
+            .save_checkpoint(&path, &metric, &[first.clone(), other.clone()])
+            .await
+            .is_err());
+        let summary = ScheduleDeliveryMetricsStore::load_recent_metrics_from_disk(&path, 1).await?;
+        assert_eq!(summary[0].remaining(), 1);
+        let rows = ScheduleDeliveryMetricsStore::load_recipients_from_disk(&path, "update").await?;
+        assert!(rows
+            .iter()
+            .any(|r| r.subscription_id == "a" && r.status == "pending"));
+
+        store
+            .save_checkpoint(&path, &metric, std::slice::from_ref(&first))
+            .await?;
+
+        let mut rows =
+            ScheduleDeliveryMetricsStore::load_recipients_from_disk(&path, "update").await?;
+        rows.sort_by(|a, b| a.subscription_id.cmp(&b.subscription_id));
+        assert_eq!(rows, vec![first, other]);
+        let summary = ScheduleDeliveryMetricsStore::load_recent_metrics_from_disk(&path, 1).await?;
+        assert!(summary[0].is_complete());
+        assert_eq!(summary[0].remaining(), 0);
+        Ok(())
+    }
 }

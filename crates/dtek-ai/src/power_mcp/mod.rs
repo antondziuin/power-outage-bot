@@ -7,8 +7,14 @@
 //! - `PowerMcpAssistantClient.VerifiedSourceCatalogue.cs` -> `evidence_helpers.rs`
 //! - `PowerMcpAssistantClient.PowerStatus.cs` -> `evidence_helpers.rs`
 
+mod address_lookup;
+mod address_query;
 pub mod conversation;
 pub mod evidence_helpers;
+mod house_verification;
+mod openrouter;
+mod voice;
+pub use voice::{transcribe_voice, voice_enabled};
 #[cfg(test)]
 mod tests;
 pub mod transport;
@@ -32,7 +38,7 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::error::AssistantError;
-use crate::evidence::AssistantReplyEvidence;
+use crate::evidence::{AssistantReplyEvidence, PowerQuestion};
 use crate::http_util::{build_direct_http_client, read_bounded_bytes};
 use crate::models::{
     system_clock, text_only_reply, AssistantAddressCandidate, AssistantAddressChoices,
@@ -46,13 +52,13 @@ use crate::requested_day::AssistantRequestedDay;
 
 use self::conversation::{
     apply_selected_source, build_active_address_context, build_address_context,
-    build_address_origin_context, build_chosen_address_context, build_continuing_address_context,
-    build_group_context, build_pending_selection_context, build_selected_source_context,
-    build_source_catalogue_context, build_system_prompt, contact_has_explicit_location,
-    is_address_continuation, is_building_statistics_request, is_mixed_statistics_request,
-    is_new_group_choice, is_own_address_statistics_request, is_short_address_continuation,
-    is_source_continuation, limit_requested_tool_result, limit_tool_result,
-    normalize_tool_arguments, remember_resolved_location,
+    build_address_origin_context, build_continuing_address_context, build_group_context,
+    build_pending_selection_context, build_selected_source_context, build_source_catalogue_context,
+    build_system_prompt, contact_has_explicit_location, is_address_continuation,
+    is_building_statistics_request, is_mixed_statistics_request, is_new_group_choice,
+    is_own_address_statistics_request, is_short_address_continuation, is_source_continuation,
+    limit_requested_tool_result, limit_tool_result, normalize_tool_arguments,
+    remember_resolved_location,
 };
 use self::evidence_helpers::{
     build_address_suggestions, build_location_choices, has_published_group, read_address_candidate,
@@ -68,9 +74,20 @@ pub use self::conversation::select_tool_reasoning_effort;
 pub use self::transport::create_principal_headers;
 
 const MAX_SESSIONS: usize = 256;
-const UNAVAILABLE_REPLY: &str = "Помічник зараз не може перевірити дані. Спробуйте трохи пізніше або натисніть «Головне меню», щоб відкрити свої адреси.";
-const BUSY_REPLY: &str = "Помічник зайнятий. Спробуйте за хвилину.";
-const ACCESS_DENIED_REPLY: &str = "Доступ до даних помічника зараз недоступний. Натисніть «Головне меню», щоб відкрити «Адреси», або зверніться до адміністратора.";
+pub const UNAVAILABLE_REPLY: &str =
+    "Помічник зараз не може перевірити дані. Графіки й сповіщення працюють і без GPT.";
+const BUSY_REPLY: &str = "Помічник зайнятий. Перегляньте графік або повторіть запит за хвилину.";
+const ACCESS_DENIED_REPLY: &str =
+    "Не вдалося перевірити доступ до даних помічника. Графіки доступні в головному меню.";
+
+/// Telegram can offer ordinary non-AI controls without reusing a stale suggestion.
+#[must_use]
+pub fn needs_manual_controls(text: &str) -> bool {
+    matches!(
+        text.trim(),
+        UNAVAILABLE_REPLY | BUSY_REPLY | ACCESS_DENIED_REPLY | AssistantReplyEvidence::SCOPE_REPLY
+    )
+}
 
 /// Boxed future helper for object-safe async traits.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -103,6 +120,25 @@ pub trait AssistantContextStore: Send + Sync {
 
 /// Optional callback invoked when `search_addresses` returns an uncached exact catalog street.
 pub trait StreetWarmer: Send + Sync {
+    /// Complete, confirmed catalogue page set for a numeric house prefix.
+    /// None means the catalogue read was incomplete or unavailable.
+    fn house_numbers<'a>(
+        &'a self,
+        _address: &'a AssistantAddressCandidate,
+        _prefix: &'a str,
+        _cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<Option<Vec<String>>, AssistantError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn lookup_house<'a>(
+        &'a self,
+        _address: &'a AssistantAddressCandidate,
+        _cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<Option<Value>, AssistantError>> {
+        Box::pin(async { Ok(None) })
+    }
+
     fn warm_street<'a>(
         &'a self,
         source_id: &'a str,
@@ -207,6 +243,8 @@ pub struct AssistantReplyRequest {
     pub question: String,
     pub cancel: CancellationToken,
     pub chosen_address: Option<AssistantAddressCandidate>,
+    address_hints: Vec<AssistantAddressCandidate>,
+    group_hints: Vec<AssistantGroupCandidate>,
     pub warm_street: Option<Arc<dyn StreetWarmer>>,
 }
 
@@ -223,12 +261,26 @@ impl AssistantReplyRequest {
             question: question.into(),
             cancel,
             chosen_address: None,
+            address_hints: Vec::new(),
+            group_hints: Vec::new(),
             warm_street: None,
         }
     }
 
     pub fn with_chosen_address(mut self, address: Option<AssistantAddressCandidate>) -> Self {
         self.chosen_address = address;
+        self
+    }
+
+    /// Private, user-owned search hints only. They are never evidence, stored history
+    /// or part of a model prompt.
+    pub fn with_address_hints(mut self, addresses: Vec<AssistantAddressCandidate>) -> Self {
+        self.address_hints = addresses;
+        self
+    }
+
+    pub fn with_group_hints(mut self, groups: Vec<AssistantGroupCandidate>) -> Self {
+        self.group_hints = groups;
         self
     }
 
@@ -258,8 +310,11 @@ pub(crate) struct Conversation {
     pub(crate) requested_day: Option<AssistantRequestedDay>,
     pub(crate) schedule_intent: bool,
     pub(crate) power_status_intent: bool,
+    power_focus: PowerQuestion,
     pub(crate) pending_group: Option<String>,
     pub(crate) pending_address_query: Option<String>,
+    pending_address_setup: bool,
+    pending_streets: HashMap<String, address_query::SearchTarget>,
     pub(crate) owned_subscription_id: Option<i64>,
     pub(crate) context_path: Option<PathBuf>,
     pub(crate) aggregate_intent: bool,
@@ -281,8 +336,11 @@ impl Conversation {
             requested_day: None,
             schedule_intent: false,
             power_status_intent: false,
+            power_focus: PowerQuestion::Current,
             pending_group: None,
             pending_address_query: None,
+            pending_address_setup: false,
+            pending_streets: HashMap::new(),
             owned_subscription_id: None,
             context_path: None,
             aggregate_intent: false,
@@ -319,6 +377,19 @@ impl Conversation {
         }
     }
 
+    fn ask_for_detail(
+        &mut self,
+        turn: &TurnContext<'_>,
+        text: impl Into<String>,
+    ) -> AssistantAddressReply {
+        let text = text.into();
+        self.record_exchange(&turn.request.question, &text, turn.options);
+        AssistantAddressReply {
+            clear_previous_actions: true,
+            ..text_only_reply(text)
+        }
+    }
+
     fn reset(&mut self) {
         self.messages.clear();
         self.clear_structured_state();
@@ -333,8 +404,11 @@ impl Conversation {
         self.requested_day = None;
         self.schedule_intent = false;
         self.power_status_intent = false;
+        self.power_focus = PowerQuestion::Current;
         self.pending_group = None;
         self.pending_address_query = None;
+        self.pending_address_setup = false;
+        self.pending_streets.clear();
         self.owned_subscription_id = None;
         self.aggregate_intent = false;
         self.own_address_aggregate_intent = false;
@@ -480,6 +554,54 @@ impl PowerMcpAssistantClient {
         Some(base.join("assistant-conversation-context.db"))
     }
 
+    /// Reserve a bounded per-user gate for both reset and ordinary questions.
+    fn acquire_session(
+        &self,
+        user_id: i64,
+        now: DateTime<Utc>,
+        session_ttl: Duration,
+    ) -> Option<Arc<SessionEntry>> {
+        let entry = {
+            let mut sessions = self.inner.sessions.lock();
+            sessions.retain(|_, v| {
+                let m = v.meta.lock();
+                if m.active_requests > 0 {
+                    return true;
+                }
+                let elapsed = (now - m.last_used).to_std().unwrap_or(Duration::ZERO);
+                elapsed <= session_ttl
+            });
+            if let Some(existing) = sessions.get(&user_id) {
+                existing.meta.lock().active_requests += 1;
+                Arc::clone(existing)
+            } else {
+                if sessions.len() >= MAX_SESSIONS {
+                    let oldest_key = sessions
+                        .iter()
+                        .filter_map(|(&k, v)| {
+                            let m = v.meta.lock();
+                            (m.active_requests == 0).then_some((k, m.last_used))
+                        })
+                        .min_by_key(|&(_, ts)| ts)
+                        .map(|(k, _)| k);
+                    let evict_key = oldest_key?;
+                    sessions.remove(&evict_key);
+                }
+                let fresh = Arc::new(SessionEntry {
+                    gate: Arc::new(AsyncMutex::new(Conversation::new(now))),
+                    meta: SyncMutex::new(SessionMeta {
+                        last_used: now,
+                        active_requests: 1,
+                    }),
+                });
+                sessions.insert(user_id, Arc::clone(&fresh));
+                fresh
+            }
+        };
+
+        Some(entry)
+    }
+
     /// Clears both in-memory conversation state and durable structured context for `user_id`.
     pub async fn reset(
         &self,
@@ -490,22 +612,11 @@ impl PowerMcpAssistantClient {
         if cancel.is_cancelled() {
             return Err(AssistantError::Cancelled);
         }
-        let entry = {
-            let sessions = self.inner.sessions.lock();
-            if let Some(e) = sessions.get(&user_id) {
-                e.meta.lock().active_requests += 1;
-                Some(Arc::clone(e))
-            } else {
-                None
-            }
-        };
-
-        let Some(entry) = entry else {
-            if let Some(path) = options.and_then(Self::context_path_for) {
-                self.delete_stored_context(&path, user_id, &cancel).await?;
-            }
-            return Ok(());
-        };
+        // Use the same gate as a new question even after a restart. Otherwise a
+        // message can reload the previous address while deletion is in progress.
+        let entry = self
+            .acquire_session(user_id, self.inner.clock.utc_now(), Duration::MAX)
+            .ok_or(AssistantError::ContextResetFailed)?;
 
         let _active_guard = ActiveRequestGuard {
             entry: Arc::clone(&entry),
@@ -527,11 +638,10 @@ impl PowerMcpAssistantClient {
             Some(opts) => Self::context_path_for(opts),
             None => session.context_path.clone(),
         };
-        drop(session);
-
         if let Some(path) = context_path {
             self.delete_stored_context(&path, user_id, &cancel).await?;
         }
+        drop(session);
         Ok(())
     }
 
@@ -555,6 +665,11 @@ impl PowerMcpAssistantClient {
     ) -> Result<AssistantAddressReply, AssistantError> {
         if request.cancel.is_cancelled() {
             return Err(AssistantError::Cancelled);
+        }
+        if request.chosen_address.is_none()
+            && AssistantReplyEvidence::is_unrelated_task(&request.question)
+        {
+            return Ok(text_only_reply(AssistantReplyEvidence::SCOPE_REPLY));
         }
         let max_input = options.open_ai_assistant_max_input_chars.clamp(80, 4000) as usize;
         if request.question.chars().count() > max_input {
@@ -597,44 +712,8 @@ impl PowerMcpAssistantClient {
             history_ttl
         };
 
-        let entry = {
-            let mut sessions = self.inner.sessions.lock();
-            sessions.retain(|_, v| {
-                let m = v.meta.lock();
-                if m.active_requests > 0 {
-                    return true;
-                }
-                let elapsed = (now - m.last_used).to_std().unwrap_or(Duration::ZERO);
-                elapsed <= session_ttl
-            });
-            if let Some(existing) = sessions.get(&request.user_id) {
-                existing.meta.lock().active_requests += 1;
-                Arc::clone(existing)
-            } else {
-                if sessions.len() >= MAX_SESSIONS {
-                    let oldest_key = sessions
-                        .iter()
-                        .filter_map(|(&k, v)| {
-                            let m = v.meta.lock();
-                            (m.active_requests == 0).then_some((k, m.last_used))
-                        })
-                        .min_by_key(|&(_, ts)| ts)
-                        .map(|(k, _)| k);
-                    let Some(evict_key) = oldest_key else {
-                        return Ok(text_only_reply(BUSY_REPLY));
-                    };
-                    sessions.remove(&evict_key);
-                }
-                let fresh = Arc::new(SessionEntry {
-                    gate: Arc::new(AsyncMutex::new(Conversation::new(now))),
-                    meta: SyncMutex::new(SessionMeta {
-                        last_used: now,
-                        active_requests: 1,
-                    }),
-                });
-                sessions.insert(request.user_id, Arc::clone(&fresh));
-                fresh
-            }
+        let Some(entry) = self.acquire_session(request.user_id, now, session_ttl) else {
+            return Ok(text_only_reply(BUSY_REPLY));
         };
 
         let _active_guard = ActiveRequestGuard {
@@ -828,6 +907,22 @@ impl PowerMcpAssistantClient {
         let deadline = &turn.deadline;
         let now = turn.now;
 
+        if AssistantRequestedDay::needs_date_clarification(question, now) {
+            session.requested_day = None;
+            return Ok(session.ask_for_detail(turn, "Уточніть дату відключень. Напишіть «сьогодні», «завтра» або дату у форматі ДД.ММ.РРРР."));
+        }
+        if AssistantRequestedDay::multiple_group_numbers(question)
+            && (!AssistantRequestedDay::is_comparison_or_period_request(question)
+                || conversation::is_subscription_request(question))
+        {
+            session.pending_group = None;
+            session.selected_group = None;
+            return Ok(session.ask_for_detail(
+                turn,
+                "Ви вказали кілька груп. Яку саме обрати? Надішліть один номер групи та регіон.",
+            ));
+        }
+
         mcp.initialize(deadline).await?;
         let tools = mcp.list_tools(is_admin, deadline).await?;
         if !tools.contains_key("get_access") {
@@ -837,6 +932,88 @@ impl PowerMcpAssistantClient {
         verify_access(&access, telegram_user_id, is_admin)?;
 
         let max_calls = options.open_ai_assistant_max_tool_calls.clamp(1, 20) as usize;
+        let mut city_group = AssistantRequestedDay::city_group(question);
+        let plain_power = !flags.aggregate_request
+            && !flags.mixed_statistics_request
+            && !flags.contact_request
+            && !flags.technical_request
+            && !flags.new_group_choice
+            && turn.request.chosen_address.is_none()
+            && !AssistantRequestedDay::is_comparison_or_period_request(question)
+            && conversation::plain_power_question(question);
+        let use_saved = plain_power
+            && !flags.continuing_address
+            && session.owned_subscription_id.is_none()
+            && session.selected_group.is_none()
+            && session.pending_group.is_none()
+            && session.pending_address_query.is_none();
+        if use_saved && turn.request.address_hints.len() + turn.request.group_hints.len() > 1 {
+            session.pending_address_setup = false;
+            let choices = saved_power_choices(&turn.request);
+            return Ok(session.clarification_reply(turn, (choices.prompt.clone(), choices)));
+        }
+        if turn.request.chosen_address.is_none()
+            && !flags.aggregate_request
+            && !flags.contact_request
+            && tools.contains_key("get_schedule")
+        {
+            for group in &turn.request.group_hints {
+                if let Some((source, label)) =
+                    REGION_CHOICES.iter().find(|(id, _)| *id == group.source_id)
+                {
+                    let number = group.group.trim_start_matches("GPV");
+                    if use_saved
+                        || (flags.previous_power_intent
+                            && question == format!("група {number}, {label}"))
+                    {
+                        if !use_saved {
+                            session.power_status_intent = flags.previous_power_intent;
+                        }
+                        city_group = Some((*source, number.to_owned()));
+                        break;
+                    }
+                }
+            }
+        }
+        if city_group.is_none()
+            && !plain_power
+            && !flags.technical_request
+            && !flags.aggregate_request
+            && !flags.mixed_statistics_request
+            && !flags.contact_request
+            && !flags.new_group_choice
+            && turn.request.chosen_address.is_none()
+            && !AssistantRequestedDay::is_comparison_or_period_request(question)
+            && tools.contains_key("search_addresses")
+        {
+            if let Some(previous) = session.pending_address_query.as_deref() {
+                if address_query::unclear_correction(question) {
+                    let street = address_query::split_house(previous).0;
+                    return Ok(session.ask_for_detail(turn,format!("{street}. Не вдалося розібрати номер будинку. Можна надіслати лише номер цифрами.")));
+                }
+            }
+            let mut parsed = address_query::parse(session, question);
+            if parsed.is_none() {
+                match openrouter::extract(&self.inner.openai_http, question, deadline).await? {
+                    openrouter::Parsed::Address(fragment) => {
+                        parsed = address_query::from_fragment(session, question, &fragment)
+                    }
+                    openrouter::Parsed::Clarify => {
+                        return Ok(session.ask_for_detail(
+                            turn,
+                            "Яку адресу перевірити? Напишіть одну вулицю й номер будинку.",
+                        ))
+                    }
+                    openrouter::Parsed::Skip => {}
+                }
+            }
+            if let Some(request) = parsed {
+                return address_query::resolve(
+                    session, turn, mcp, request, max_calls, &tools, flags,
+                )
+                .await;
+            }
+        }
         let group_budget =
             if tools.contains_key("list_sources") && tools.contains_key("get_schedule") {
                 max_calls
@@ -857,7 +1034,10 @@ impl PowerMcpAssistantClient {
         }
 
         let mut resolved_contact_source: Option<String> = None;
-        if !flags.technical_request
+        let mut resolved_region = None;
+        if city_group.is_none()
+            && !plain_power
+            && !flags.technical_request
             && !flags.aggregate_request
             && (AssistantRequestedDay::is_location_clarification(question)
                 || flags.explicit_contact_location)
@@ -900,16 +1080,215 @@ impl PowerMcpAssistantClient {
                     return Ok(session.clarification_reply(turn, choices));
                 }
             }
-            if remember_resolved_location(session, &loc) && flags.explicit_contact_location {
-                resolved_contact_source = session
+            if remember_resolved_location(session, &loc) {
+                resolved_region = session
                     .selected_source
                     .as_ref()
                     .and_then(|s| s.source_id.clone());
+                if flags.explicit_contact_location {
+                    resolved_contact_source = resolved_region.clone();
+                }
+            }
+        }
+
+        // The previous setup intent only carries through a choice or a short
+        // clarification. A fresh schedule question can follow a failed lookup.
+        let previous_user = session
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+            .and_then(|m| m.get("content").and_then(Value::as_str));
+        let region_choice = previous_user
+            .and_then(|last| {
+                AssistantRequestedDay::single_named_group(last)
+                    .or_else(|| AssistantRequestedDay::read_group_choice(last))
+            })
+            .is_some_and(|raw| {
+                let upper = raw.to_ascii_uppercase();
+                let number = upper.strip_prefix("GPV").unwrap_or(&upper);
+                REGION_CHOICES
+                    .iter()
+                    .any(|(_, label)| question.trim() == format!("група {number}, {label}"))
+            });
+        let short_answer = (session.pending_group.is_some()
+            || session.pending_address_query.is_some())
+            && AssistantRequestedDay::is_clarification(question)
+            && !AssistantRequestedDay::has_explicit_day(question)
+            && !AssistantReplyEvidence::is_power_status_request(question);
+        let setup_request = conversation::is_subscription_request(question)
+            || (turn.request.chosen_address.is_some() && session.pending_address_setup)
+            || ((turn.request.chosen_address.is_some() || region_choice || short_answer)
+                && previous_user.is_some_and(conversation::is_subscription_request));
+        let mut duration_clarified = false;
+        let mut explicit_duration = false;
+        if !flags.contact_request
+            && !flags.aggregate_request
+            && !flags.technical_request
+            && turn.request.chosen_address.is_none()
+            && !AssistantRequestedDay::multiple_group_numbers(question)
+        {
+            if let Some((region, number)) = city_group {
+                duration_clarified = !setup_request
+                    && previous_user.is_some_and(AssistantReplyEvidence::asks_group_duration)
+                    && session
+                        .messages
+                        .last()
+                        .and_then(|m| m.get("content"))
+                        .and_then(Value::as_str)
+                        == Some(ASK_DURATION_GROUP);
+                explicit_duration =
+                    !setup_request && AssistantReplyEvidence::duration_question(question, true);
+                resolved_region = Some(region.to_owned());
+                session.pending_group = Some(number);
+            }
+        }
+        // A duration follow-up belongs to the last selected group. Fetch its
+        // schedule again, without switching to a list of saved addresses.
+        let duration_followup = AssistantReplyEvidence::asks_group_duration(question)
+            && turn.request.chosen_address.is_none()
+            && !session.address_origin
+            && session.active_address.is_none();
+        let duration = duration_followup || duration_clarified || explicit_duration;
+        let day_followup = session.selected_group.is_some()
+            && session.pending_group.is_none()
+            && !session.address_origin
+            && !flags.contact_request
+            && !flags.aggregate_request
+            && !flags.technical_request
+            && (AssistantRequestedDay::is_day_only(question) || plain_power);
+        if duration_followup || day_followup {
+            let Some(group) = session.selected_group.as_ref() else {
+                return Ok(session.ask_for_detail(turn, ASK_DURATION_GROUP));
+            };
+            resolved_region = Some(group.source_id.clone());
+            session.pending_group = Some(group.group.clone());
+        }
+        if (duration_followup || duration_clarified)
+            && !AssistantRequestedDay::has_explicit_day(question)
+        {
+            session.requested_day = flags.previous_day;
+        }
+        // Keep both halves of a verified group/region selection together. A model
+        // turn cannot substitute another queue or fall back to a different city.
+        if let Some(pending) = session.pending_group.clone().filter(|_| {
+            !flags.contact_request
+                && (duration || !flags.aggregate_request)
+                && !flags.technical_request
+                && turn.request.chosen_address.is_none()
+        }) {
+            let upper = pending.to_ascii_uppercase();
+            let number = upper.strip_prefix("GPV").unwrap_or(&upper);
+            let button = REGION_CHOICES
+                .iter()
+                .find(|(_, label)| question.trim() == format!("група {number}, {label}"));
+            let source = if flags.new_group_choice {
+                session
+                    .selected_source
+                    .as_ref()
+                    .and_then(|s| s.source_id.clone())
+            } else if let Some((source, _)) = button {
+                Some((*source).to_owned())
+            } else {
+                resolved_region
+            };
+            if let Some(source) = source.filter(|_| tools.contains_key("get_schedule")) {
+                // An explicit city/group replaces the old address even if this
+                // queue is unavailable. A correction such as "3.1" must be
+                // checked in the newly requested city, never the previous one.
+                session.address_origin = false;
+                session.active_address = None;
+                session.owned_subscription_id = None;
+                session.pending_address_query = None;
+                session.pending_address_setup = false;
+                session.pending_streets.clear();
+                session.address_candidates.clear();
+                session.selected_group = None;
+                session.selected_source = Some(SelectedSource {
+                    source_id: Some(source.clone()),
+                    label: REGION_CHOICES
+                        .iter()
+                        .find(|(id, _)| *id == source)
+                        .map(|(_, label)| (*label).to_owned()),
+                });
+                let (args, result) = if number.bytes().all(|b| b.is_ascii_digit()) {
+                    let mut hits =
+                        published_subgroups(mcp, &source, number, deadline, max_calls).await?;
+                    if hits.len() > 1 {
+                        let region = session
+                            .selected_source
+                            .as_ref()
+                            .and_then(|s| s.label.as_deref())
+                            .unwrap_or(&source);
+                        let prompt = format!("{region} · Черга {number}. Яку підгрупу обрати?");
+                        let options = hits
+                            .into_iter()
+                            .map(|(args, _)| {
+                                let full = args["group"].as_str().unwrap_or_default();
+                                let action = if setup_request {
+                                    "Додай групу"
+                                } else {
+                                    "Покажи графік групи"
+                                };
+                                crate::models::AssistantAddressChoice {
+                                    address: None,
+                                    label: format!("{region} · {full}"),
+                                    follow_up: Some(format!("{action} {full}, {region}")),
+                                }
+                            })
+                            .collect();
+                        return Ok(session.clarification_reply(
+                            turn,
+                            (prompt.clone(), AssistantAddressChoices { prompt, options }),
+                        ));
+                    }
+                    let Some(hit) = hits.pop() else {
+                        return Ok(session.ask_for_detail(turn, group_not_verified(number)));
+                    };
+                    hit
+                } else {
+                    let args = json!({"source_id":source,"group":number});
+                    let result = mcp.call("get_schedule", &args, deadline).await?;
+                    (args, result)
+                };
+                if let Some(group) = read_group_candidate(&args, &result) {
+                    remember_selected_source(session, "get_schedule", &args, &result);
+                    session.selected_group = Some(group.clone());
+                    session.pending_group = None;
+                    let focused = (session.power_status_intent
+                        && !duration
+                        && !setup_request
+                        && (AssistantReplyEvidence::is_power_status_request(question)
+                            || flags.previous_power_intent)
+                        && session.requested_day.map(|day| day.date) == Some(flags.today_date)
+                        // A named group and day is also a request for the day's full timetable.
+                        && (plain_power || !AssistantRequestedDay::has_explicit_day(question))
+                        && !AssistantRequestedDay::is_comparison_or_period_request(question))
+                    .then(|| try_tool_data(&result))
+                    .flatten()
+                    .and_then(|data| {
+                        AssistantReplyEvidence::power_reply(&data, now, session.power_focus)
+                    });
+                    let text = focused.unwrap_or_else(|| {
+                        verified_group_days(&result, question, session.requested_day, now, duration)
+                    });
+                    let text = group_reply_text(&group, session, &text, setup_request && !duration);
+                    session.record_exchange(question, &text, options);
+                    return Ok(AssistantAddressReply {
+                        text,
+                        address: None,
+                        group: Some(group),
+                        choices: None,
+                        clear_previous_actions: true,
+                    });
+                }
+                return Ok(session.ask_for_detail(turn, group_not_verified(number)));
             }
         }
 
         let mut presentation = AssistantDataPresentation::new();
         let mut address: Option<AssistantAddressCandidate> = None;
+        let previous_group = session.selected_group.clone();
         let mut group: Option<AssistantGroupCandidate> = None;
         let mut groups: Vec<AssistantGroupCandidate> = Vec::new();
         let mut schedule_requests: Vec<Value> = Vec::new();
@@ -921,14 +1300,22 @@ impl PowerMcpAssistantClient {
         let mut address_suggestions: Option<(String, AssistantAddressChoices)> = None;
 
         let mut chosen_preview: Option<(Value, Value)> = None;
-        let requested_address = turn.request.chosen_address.clone().or_else(|| {
+        let mut requested_address = turn.request.chosen_address.clone().or_else(|| {
             flags
                 .continuing_address
                 .then(|| session.active_address.clone())
                 .flatten()
         });
+        if use_saved && tools.contains_key("address_preview") {
+            requested_address = turn.request.address_hints.first().cloned();
+        }
         let mut question_address = requested_address.clone();
 
+        if turn.request.chosen_address.is_some() && !tools.contains_key("address_preview") {
+            return Ok(text_only_reply(
+                "Перевірка адреси тимчасово недоступна. Спробуйте натиснути адресу ще раз.",
+            ));
+        }
         if let Some(ref req_addr) = requested_address {
             if tools.contains_key("address_preview") {
                 let args = json!({
@@ -937,10 +1324,16 @@ impl PowerMcpAssistantClient {
                     "street": req_addr.street,
                     "building": req_addr.building
                 });
-                let res = mcp.call("address_preview", &args, deadline).await?;
+                let mut res = mcp.call("address_preview", &args, deadline).await?;
+                if let Some(warmer) = &turn.request.warm_street {
+                    res = address_lookup::verify_preview(res, warmer.as_ref(), req_addr, deadline)
+                        .await?;
+                }
                 address = remember_address_candidates(session, "address_preview", &args, &res);
                 if let Some(ref confirmed) = address {
                     session.active_address = Some(confirmed.clone());
+                    session.pending_address_query = None;
+                    session.pending_address_setup = false;
                 } else if turn.request.chosen_address.is_some() {
                     session.active_address = None;
                 }
@@ -950,6 +1343,30 @@ impl PowerMcpAssistantClient {
                     &res,
                     address.as_ref(),
                 );
+                if turn.request.chosen_address.is_some() || plain_power {
+                    let Some(selected) = address else {
+                        // Never substitute a saved address or a regional group
+                        // if the selected house could not be verified.
+                        let text = try_build_address_lookup_reply(&res).unwrap_or_else(||
+                            "Не вдалося перевірити графік цього будинку. Спробуйте ще раз трохи пізніше.".to_owned());
+                        session.record_exchange(question, &text, options);
+                        return Ok(text_only_reply(text));
+                    };
+                    remember_schedule_evidence(
+                        &mut schedule_evidence,
+                        "address_preview",
+                        &args,
+                        &res,
+                        Some(&selected),
+                    );
+                    return Ok(address_query::confirmed_reply(
+                        session,
+                        turn,
+                        selected,
+                        &schedule_evidence,
+                        setup_request,
+                    ));
+                }
                 chosen_preview = Some((args, res));
                 address_data_used = true;
                 session.address_origin = true;
@@ -963,7 +1380,7 @@ impl PowerMcpAssistantClient {
             && !flags.contact_request
             && !flags.new_group_choice
             && requested_address.is_none()
-            && is_short_address_continuation(question)
+            && (is_short_address_continuation(question) || plain_power)
         {
             session.owned_subscription_id
         } else {
@@ -980,6 +1397,20 @@ impl PowerMcpAssistantClient {
                     &res,
                     None,
                 );
+                if plain_power && session.power_status_intent {
+                    if let Some(text) = try_verified_power_status_reply(
+                        &schedule_evidence,
+                        None,
+                        None,
+                        false,
+                        false,
+                        now,
+                        session.power_focus,
+                    ) {
+                        session.record_exchange(question, &text, options);
+                        return Ok(text_only_reply(text));
+                    }
+                }
                 owned_preview = Some((args, res));
                 address_data_used = true;
             }
@@ -1054,8 +1485,6 @@ impl PowerMcpAssistantClient {
                 system_content.push_str(&build_address_context(&session.address_candidates));
                 system_content.push_str(build_address_origin_context(session.address_origin));
             }
-        } else if turn.request.chosen_address.is_some() {
-            system_content.push_str(build_chosen_address_context(chosen_confirmed));
         } else {
             system_content.push_str(build_continuing_address_context(chosen_confirmed));
         }
@@ -1162,6 +1591,16 @@ impl PowerMcpAssistantClient {
                     .ok_or(AssistantError::Protocol)?
                     .to_owned();
 
+                // Verified renderers below take precedence. Free-form prose alone
+                // can never establish the physical presence of electricity.
+                if conversation::claims_subscription_change(&answer) {
+                    answer =
+                        "Пошук не змінює налаштувань. Підключення потребує окремого підтвердження."
+                            .to_owned();
+                } else if AssistantReplyEvidence::unsupported_power_claim(&answer) {
+                    answer = AssistantReplyEvidence::UNKNOWN_POWER_STATUS.to_owned();
+                }
+
                 if flags.contact_request {
                     if let (Some(ref contacts), Some(ref csrc)) = (&contact_result, &contact_source)
                     {
@@ -1196,6 +1635,11 @@ impl PowerMcpAssistantClient {
                     address_suggestions = None;
                 }
 
+                if address_suggestions.is_some() {
+                    address = None;
+                    group = None;
+                    session.selected_group = None;
+                }
                 if !flags.aggregate_request
                     && !mixed_statistics_read
                     && !flags.technical_request
@@ -1216,10 +1660,13 @@ impl PowerMcpAssistantClient {
                             now,
                         ) {
                             answer = verified;
-                        } else if session.owned_subscription_id.is_some() && !flags.new_group_choice
+                        } else if session.owned_subscription_id.is_some()
+                            || requested_address.is_some()
+                            || !schedule_evidence.is_empty()
+                            || group.is_some()
                         {
                             answer = format!(
-                                "Зараз не вдалося підтвердити погодинний графік вашої адреси на {}. Спробуйте перевірити ще раз пізніше.",
+                                "Не вдалося підтвердити повний графік на {}. Спробуйте перевірити ще раз пізніше.",
                                 requested_day.date.format("%d.%m.%Y")
                             );
                         }
@@ -1240,6 +1687,7 @@ impl PowerMcpAssistantClient {
                         !session.address_origin || flags.new_group_choice,
                         flags.new_group_choice,
                         now,
+                        session.power_focus,
                     ) {
                         answer = power_answer;
                     } else if !schedule_evidence.is_empty()
@@ -1258,6 +1706,18 @@ impl PowerMcpAssistantClient {
                     }
                 }
 
+                if address.is_none()
+                    && address_suggestions.is_none()
+                    && group.is_none()
+                    && !flags.contact_request
+                    && !flags.aggregate_request
+                    && (!schedule_requests.is_empty()
+                        || conversation::is_subscription_request(question))
+                {
+                    if let Some(number) = AssistantRequestedDay::single_named_group(question) {
+                        return Ok(session.ask_for_detail(turn, group_not_verified(&number)));
+                    }
+                }
                 let raw_final = address_suggestions
                     .as_ref()
                     .map(|(t, _)| t.as_str())
@@ -1294,6 +1754,13 @@ impl PowerMcpAssistantClient {
                     session.pending_group = None;
                 }
 
+                let final_answer = if let Some(ref selected) = group {
+                    group_reply_text(selected, session, &final_answer, setup_request)
+                } else if let Some(candidate) = address.as_ref().filter(|_| setup_request) {
+                    address_setup_text(candidate, &schedule_evidence)
+                } else {
+                    final_answer
+                };
                 session.record_exchange(question, &final_answer, options);
 
                 tracing::info!(
@@ -1472,7 +1939,20 @@ impl PowerMcpAssistantClient {
                     session.address_candidates.clear();
                 }
 
-                let mut result = if saved_address_would_replace {
+                // address_preview echoes its arguments. Only allow a model-driven
+                // preview of an exact search result, never a guessed street or house.
+                let unconfirmed_preview = name == "address_preview"
+                    && !choice_already_confirmed
+                    && !awaiting_address_choice
+                    && !different_address_would_replace
+                    && (address.is_none() || read_address_candidate(&arguments) != address);
+                let mut result = if unconfirmed_preview {
+                    json!({
+                        "isError": true,
+                        "search_required": true,
+                        "notice": "Спочатку використайте search_addresses для введеної адреси. Не вгадуйте тип вулиці, будинок чи корпус."
+                    })
+                } else if saved_address_would_replace {
                     json!({
                         "isError": true,
                         "active_address_required": true,
@@ -1495,6 +1975,22 @@ impl PowerMcpAssistantClient {
                             "Було обрано конкретну адресу, але її перевірка вище не вдалася. Скажіть про недоступність даних цієї адреси; не підміняйте її іншою адресою."
                         }
                     })
+                } else if name == "search_addresses" && arguments["query"].is_string() {
+                    let (result, used) = address_lookup::search(
+                        mcp,
+                        arguments
+                            .get("query")
+                            .and_then(Value::as_str)
+                            .ok_or(AssistantError::Protocol)?,
+                        arguments.get("source_id").and_then(Value::as_str),
+                        arguments.get("settlement").and_then(Value::as_str),
+                        deadline,
+                        max_calls.saturating_sub(total_calls + pending_calls) + 1,
+                        tools.contains_key("resolve_location"),
+                    )
+                    .await?;
+                    total_calls += used.saturating_sub(1);
+                    result
                 } else {
                     mcp.call(name, &arguments, deadline).await?
                 };
@@ -1547,6 +2043,13 @@ impl PowerMcpAssistantClient {
                             deadline,
                         )
                         .await?;
+                        result = address_lookup::verify_house(
+                            result,
+                            warmer.as_ref(),
+                            question,
+                            deadline,
+                        )
+                        .await?;
                     }
                 }
 
@@ -1566,13 +2069,21 @@ impl PowerMcpAssistantClient {
                     if let Some(q) = arguments.get("query").and_then(Value::as_str) {
                         let q_len = q.chars().count();
                         if (1..=1000).contains(&q_len) {
-                            session.pending_address_query = Some(q.to_owned());
+                            session.pending_streets.clear();
+                            session.pending_address_query =
+                                Some(address_query::remember_query(q, question).to_owned());
+                            session.pending_address_setup = setup_request;
                         }
                     }
                 }
 
                 if name == "get_schedule" {
-                    let selected_group = read_group_candidate(&arguments, &result);
+                    let selected_group = read_group_candidate(&arguments, &result).filter(|g| {
+                        !AssistantRequestedDay::is_comparison_or_period_request(question)
+                            && (evidence_helpers::is_explicit_group_request(question, g)
+                                || (session.pending_group.is_none()
+                                    && previous_group.as_ref() == Some(g)))
+                    });
                     if let Some(ref sg) = selected_group {
                         if !groups.contains(sg) {
                             groups.push(sg.clone());
@@ -1598,11 +2109,22 @@ impl PowerMcpAssistantClient {
                     && !choice_already_confirmed
                     && !different_address_would_replace
                 {
-                    if !awaiting_address_choice {
+                    if !awaiting_address_choice && !unconfirmed_preview {
                         address = remember_address_candidates(session, name, &arguments, &result);
+                        // An exact catalogue match for a model-invented building
+                        // is only an option. Require the user to select it first.
+                        if name == "search_addresses"
+                            && address.as_ref().is_some_and(|addr| {
+                                !evidence_helpers::mentions_building(question, &addr.building)
+                            })
+                        {
+                            address = None;
+                        }
                         session.active_address = address.clone();
                         if address.is_some() {
                             session.pending_address_query = None;
+                            session.pending_address_setup = false;
+                            session.pending_group = None;
                         }
                         if flags.contact_request && flags.explicit_contact_location {
                             if let Some(ref addr) = address {
@@ -1610,8 +2132,26 @@ impl PowerMcpAssistantClient {
                             }
                         }
                         remember_verified_address_source(session, name, &result, address.as_ref());
-                        if name == "search_addresses" {
+                        if name == "search_addresses" && address.is_none() {
                             address_suggestions = build_address_suggestions(session, &result);
+                            if !flags.contact_request
+                                && !flags.aggregate_request
+                                && !flags.technical_request
+                                && !flags.new_group_choice
+                            {
+                                if let Some(reply) = address_query::catalogue_reply(
+                                    session,
+                                    turn,
+                                    &result,
+                                    question,
+                                    arguments["source_id"].is_string(),
+                                ) {
+                                    return Ok(reply);
+                                }
+                                if let Some(choices) = address_suggestions.take() {
+                                    return Ok(session.clarification_reply(turn, choices));
+                                }
+                            }
                         }
                     }
                     if name == "search_addresses" {
@@ -1644,6 +2184,7 @@ impl PowerMcpAssistantClient {
                     && !flags.technical_request
                     && !flags.contact_request
                     && flags.previous_power_intent
+                    && !AssistantRequestedDay::looks_like_schedule_request(question)
                     && address.is_some()
                     && is_address_continuation(question, address.as_ref())
                 {
@@ -2027,12 +2568,18 @@ fn prepare_session_intents(session: &mut Conversation, turn: &TurnContext<'_>) -
     let continuing_address = !aggregate_request
         && chosen_address.is_none()
         && session.active_address.is_some()
-        && is_address_continuation(question, session.active_address.as_ref());
+        && (is_address_continuation(question, session.active_address.as_ref())
+            || conversation::plain_power_question(question));
     let slot_clarification =
         AssistantRequestedDay::is_clarification(question) || is_new_group_choice(question);
     let continuing_power = previous_power_intent
+        && (chosen_address.is_some()
+            || !AssistantRequestedDay::looks_like_schedule_request(question))
         && (chosen_address.is_some() || continuing_address || slot_clarification);
     let power_question = AssistantReplyEvidence::is_power_status_request(question);
+    if power_question {
+        session.power_focus = PowerQuestion::parse(question);
+    }
     session.power_status_intent = !aggregate_request
         && !technical_request
         && !contact_request
@@ -2071,8 +2618,30 @@ fn prepare_session_intents(session: &mut Conversation, turn: &TurnContext<'_>) -
     }
 
     let new_group_choice = !aggregate_request && is_new_group_choice(question);
+    if !aggregate_request && !contact_request && chosen_address.is_none() {
+        if let Some(number) = AssistantRequestedDay::single_named_group(question) {
+            session.pending_group = Some(number);
+        }
+    }
     if new_group_choice {
+        // A fresh setup instruction is not consent to reuse some old city.
+        // Keep only a region resolved on the immediately preceding turn.
+        if conversation::is_subscription_request(question)
+            && (session.selected_group.is_some()
+                || session.address_origin
+                || !session
+                    .messages
+                    .iter()
+                    .rev()
+                    .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+                    .and_then(|m| m.get("content").and_then(Value::as_str))
+                    .is_some_and(AssistantRequestedDay::is_location_clarification))
+        {
+            session.selected_source = None;
+        }
         session.pending_group = AssistantRequestedDay::read_group_choice(question);
+        session.pending_address_setup = false;
+        session.pending_streets.clear();
         session.address_origin = false;
         session.pending_address_query = None;
         session.owned_subscription_id = None;
@@ -2084,11 +2653,13 @@ fn prepare_session_intents(session: &mut Conversation, turn: &TurnContext<'_>) -
         session.selected_group = None;
     }
     if let Some(ref chosen) = chosen_address {
+        session.pending_streets.clear();
         if session.active_address.as_ref() != Some(chosen) {
             session.active_address = None;
             session.address_candidates.clear();
         }
         session.selected_group = None;
+        session.pending_group = None;
         session.address_origin = true;
         session.owned_subscription_id = None;
     }
@@ -2238,6 +2809,9 @@ fn should_retry_scoped_building_statistics(tool: &str, arguments: &Value, result
 
 /// Detects a transient failure of a read-only address/schedule tool that is safe to retry.
 fn should_retry_transient_read(tool: &str, result: &Value) -> bool {
+    if tool == "search_addresses" && result["structuredContent"]["reason"] == "read_limit" {
+        return false;
+    }
     if !matches!(
         tool,
         "search_addresses" | "address_preview" | "address_state" | "get_schedule" | "my_addresses"
@@ -2265,6 +2839,251 @@ fn should_retry_transient_read(tool: &str, result: &Value) -> bool {
         })
 }
 
+// The directory can contain old subgroups. Only a published day with hours
+// is evidence, even if the operator returns a selected_group label.
+async fn published_subgroups(
+    mcp: &mut McpConnection,
+    source: &str,
+    number: &str,
+    deadline: &CancellationToken,
+    max_calls: usize,
+) -> Result<Vec<(Value, Value)>, AssistantError> {
+    let catalog = mcp
+        .call("get_schedule", &json!({"source_id":source}), deadline)
+        .await?;
+    let Some(data) = try_tool_data(&catalog).filter(|d| d["source_id"] == source) else {
+        return Ok(Vec::new());
+    };
+    let prefix = format!("{number}.");
+    let mut groups = Vec::new();
+    for raw in data["available_groups"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        let group = raw.strip_prefix("GPV").unwrap_or(raw);
+        if groups.contains(&group) {
+            continue;
+        }
+        if group == number
+            || group.strip_prefix(&prefix).is_some_and(|suffix| {
+                !suffix.is_empty()
+                    && suffix.len() <= 2
+                    && suffix.bytes().all(|b| b.is_ascii_digit())
+            })
+        {
+            groups.push(group);
+        }
+    }
+    if groups.len() >= max_calls || groups.len() > 6 {
+        return Ok(Vec::new());
+    }
+    let mut hits = Vec::new();
+    for group in groups {
+        let args = json!({"source_id":source,"group":group});
+        let result = mcp.call("get_schedule", &args, deadline).await?;
+        let Some(data) = try_tool_data(&result) else {
+            return Ok(Vec::new());
+        };
+        if data["source_id"] != source
+            || data["freshness"]["is_stale"] == true
+            || data["days"].as_array().is_none_or(Vec::is_empty)
+            || data["selected_group"]
+                .as_str()
+                .is_none_or(|g| g.strip_prefix("GPV").unwrap_or(g) != group)
+        {
+            return Ok(Vec::new());
+        }
+        if read_group_candidate(&args, &result).is_some() {
+            hits.push((args, result));
+        }
+    }
+    Ok(hits)
+}
+
+fn saved_power_choices(request: &AssistantReplyRequest) -> AssistantAddressChoices {
+    use crate::models::AssistantAddressChoice;
+    let region = |source: &str| {
+        REGION_CHOICES
+            .iter()
+            .find(|(id, _)| *id == source)
+            .map_or("", |(_, label)| *label)
+    };
+    let addresses = request.address_hints.iter().map(|addr| {
+        let label = [
+            region(&addr.source_id),
+            &addr.settlement,
+            &addr.street,
+            &addr.building,
+        ]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ");
+        AssistantAddressChoice {
+            label,
+            address: Some(addr.clone()),
+            follow_up: None,
+        }
+    });
+    let groups = request.group_hints.iter().map(|group| {
+        let label = region(&group.source_id);
+        let number = group.group.trim_start_matches("GPV");
+        AssistantAddressChoice {
+            label: format!("{label} · Група {number}"),
+            follow_up: Some(format!("група {number}, {label}")),
+            address: None,
+        }
+    });
+    let mut prompt = if request.group_hints.is_empty() {
+        "За якою адресою перевірити світло?"
+    } else {
+        "Який графік перевірити?"
+    }
+    .to_owned();
+    if request.address_hints.len() + request.group_hints.len() > 10 {
+        prompt.push_str(" Показую 10 варіантів. Можна написати іншу адресу або групу.");
+    }
+    AssistantAddressChoices {
+        prompt,
+        options: addresses.chain(groups).take(10).collect(),
+    }
+}
+
+fn verified_group_days(
+    result: &Value,
+    question: &str,
+    requested_day: Option<AssistantRequestedDay>,
+    now: DateTime<Utc>,
+    duration: bool,
+) -> String {
+    let today = now.with_timezone(&Kyiv).date_naive();
+    let dates = if let Some(day) = requested_day {
+        vec![day.date]
+    } else {
+        let dates = AssistantRequestedDay::explicit_dates(question, today).unwrap_or_default();
+        if dates.is_empty() && AssistantRequestedDay::is_comparison_or_period_request(question) {
+            return "Уточніть, за які дні показати графік. Наприклад, «сьогодні й завтра»."
+                .to_owned();
+        }
+        if dates.is_empty() {
+            vec![today]
+        } else {
+            dates.into_iter().collect()
+        }
+    };
+    let data = try_tool_data(result);
+    let mut reply = String::new();
+    for date in dates {
+        let day = data
+            .as_ref()
+            .and_then(|data| {
+                AssistantReplyEvidence::schedule_reply(
+                    data,
+                    AssistantRequestedDay::new(date),
+                    now,
+                    duration,
+                )
+            })
+            .unwrap_or_else(|| {
+                format!(
+                    "Повний графік на {} поки недоступний.",
+                    date.format("%d.%m.%Y")
+                )
+            });
+        // Avoid sending a truncated time interval when many days were requested.
+        if reply.chars().count() + day.chars().count() > 3300 {
+            return "Графік за ці дні не вміститься в одне повідомлення. Виберіть менше дат."
+                .to_owned();
+        }
+        if !reply.is_empty() {
+            reply.push_str("\n\n");
+        }
+        reply.push_str(&day);
+    }
+    reply
+}
+
+fn group_not_verified(number: &str) -> String {
+    format!("Не вдалося підтвердити групу {number} для цього регіону. Перевірте номер групи або вкажіть інший регіон.")
+}
+
+const ASK_DURATION_GROUP: &str = "Уточніть, для якої групи й регіону підсумувати години планових відключень. Наприклад, «Дніпро 3.1».";
+const CHOOSE_CHAT: &str = "Виберіть, куди надсилати графік.";
+
+fn address_setup_text(
+    address: &AssistantAddressCandidate,
+    evidence: &[ScheduleEvidence],
+) -> String {
+    let region = REGION_CHOICES
+        .iter()
+        .find(|(source, _)| *source == address.source_id)
+        .map(|(_, label)| *label)
+        .unwrap_or_default();
+    let house = format!("буд. {}", address.building);
+    let mut text = [region, &address.settlement, &address.street, &house]
+        .into_iter()
+        .filter(|s| !s.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join(", ");
+    if let Some(lines) = evidence
+        .iter()
+        .rev()
+        .find(|row| row.verified && row.address.as_ref() == Some(address))
+        .and_then(|row| row.data.pointer("/state/lines"))
+        .and_then(Value::as_array)
+        .filter(|lines| (2..=8).contains(&lines.len()))
+    {
+        let groups: Vec<_> = lines
+            .iter()
+            .filter_map(|line| line.get("group").and_then(Value::as_str))
+            .map(|g| g.strip_prefix("GPV").unwrap_or(g))
+            .filter(|g| g.len() <= 12 && g.chars().all(|c| c.is_ascii_digit() || c == '.'))
+            .collect();
+        if groups.len() == lines.len() {
+            text.push_str(&format!("\nУ будинку кілька ліній ({})", groups.join(", ")));
+        }
+    }
+    format!("{text}\n\n{CHOOSE_CHAT}")
+}
+
+fn group_reply_text(
+    group: &AssistantGroupCandidate,
+    session: &Conversation,
+    text: &str,
+    setup: bool,
+) -> String {
+    let number = group.group.strip_prefix("GPV").unwrap_or(&group.group);
+    let region = REGION_CHOICES
+        .iter()
+        .find(|(source, _)| *source == group.source_id)
+        .map(|(_, label)| *label)
+        .or_else(|| {
+            session
+                .selected_source
+                .as_ref()
+                .and_then(|s| s.label.as_deref())
+        });
+    let title = match region {
+        Some(label) => format!("{label} · Група {number}"),
+        None => format!("Група {number}"),
+    };
+    if setup {
+        return format!("{title}\n\n{CHOOSE_CHAT}");
+    }
+    let source_shown = region.is_some_and(|label| text.contains(label))
+        || session
+            .selected_source
+            .as_ref()
+            .and_then(|source| source.label.as_deref())
+            .is_some_and(|label| !label.is_empty() && text.contains(label));
+    if source_shown && text.contains(number) {
+        return text.to_owned();
+    }
+    truncate_chars(&format!("{title}\n{text}"), 3400).to_owned()
+}
+
 /// Only enabled sources with a real day-by-group schedule qualify for a button.
 /// Keep partial results if a provider fails, never fall back to unverified regions.
 async fn verified_region_choices(
@@ -2281,6 +3100,20 @@ async fn verified_region_choices(
     let group = upper.strip_prefix("GPV").unwrap_or(&upper);
     session.selected_source = None;
     session.selected_group = None;
+    if group.bytes().all(|b| b.is_ascii_digit()) {
+        // Pick the scope first. No region is claimed to have a published
+        // schedule until we have checked its subgroups.
+        let prompt = format!("Для якого регіону перевірити чергу {group}?");
+        let options = REGION_CHOICES
+            .iter()
+            .map(|(_, region)| crate::models::AssistantAddressChoice {
+                address: None,
+                label: (*region).to_owned(),
+                follow_up: Some(format!("група {group}, {region}")),
+            })
+            .collect();
+        return Ok((prompt.clone(), AssistantAddressChoices { prompt, options }));
+    }
     let mut regions = Vec::new();
     if budget > 1 && group.len() <= 40 {
         let check = async {
@@ -2338,52 +3171,32 @@ async fn warm_catalog_street_if_needed(
     let Some(streets) = data.get("catalog_streets").and_then(Value::as_array) else {
         return Ok(result);
     };
-    if !matches_empty || streets.is_empty() {
+    if !matches_empty
+        || streets.len() != 1
+        || data["has_more"] == true
+        || data["ambiguous"] == true
+        || data["lookup_status"] == "needs_selection"
+        || data["reason"] == "house_not_in_subscribed_cache"
+    {
         return Ok(result);
     }
 
-    let mut uncached_exact: Vec<(String, String, String)> = Vec::new();
-    for item in streets {
-        let Some(obj) = item.as_object() else {
-            continue;
-        };
-        let kind = obj.get("match_kind").and_then(Value::as_str);
-        let cached = obj.get("houses_cached").and_then(Value::as_bool) == Some(true);
-        let source_id = obj.get("source_id").and_then(Value::as_str).unwrap_or("");
-        let settlement = obj.get("settlement").and_then(Value::as_str).unwrap_or("");
-        let street = obj.get("street").and_then(Value::as_str).unwrap_or("");
-        if kind == Some("exact_street")
-            && !cached
-            && !source_id.trim().is_empty()
-            && (!street.trim().is_empty() || !settlement.trim().is_empty())
-        {
-            uncached_exact.push((
-                source_id.to_owned(),
-                settlement.to_owned(),
-                street.to_owned(),
-            ));
-        }
-    }
-    if uncached_exact.is_empty() {
+    let row = &streets[0];
+    if row["match_kind"] != "exact_street" || row["houses_cached"] == true {
         return Ok(result);
     }
-
-    let mut any_warmed = false;
-    for (source_id, settlement, street) in uncached_exact.iter().take(2) {
-        match warmer
-            .warm_street(source_id, settlement, street, cancel.clone())
-            .await
-        {
-            Ok(true) => any_warmed = true,
-            Ok(false) => {}
-            Err(AssistantError::Cancelled) if cancel.is_cancelled() => {
-                return Err(AssistantError::Cancelled);
-            }
-            Err(_) => {}
-        }
-    }
-    if !any_warmed || uncached_exact.len() != 1 {
+    let Some((source_id, settlement, street)) = evidence_helpers::read_street(row) else {
         return Ok(result);
+    };
+    match warmer
+        .warm_street(&source_id, &settlement, &street, cancel.clone())
+        .await
+    {
+        Ok(true) => {}
+        Err(AssistantError::Cancelled) if cancel.is_cancelled() => {
+            return Err(AssistantError::Cancelled);
+        }
+        Ok(false) | Err(_) => return Ok(result),
     }
     tokio::select! {
         biased;

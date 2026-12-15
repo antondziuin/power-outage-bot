@@ -146,8 +146,10 @@ pub fn build_daemon_components(
     loaded: &LoadedWorkerConfig,
     base_dir: &Path,
 ) -> BotResult<DaemonComponents> {
+    let mut bot = loaded.bot.clone();
+    bot.assistant_full_text_log_enabled &= loaded.logging.assistant_conversation_file.enabled;
     let runtime_config = BotRuntimeConfig {
-        bot: loaded.bot.clone(),
+        bot,
         data_api: loaded.data_api.clone(),
         base_directory: base_dir.to_path_buf(),
     };
@@ -193,6 +195,11 @@ pub fn build_daemon_components(
     .then(|| PathBuf::from(loaded.logging.assistant_conversation_file.path.trim()));
     let journal_config = AssistantConversationJournalConfig {
         enabled: loaded.logging.assistant_conversation_file.enabled,
+        full_text_enabled: loaded.bot.assistant_full_text_log_enabled,
+        full_text_retained_limit: usize::try_from(
+            loaded.bot.assistant_full_text_log_retained_file_count_limit.max(1),
+        )
+        .unwrap_or(3),
         path: journal_path,
         data_directory: Some(runtime_config.resolved_data_dir()),
         rolling_interval: JournalRollingInterval::parse_or_default(Some(

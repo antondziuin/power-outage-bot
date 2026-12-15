@@ -14,6 +14,7 @@ pub mod presentation;
 pub mod queue;
 mod regex_util;
 pub mod requested_day;
+mod spoken;
 pub mod template_assistant;
 pub mod typing;
 

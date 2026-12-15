@@ -8,6 +8,7 @@ pub mod helpers;
 pub mod manage;
 pub mod navigation;
 pub mod post_appearance;
+mod schedule_view;
 pub mod setup_wizard;
 pub mod template_editor;
 pub mod webapp;

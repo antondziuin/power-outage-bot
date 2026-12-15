@@ -64,6 +64,7 @@ pub async fn catalog(State(state): State<Arc<WebAppState>>, req: Request) -> Res
         ),
         region_id: String::new(),
         is_all_groups_subscription: is_region,
+        is_group_only_subscription: false,
         settings: PostAppearanceSettingsDto::default(),
         preferences: SubscriptionPreferencesDto {
             enabled: true,
@@ -230,6 +231,19 @@ pub async fn download_post(State(state): State<Arc<WebAppState>>, req: Request) 
     with_no_store_nosniff(html_attachment_response(normalized.into_bytes(), &filename))
 }
 
+// Match the address line used for publication, including an intentionally empty label.
+fn preview_address_label<'a>(address: &'a str, settings: &'a PostAppearanceSettingsDto) -> &'a str {
+    if !settings.show_address_line {
+        return "";
+    }
+    settings
+        .custom_address_text
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| address.trim())
+}
+
 /// `GET /{p}/template-editor/subscription`
 pub async fn read_subscription(State(state): State<Arc<WebAppState>>, req: Request) -> Response {
     let grant = match resolve_grant(&state, req.headers()).await {
@@ -289,7 +303,17 @@ pub async fn read_subscription(State(state): State<Arc<WebAppState>>, req: Reque
     let all = state.template_backend.build_preview_catalog(&info).await;
     let group_keys = if info.is_all_groups_subscription {
         let known = state.config.known_region_keys();
-        state.region_groups.get(Some(&info.region_id), &known).await
+        let selected = &info.settings.selected_group_keys;
+        state
+            .region_groups
+            .get(Some(&info.region_id), &known)
+            .await
+            .map(|mut keys| {
+                if !selected.is_empty() {
+                    keys.retain(|key| selected.contains(key));
+                }
+                keys
+            })
     } else {
         None
     };
@@ -350,13 +374,15 @@ pub async fn read_subscription(State(state): State<Arc<WebAppState>>, req: Reque
         "assistantToken": assistant.as_ref().map(|a| a.token.as_str()),
         "assistantExpiresAt": assistant.as_ref().map(|a| a.expires_at),
         "subscription": {
-            "addressLabel": info.address_label,
+            "addressLabel": preview_address_label(&info.address_label, &info.settings),
             "groupKey": info.group_key,
             "groupLabel": info.group_label,
             "regionId": info.region_id,
             "isAllGroupsSubscription": info.is_all_groups_subscription,
+            "isGroupOnlySubscription": info.is_group_only_subscription,
             "destinationLabel": info.destination_label,
             "groupKeys": group_keys,
+            "selectedGroupsOnly": !info.settings.selected_group_keys.is_empty(),
         },
         "imageTemplateDefaultCss": state.template_backend.default_css(),
         "unsuitableImageTemplates": unsuitable,
@@ -719,4 +745,21 @@ fn unavailable() -> Response {
         StatusCode::SERVICE_UNAVAILABLE,
         "Не вдалося зв'язатися з ботом. Спробуйте ще раз за хвилину.",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_uses_public_alias_and_never_substitutes_for_hidden_address() {
+        let mut settings = PostAppearanceSettingsDto::default();
+        assert_eq!(preview_address_label("  Address ", &settings), "Address");
+        settings.custom_address_text = Some("   ".into());
+        assert_eq!(preview_address_label("Address", &settings), "Address");
+        settings.custom_address_text = Some(" Office ".into());
+        assert_eq!(preview_address_label("Address", &settings), "Office");
+        settings.show_address_line = false;
+        assert_eq!(preview_address_label("Address", &settings), "");
+    }
 }

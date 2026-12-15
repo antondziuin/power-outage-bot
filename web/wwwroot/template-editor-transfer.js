@@ -1,7 +1,7 @@
 (function () {
     'use strict';
 
-    const PRESETS = new Set(['standard', 'numeric', 'intervals', 'minimal', 'dark', 'contrast', 'compact', 'bolt', 'timeline', 'agenda', 'radial', 'mosaic']);
+    const PRESETS = new Set(['standard', 'numeric', 'intervals', 'minimal', 'dark', 'contrast', 'compact', 'bolt', 'clean', 'timeline', 'agenda', 'radial', 'mosaic']);
     const TOKEN = /^[A-Za-z0-9_-]{43}$/;
     const MAX_BYTES = 256 * 1024;
 
@@ -22,7 +22,8 @@
                 presetId: PRESETS.has(value.presetId) ? value.presetId : null };
         };
         const keyOf = value => JSON.stringify([value.html, value.scope, value.filename]);
-        const editorUrl = (value, token, assistantToken) => {
+        const currentGrant = () => typeof options.grant === 'function' ? options.grant() : options.grant;
+        const editorUrl = (value, token, assistantToken, grant = currentGrant()) => {
             const url = new URL('template-editor.html', location());
             url.search = '';
             url.hash = '';
@@ -34,7 +35,6 @@
                 if (TOKEN.test(assistantToken || '')) fragment.push('assistant=' + assistantToken);
             }
             // A bot-issued editor link lets the opened editor save straight back to this subscription.
-            const grant = typeof options.grant === 'function' ? options.grant() : options.grant;
             if (TOKEN.test(grant || '')) fragment.push('grant=' + grant);
             if (fragment.length) url.hash = fragment.join('&');
             return url.href;
@@ -148,10 +148,14 @@
         function openEditor(override) {
             try {
                 const value = snapshot(override);
+                const grant = currentGrant();
+                // A draft takes precedence over the saved version in the editor. Never hand
+                // off a stale Mini App snapshot when the user chose the bot's current design.
+                const fromBot = !override && TOKEN.test(grant || '') && options.preferBotTemplate?.();
+                if (fromBot && preparing) invalidate();
                 activate(value);
-                const available = cached(value);
-                if (available) {
-                    const url = available.editorUrl;
+                const url = fromBot ? editorUrl({ scope: value.scope }, null, null, grant) : cached(value)?.editorUrl;
+                if (url) {
                     openUrl(url);
                     status('Посилання передано браузеру. Якщо вкладка не відкрилася, скористайтеся посиланням нижче.',
                         { kind: 'info', editorUrl: url });

@@ -72,6 +72,20 @@ pub async fn serve_static_or_spa(
         return StatusCode::NOT_FOUND.into_response();
     }
 
+    // Keep the preview and the screenshot renderer on exactly the same layout code.
+    if path == "/schedule-frames.js" {
+        let mut response = (
+            [(
+                axum::http::header::CONTENT_TYPE,
+                "text/javascript; charset=utf-8",
+            )],
+            dtek_render::styles::SCHEDULE_FRAMES_JS,
+        )
+            .into_response();
+        apply_strict_no_cache_headers(response.headers_mut());
+        return response;
+    }
+
     let index_path = wwwroot_dir.join("index.html");
     let decoded_path = percent_decode_str(&path).decode_utf8_lossy();
     let trimmed = decoded_path.trim_end_matches('/');
@@ -142,6 +156,7 @@ mod tests {
             "/index.html",
             "/app.js",
             "/app%2ejs",
+            "/schedule-frames.js",
             "/template-canvas-editor.js",
         ] {
             let req = Request::builder().uri(uri).body(Body::empty()).unwrap();

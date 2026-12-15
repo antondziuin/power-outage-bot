@@ -27,7 +27,7 @@ function studio({ selected = 'standard', custom = null } = {}) {
       body: { append() {}, classList: { add() {}, remove() {} } },
       createElement() { return { style: {}, click() { closed.push(true); }, remove() {} }; } } });
   const expose = `globalThis.studio = {initializeTemplateBuilder,openTemplateBuilder,closeTemplateBuilder,
-    setTemplateBuilderDraft,setTemplateBuilderTab,renderTemplateBuilderPreview,updateTemplateBuilderSource,updateTemplateBuilderDesign,
+    setTemplateBuilderDraft,setTemplateBuilderTab,travelBuilderHistory,renderTemplateBuilderPreview,updateTemplateBuilderSource,updateTemplateBuilderDesign,
     applyTemplateBuilder,importTemplateBuilderFile,downloadSelectedImageTemplate,buildImageTemplate,resetAllToDefaults,openBrowserTemplateEditor,
     chooseCustomImageTemplateFile,pasteCustomImageTemplate,dropCustomImageTemplate,uploadImageTemplate,
     selection:()=>({id:$('imageTemplateId').value,html:customImageTemplateHtml}),lock:()=>{locked=true;},
@@ -49,6 +49,7 @@ test('The inline assistant applies a palette as one preview update and keeps cha
   const form = studio(); let guide;
   form.window.ScheduleTemplateWizard = { create(options) { guide = options; return { refresh() {} }; } };
   await form.api.openTemplateBuilder();
+  const original = form.element('templateBuilderSource').value;
   let updates = 0;
   const core = form.window.ScheduleTemplateCore;
   form.window.ScheduleTemplateCore = { ...core, updatePreview(...args) { updates++; return core.updatePreview(...args); } };
@@ -58,11 +59,57 @@ test('The inline assistant applies a palette as one preview update and keeps cha
   assert.equal(guide.getState().valid, true);
   assert.match(form.element('templateBuilderSource').value, /#23375d/);
   assert.equal(form.api.selection().id, 'standard');
+  form.api.travelBuilderHistory(false);
+  assert.equal(form.element('templateBuilderSource').value, original);
+  assert.equal(form.element('builderUndo').disabled, true);
+  form.api.travelBuilderHistory(true);
+  assert.match(form.element('templateBuilderSource').value, /#23375d/);
   guide.onPreset('minimal');
   assert.equal(guide.getState().presetId, 'minimal');
   guide.onFinish();
-  assert.equal(form.api.selection().id, 'custom');
-  assert.match(form.api.selection().html, /<h1>minimal<\/h1>/);
+  assert.equal(form.api.selection().id, 'minimal');
+  assert.equal(form.api.selection().html, null);
+});
+
+test('Studio coalesces typing, restores the previous base and clears redo on a new edit', async () => {
+  const form = studio();
+  await form.api.openTemplateBuilder();
+  const src = form.element('templateBuilderSource');
+  const original = src.value;
+  form.change('Heading', 'Г');
+  form.change('Heading', 'Графік');
+  const changed = src.value;
+  assert.match(changed, /Графік/);
+  form.api.setTemplateBuilderDraft(html('dark'), 'dark');
+  form.api.travelBuilderHistory(false);
+  assert.equal(src.value, changed);
+  form.api.travelBuilderHistory(false);
+  assert.equal(src.value, original);
+  assert.equal(form.element('builderUndo').disabled, true);
+  form.api.travelBuilderHistory(true);
+  assert.equal(src.value, changed);
+  form.change('Off', '#334466');
+  assert.equal(form.element('builderRedo').disabled, true);
+  form.api.travelBuilderHistory(true);
+  assert.match(src.value, /#334466/);
+  assert.equal(form.api.selection().id, 'standard');
+});
+
+test('Studio lets an invalid HTML draft be undone but blocks applying a broken redo', async () => {
+  const form = studio();
+  await form.api.openTemplateBuilder();
+  const src = form.element('templateBuilderSource');
+  const original = src.value;
+  const broken = original.replace('{{schedule}}', '');
+  src.value = broken;
+  form.api.updateTemplateBuilderSource();
+  form.api.travelBuilderHistory(false);
+  assert.equal(src.value, original);
+  assert.equal(form.element('applyTemplateBuilder').disabled, false);
+  form.api.travelBuilderHistory(true);
+  assert.equal(src.value, broken);
+  assert.equal(form.element('applyTemplateBuilder').disabled, true);
+  assert.equal(form.api.selection().id, 'standard');
 });
 
 test('Invalid assistant text rolls the entire batch back and preserves the usable previous design', async () => {
@@ -74,6 +121,41 @@ test('Invalid assistant text rolls the entire batch back and preserves the usabl
   assert.equal(form.element('templateBuilderSource').value, previous);
   assert.equal(form.element('applyTemplateBuilder').disabled, false);
   assert.equal(form.api.selection().id, 'standard');
+});
+
+test('Applying an unchanged native design retains its renderer and the previous custom backup', async () => {
+  const saved = html('Saved upload');
+  const form = studio();
+  form.api.setup('standard', saved, [
+    { id: 'standard', html: html('standard') + '\r\n', previewHtml: '<html><body>Native image</body></html>', previewWidth: 860 },
+    { id: 'dark', html: html('dark') }
+  ]);
+  await form.api.openTemplateBuilder();
+  assert.match(form.element('builderTemplatePreview').srcdoc, /Native image/);
+  assert.equal(form.element('builderTemplatePreview').style.width, '860px');
+  form.api.applyTemplateBuilder();
+  assert.equal(form.api.selection().id, 'standard');
+  assert.equal(form.api.selection().html, saved);
+  assert.equal(form.element('templateBuilderDialog').hidden, true);
+  await form.api.openTemplateBuilder();
+  form.api.setTemplateBuilderDraft(html('dark'), 'dark');
+  form.api.applyTemplateBuilder();
+  assert.equal(form.api.selection().id, 'dark');
+  assert.equal(form.api.selection().html, saved);
+});
+
+test('Editing a native design switches to the edited HTML and undo restores the native preview', async () => {
+  const form = studio();
+  form.api.setup('standard', null, [{ id: 'standard', html: html('standard'), previewHtml: '<body>Native image</body>' }]);
+  await form.api.openTemplateBuilder();
+  form.change('Heading', 'Оновлений заголовок');
+  assert.match(form.element('builderTemplatePreview').srcdoc, /Оновлений заголовок/);
+  form.api.travelBuilderHistory(false);
+  assert.match(form.element('builderTemplatePreview').srcdoc, /Native image/);
+  form.api.travelBuilderHistory(true);
+  form.api.applyTemplateBuilder();
+  assert.equal(form.api.selection().id, 'custom');
+  assert.match(form.api.selection().html, /Оновлений заголовок/);
 });
 
 test('Studio opening, editing, closing and reopening keep the selected design until Apply', async () => {
@@ -206,6 +288,34 @@ test('Invalid HTML cannot replace the valid preview or become the saved template
   form.api.applyTemplateBuilder();
   assert.equal(form.api.selection().id, 'standard');
   assert.equal(form.api.selection().html, null);
+});
+
+test('Broken file import reports its error while preserving a valid, applicable studio draft', async () => {
+  const form = studio();
+  await form.api.openTemplateBuilder();
+  form.change('Heading', 'Working');
+  const before = form.element('templateBuilderSource').value;
+  await form.api.importTemplateBuilderFile({ target: { files: [{ size: 3, text: async () => 'bad' }] } });
+  assert.match(form.element('templateBuilderStatus').className, /error/);
+  assert.equal(form.element('templateBuilderSource').value, before);
+  assert.equal(form.element('applyTemplateBuilder').disabled, false);
+  form.api.applyTemplateBuilder();
+  assert.equal(form.api.selection().html, before);
+});
+
+test('Resizing or editing a different field cannot commit the previous value under an invalid size', async () => {
+  const form = studio();
+  await form.api.openTemplateBuilder();
+  form.change('Size', '62');
+  form.api.renderTemplateBuilderPreview();
+  assert.equal(form.element('applyTemplateBuilder').disabled, true);
+  form.change('Heading', 'Next');
+  form.api.applyTemplateBuilder();
+  assert.equal(form.api.selection().id, 'standard');
+  form.change('Size', '18');
+  form.api.applyTemplateBuilder();
+  assert.equal(form.api.selection().id, 'custom');
+  assert.match(form.api.selection().html, /18px!important/);
 });
 
 for (const later of ['source', 'base', 'close']) {

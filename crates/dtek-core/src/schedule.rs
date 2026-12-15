@@ -1101,6 +1101,31 @@ fn recent_timestamp(text: Option<&str>, now_utc: DateTime<Utc>) -> bool {
     utc <= now_utc + Duration::minutes(1) && utc >= now_utc - Duration::minutes(10)
 }
 
+/// Both bot pickers use the same active directory. The daily rows are the
+/// authority, even if every slot in a row is "yes". Presets can span several
+/// dates and retain names from a previous numbering scheme.
+#[must_use]
+pub fn active_group_keys(source_id: &str, fact: &Value, preset: &Value) -> Vec<String> {
+    let mut groups = Vec::new();
+    if let Some(days) = fact.get("data").and_then(Value::as_object) {
+        for day in days.values().filter_map(Value::as_object) {
+            for (key, hours) in day {
+                if is_valid_gpv_group(key) && hours.as_object().is_some_and(|h| !h.is_empty()) {
+                    groups.push(key.clone());
+                }
+            }
+        }
+    }
+    if groups.is_empty() && !crate::regions::needs_published_groups(source_id) {
+        if let Some(names) = preset.get("sch_names").and_then(Value::as_object) {
+            groups.extend(names.keys().filter(|key| is_valid_gpv_group(key)).cloned());
+        }
+    }
+    groups.sort_unstable_by(|a, b| crate::comparers::compare_outage_groups(a, b));
+    groups.dedup();
+    groups
+}
+
 fn is_valid_gpv_group(group: &str) -> bool {
     let Some(rest) = group.strip_prefix("GPV") else {
         return false;

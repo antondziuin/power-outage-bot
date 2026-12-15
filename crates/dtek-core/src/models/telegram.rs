@@ -66,6 +66,7 @@ pub struct TelegramChatMemberInfo {
     pub status: Option<String>,
     pub can_manage_topics: Option<bool>,
     pub can_pin_messages: Option<bool>,
+    pub can_post_messages: Option<bool>,
     pub error_text: Option<String>,
     pub status_code: Option<u16>,
 }
@@ -140,12 +141,22 @@ pub struct TelegramMessageDto {
     pub from: Option<TelegramUserDto>,
     pub chat: Option<TelegramChatDto>,
     pub text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub voice: Option<TelegramVoiceDto>,
     pub web_app_data: Option<TelegramWebAppDataDto>,
     pub forward_from_chat: Option<TelegramChatDto>,
     pub forward_origin: Option<TelegramMessageOriginDto>,
     pub sender_chat: Option<TelegramChatDto>,
     pub forum_topic_created: Option<TelegramForumTopicCreatedDto>,
     pub forum_topic_edited: Option<TelegramForumTopicEditedDto>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TelegramVoiceDto {
+    pub file_id: String,
+    pub duration: i32,
+    pub file_size: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

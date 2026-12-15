@@ -115,6 +115,15 @@ pub struct SendPhotoRequest<'a> {
     pub disable_notification: Option<bool>,
 }
 
+/// An existing schedule may be a photo or a plain text fallback.
+#[derive(Debug, Clone, Copy)]
+pub struct ScheduleMessageEdit<'a> {
+    pub chat_id: &'a str,
+    pub message_id: i32,
+    pub body: &'a str,
+    pub as_text: bool,
+}
+
 /// Request parameters for [`TelegramApiClient::edit_photo`].
 #[derive(Debug, Clone)]
 pub struct EditPhotoRequest<'a> {
@@ -144,16 +153,18 @@ pub struct ReplyKeyboardMessage<'a> {
     pub one_time_keyboard: bool,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct SendJsonOptions {
+#[derive(Clone, Copy)]
+struct SendJsonOptions<'a> {
+    can_send: Option<&'a (dyn Fn() -> bool + Send + Sync)>,
     fixed_message_id: Option<i32>,
     track_explicit_rejection: bool,
     lane: SendLane,
 }
 
-impl SendJsonOptions {
+impl SendJsonOptions<'_> {
     fn new(lane: SendLane) -> Self {
         Self {
+            can_send: None,
             fixed_message_id: None,
             track_explicit_rejection: false,
             lane,
@@ -329,6 +340,61 @@ impl TelegramApiClient {
             }
             _ => format!("{}/bot{bot_token}/{method}", self.api_base_url),
         }
+    }
+
+    /// No request audit for either Telegram file URL. Both contain the bot token.
+    pub async fn download_voice(&self, bot_token: &str, file_id: &str) -> Option<Vec<u8>> {
+        const MAX: usize = 2 * 1024 * 1024;
+        if file_id.is_empty() || file_id.len() > 512 {
+            return None;
+        }
+        let cancel = CancellationToken::new();
+        let meta = self
+            .http
+            .post(self.build_url(bot_token, "getFile", None))
+            .json(&json!({"file_id":file_id}))
+            .timeout(Duration::from_secs(4))
+            .send()
+            .await
+            .ok()?
+            .error_for_status()
+            .ok()?;
+        let bytes = read_bounded_body(meta, 16384, &cancel, None).await.ok()?;
+        let body: Value = serde_json::from_slice(&bytes).ok()?;
+        let file = &body["result"];
+        if body["ok"] != true
+            || file["file_id"] != file_id
+            || file["file_size"].as_u64().is_some_and(|s| s > MAX as u64)
+        {
+            return None;
+        }
+        let path = file["file_path"].as_str()?;
+        if path.len() > 300
+            || !path.split('/').all(|p| {
+                !p.is_empty()
+                    && p != "."
+                    && p != ".."
+                    && p.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            })
+        {
+            return None;
+        }
+        let url = format!("{}/file/bot{bot_token}/{path}", self.api_base_url);
+        let response = self
+            .http
+            .get(url)
+            .timeout(Duration::from_secs(7))
+            .send()
+            .await
+            .ok()?
+            .error_for_status()
+            .ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        let audio = read_bounded_body(response, MAX, &cancel, None).await.ok()?;
+        (audio.starts_with(b"OggS") && audio.get(28..36) == Some(b"OpusHead")).then_some(audio)
     }
 
     /// Sends a best-effort `typing` chat action with a 2-second deadline, 4 KiB body cap,
@@ -637,6 +703,25 @@ impl TelegramApiClient {
         lane: SendLane,
         cancel: CancellationToken,
     ) -> Result<TelegramApiResult, TelegramCanceled> {
+        self.send_text_checked(bot_token, chat_id, text, options, lane, cancel, None)
+            .await
+    }
+
+    /// The guard runs inside the send gate, including a delayed retry or HTML fallback.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Same parameters as send_text_message plus the publication guard"
+    )]
+    pub async fn send_text_checked(
+        &self,
+        bot_token: &str,
+        chat_id: &str,
+        text: &str,
+        options: SendTextOptions,
+        lane: SendLane,
+        cancel: CancellationToken,
+        can_send: Option<&(dyn Fn() -> bool + Send + Sync)>,
+    ) -> Result<TelegramApiResult, TelegramCanceled> {
         let url = self.build_url(bot_token, "sendMessage", None);
         let disable_notif = options
             .disable_notification
@@ -666,7 +751,15 @@ impl TelegramApiClient {
         }
 
         let response = match self
-            .post_form(bot_token, &url, Some(chat_id), &form, lane, cancel.clone())
+            .post_form_checked(
+                bot_token,
+                &url,
+                Some(chat_id),
+                &form,
+                lane,
+                cancel.clone(),
+                can_send,
+            )
             .await
         {
             Ok(resp) => resp,
@@ -701,7 +794,15 @@ impl TelegramApiClient {
             }
 
             let plain_response = match self
-                .post_form(bot_token, &url, Some(chat_id), &plain_form, lane, cancel)
+                .post_form_checked(
+                    bot_token,
+                    &url,
+                    Some(chat_id),
+                    &plain_form,
+                    lane,
+                    cancel,
+                    can_send,
+                )
                 .await
             {
                 Ok(resp) => resp,
@@ -862,6 +963,21 @@ impl TelegramApiClient {
             .await
     }
 
+    fn command_menu() -> Value {
+        // Old commands remain routable, but each menu action has a single entry.
+        json!({
+            "commands": [
+                { "command": "start", "description": "Головне меню" },
+                { "command": "schedule", "description": "Мої графіки" },
+                { "command": "add", "description": "Додати графік" },
+                { "command": "ask", "description": "GPT-помічник" },
+                { "command": "settings", "description": "Ще" },
+                { "command": "help", "description": "Допомога" },
+                { "command": "cancel", "description": "Скасувати поточну дію" }
+            ]
+        })
+    }
+
     pub async fn set_my_commands(
         &self,
         bot_token: &str,
@@ -876,16 +992,7 @@ impl TelegramApiClient {
                 false,
             ));
         }
-        let payload = json!({
-            "commands": [
-                { "command": "menu", "description": "Відкрити нове меню" },
-                { "command": "start", "description": "Головне меню" },
-                { "command": "settings", "description": "Налаштувати графіки та сповіщення" },
-                { "command": "manage", "description": "Збережені адреси" },
-                { "command": "help", "description": "Як користуватися ботом" },
-                { "command": "cancel", "description": "Скасувати поточну дію" }
-            ]
-        });
+        let payload = Self::command_menu();
         let url = self.build_url(bot_token, "setMyCommands", None);
         self.send_json_no_message_id(bot_token, &url, None, &payload, lane, cancel)
             .await
@@ -1027,8 +1134,7 @@ impl TelegramApiClient {
             &payload,
             SendJsonOptions {
                 fixed_message_id: Some(request.message_id),
-                track_explicit_rejection: false,
-                lane,
+                ..SendJsonOptions::new(lane)
             },
             cancel,
         )
@@ -1111,8 +1217,7 @@ impl TelegramApiClient {
             &payload,
             SendJsonOptions {
                 fixed_message_id: Some(message_id),
-                track_explicit_rejection: false,
-                lane,
+                ..SendJsonOptions::new(lane)
             },
             cancel,
         )
@@ -1157,8 +1262,7 @@ impl TelegramApiClient {
             &payload,
             SendJsonOptions {
                 fixed_message_id: Some(message_id),
-                track_explicit_rejection: false,
-                lane,
+                ..SendJsonOptions::new(lane)
             },
             cancel,
         )
@@ -1466,6 +1570,7 @@ impl TelegramApiClient {
                 cached_id.as_deref(),
                 lane,
                 cancel.clone(),
+                can_send,
             )
             .await?;
 
@@ -1484,7 +1589,7 @@ impl TelegramApiClient {
                     }
                 }
                 result = self
-                    .send_photo_core(bot_token, request, None, lane, cancel)
+                    .send_photo_core(bot_token, request, None, lane, cancel, can_send)
                     .await?;
             }
         }
@@ -1496,14 +1601,19 @@ impl TelegramApiClient {
         Ok(result)
     }
 
-    async fn send_photo_core(
+    async fn send_photo_core<F, Fut>(
         &self,
         bot_token: &str,
         request: SendPhotoRequest<'_>,
         file_id: Option<&str>,
         lane: SendLane,
         cancel: CancellationToken,
-    ) -> Result<TelegramApiResult, PhotoDeliveryCanceled> {
+        can_send: Option<&F>,
+    ) -> Result<TelegramApiResult, PhotoDeliveryCanceled>
+    where
+        F: Fn(CancellationToken) -> Fut + Send + Sync,
+        Fut: Future<Output = Result<bool, PhotoDeliveryCanceled>> + Send,
+    {
         let disable_notif = request
             .disable_notification
             .unwrap_or_else(|| self.is_quiet(request.chat_id));
@@ -1516,13 +1626,14 @@ impl TelegramApiClient {
 
         let url = self.build_url(bot_token, "sendPhoto", None);
         let resp = match self
-            .post_multipart(
+            .post_multipart_checked(
                 bot_token,
                 &url,
                 Some(request.chat_id),
                 form,
                 lane,
                 cancel.clone(),
+                can_send,
             )
             .await
         {
@@ -1549,13 +1660,14 @@ impl TelegramApiClient {
                 }
             };
             return match self
-                .post_multipart(
+                .post_multipart_checked(
                     bot_token,
                     &url,
                     Some(request.chat_id),
                     plain_form,
                     lane,
                     cancel,
+                    can_send,
                 )
                 .await
             {
@@ -1600,6 +1712,18 @@ impl TelegramApiClient {
         lane: SendLane,
         cancel: CancellationToken,
     ) -> Result<TelegramApiResult, TelegramCanceled> {
+        self.edit_photo_checked(bot_token, request, lane, cancel, &|| true)
+            .await
+    }
+
+    pub async fn edit_photo_checked(
+        &self,
+        bot_token: &str,
+        request: EditPhotoRequest<'_>,
+        lane: SendLane,
+        cancel: CancellationToken,
+        can_send: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<TelegramApiResult, TelegramCanceled> {
         let cache_key = PhotoFileIdCache::cache_key(bot_token, &request.image_bytes);
         let cached_id = self.photo_cache.get(&cache_key);
 
@@ -1610,6 +1734,7 @@ impl TelegramApiClient {
                 cached_id.as_deref(),
                 lane,
                 cancel.clone(),
+                can_send,
             )
             .await?;
 
@@ -1617,7 +1742,7 @@ impl TelegramApiClient {
             if PhotoFileIdCache::is_invalid_photo_file_id(&result) {
                 self.photo_cache.remove_if_matches(&cache_key, file_id);
                 result = self
-                    .edit_photo_core(bot_token, &request, None, lane, cancel)
+                    .edit_photo_core(bot_token, &request, None, lane, cancel, can_send)
                     .await?;
             }
         }
@@ -1636,7 +1761,11 @@ impl TelegramApiClient {
         file_id: Option<&str>,
         lane: SendLane,
         cancel: CancellationToken,
+        can_send: &(dyn Fn() -> bool + Send + Sync),
     ) -> Result<TelegramApiResult, TelegramCanceled> {
+        let guard = |_: CancellationToken| {
+            std::future::ready(Ok::<bool, PhotoDeliveryCanceled>(can_send()))
+        };
         let form = match build_edit_photo_form(
             request.chat_id,
             request.message_id,
@@ -1658,13 +1787,14 @@ impl TelegramApiClient {
 
         let url = self.build_url(bot_token, "editMessageMedia", None);
         let resp = match self
-            .post_multipart(
+            .post_multipart_checked(
                 bot_token,
                 &url,
                 Some(request.chat_id),
                 form,
                 lane,
                 cancel.clone(),
+                Some(&guard),
             )
             .await
         {
@@ -1703,13 +1833,14 @@ impl TelegramApiClient {
                 }
             };
             return match self
-                .post_multipart(
+                .post_multipart_checked(
                     bot_token,
                     &url,
                     Some(request.chat_id),
                     plain_form,
                     lane,
                     cancel,
+                    Some(&guard),
                 )
                 .await
             {
@@ -1754,6 +1885,36 @@ impl TelegramApiClient {
         lane: SendLane,
         cancel: CancellationToken,
     ) -> Result<TelegramApiResult, TelegramCanceled> {
+        self.edit_schedule_message(
+            bot_token,
+            ScheduleMessageEdit {
+                chat_id,
+                message_id,
+                body: caption,
+                as_text: false,
+            },
+            lane,
+            cancel,
+            &|| true,
+        )
+        .await
+    }
+
+    /// Recheck eligibility after rate limiting and before each retry or HTML fallback.
+    pub async fn edit_schedule_message(
+        &self,
+        bot_token: &str,
+        edit: ScheduleMessageEdit<'_>,
+        lane: SendLane,
+        cancel: CancellationToken,
+        can_send: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<TelegramApiResult, TelegramCanceled> {
+        let ScheduleMessageEdit {
+            chat_id,
+            message_id,
+            body: caption,
+            as_text,
+        } = edit;
         if chat_id.trim().is_empty() {
             return Ok(TelegramApiResult::failed(
                 None,
@@ -1772,7 +1933,12 @@ impl TelegramApiClient {
         }
 
         let trimmed_chat = chat_id.trim();
-        let payload = if caption.trim().is_empty() {
+        let payload = if as_text {
+            json!({
+                "chat_id": trimmed_chat, "message_id": message_id, "text": caption,
+                "parse_mode": "HTML", "disable_web_page_preview": true
+            })
+        } else if caption.trim().is_empty() {
             json!({
                 "chat_id": trimmed_chat,
                 "message_id": message_id
@@ -1785,7 +1951,15 @@ impl TelegramApiClient {
                 "parse_mode": "HTML"
             })
         };
-        let url = self.build_url(bot_token, "editMessageCaption", None);
+        let url = self.build_url(
+            bot_token,
+            if as_text {
+                "editMessageText"
+            } else {
+                "editMessageCaption"
+            },
+            None,
+        );
         self.send_json_message(
             bot_token,
             &url,
@@ -1793,6 +1967,7 @@ impl TelegramApiClient {
             &payload,
             SendJsonOptions {
                 fixed_message_id: Some(message_id),
+                can_send: Some(can_send),
                 track_explicit_rejection: true,
                 lane,
             },
@@ -1944,6 +2119,7 @@ impl TelegramApiClient {
                     status: None,
                     can_manage_topics: None,
                     can_pin_messages: None,
+                    can_post_messages: None,
                     error_text: Some(msg),
                     status_code: None,
                 });
@@ -1956,6 +2132,7 @@ impl TelegramApiClient {
                 status: None,
                 can_manage_topics: None,
                 can_pin_messages: None,
+                can_post_messages: None,
                 status_code: Some(resp.status.as_u16()),
                 error_text: Some(extract_telegram_description(&resp.body)),
             });
@@ -1968,6 +2145,7 @@ impl TelegramApiClient {
                 status: None,
                 can_manage_topics: None,
                 can_pin_messages: None,
+                can_post_messages: None,
                 status_code: Some(resp.status.as_u16()),
                 error_text: Some(
                     "Telegram getChatMember payload does not contain result.".to_owned(),
@@ -1978,12 +2156,14 @@ impl TelegramApiClient {
         let status = extract_trimmed_string(result, "status");
         let can_manage_topics = result.get("can_manage_topics").and_then(Value::as_bool);
         let can_pin_messages = result.get("can_pin_messages").and_then(Value::as_bool);
+        let can_post_messages = result.get("can_post_messages").and_then(Value::as_bool);
         let ok = status.as_deref().is_some_and(|s| !s.is_empty());
         Ok(TelegramChatMemberInfo {
             success: ok,
             status,
             can_manage_topics,
             can_pin_messages,
+            can_post_messages,
             status_code: Some(resp.status.as_u16()),
             error_text: if ok {
                 None
@@ -2022,7 +2202,14 @@ impl TelegramApiClient {
         }
         let url = self.build_url(bot_token, "createForumTopic", None);
         let resp = match self
-            .post_json(bot_token, &url, Some(trimmed_chat), &payload, lane, cancel)
+            .post_json(
+                bot_token,
+                &url,
+                Some(trimmed_chat),
+                &payload,
+                SendJsonOptions::new(lane),
+                cancel,
+            )
             .await
         {
             Ok(r) => r,
@@ -2223,11 +2410,11 @@ impl TelegramApiClient {
         url: &str,
         chat: Option<&str>,
         payload: &Value,
-        options: SendJsonOptions,
+        options: SendJsonOptions<'_>,
         cancel: CancellationToken,
     ) -> Result<TelegramApiResult, TelegramCanceled> {
         let resp = match self
-            .post_json(bot_token, url, chat, payload, options.lane, cancel.clone())
+            .post_json(bot_token, url, chat, payload, options, cancel.clone())
             .await
         {
             Ok(resp) => resp,
@@ -2251,7 +2438,7 @@ impl TelegramApiClient {
         if is_html_parse_error(resp.status, &resp.body) {
             if let Some(plain_payload) = build_plain_text_json_fallback(payload) {
                 return match self
-                    .post_json(bot_token, url, chat, &plain_payload, options.lane, cancel)
+                    .post_json(bot_token, url, chat, &plain_payload, options, cancel)
                     .await
                 {
                     Ok(plain_resp)
@@ -2304,7 +2491,14 @@ impl TelegramApiClient {
         cancel: CancellationToken,
     ) -> Result<TelegramApiResult, TelegramCanceled> {
         match self
-            .post_json(bot_token, url, chat, payload, lane, cancel)
+            .post_json(
+                bot_token,
+                url,
+                chat,
+                payload,
+                SendJsonOptions::new(lane),
+                cancel,
+            )
             .await
         {
             Ok(resp) if resp.status.is_success() && is_telegram_ok(&resp.body) => Ok(
@@ -2332,6 +2526,24 @@ impl TelegramApiClient {
         lane: SendLane,
         cancel: CancellationToken,
     ) -> Result<TelegramHttpResponse, PostError> {
+        self.post_form_checked(bot_token, url, chat, form, lane, cancel, None)
+            .await
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Same parameters as post_form plus a guard"
+    )]
+    async fn post_form_checked(
+        &self,
+        bot_token: &str,
+        url: &str,
+        chat: Option<&str>,
+        form: &[(String, String)],
+        lane: SendLane,
+        cancel: CancellationToken,
+        can_send: Option<&(dyn Fn() -> bool + Send + Sync)>,
+    ) -> Result<TelegramHttpResponse, PostError> {
         // Blocked private recipient is answered locally without waiting for a gate slot.
         if let Some(chat_id) = TelegramRecipientBlockRegistry::parse_private_chat(chat) {
             if self.private_recipients.is_blocked(bot_token, chat_id) {
@@ -2347,6 +2559,9 @@ impl TelegramApiClient {
             .send(&bot_key, chat, lane, true, cancel, |attempt_cancel| {
                 let encoded = encoded.clone();
                 async move {
+                    if can_send.is_some_and(|f| !f()) {
+                        return Ok(TelegramRecipientBlockRegistry::superseded_response());
+                    }
                     let generation = self.private_recipients.capture_generation(bot_token, chat);
                     if let Some(chat_id) = TelegramRecipientBlockRegistry::parse_private_chat(chat)
                     {
@@ -2388,7 +2603,7 @@ impl TelegramApiClient {
         url: &str,
         chat: Option<&str>,
         payload: &Value,
-        lane: SendLane,
+        options: SendJsonOptions<'_>,
         cancel: CancellationToken,
     ) -> Result<TelegramHttpResponse, PostError> {
         if let Some(chat_id) = TelegramRecipientBlockRegistry::parse_private_chat(chat) {
@@ -2401,37 +2616,49 @@ impl TelegramApiClient {
             serde_json::to_string(payload).map_err(|err| PostError::Failed(err.to_string()))?;
 
         self.send_gate
-            .send(&bot_key, chat, lane, true, cancel, |attempt_cancel| {
-                let body_json = body_json.clone();
-                async move {
-                    let generation = self.private_recipients.capture_generation(bot_token, chat);
-                    if let Some(chat_id) = TelegramRecipientBlockRegistry::parse_private_chat(chat)
-                    {
-                        if self.private_recipients.is_blocked(bot_token, chat_id) {
-                            return Ok(TelegramRecipientBlockRegistry::rejected_response());
+            .send(
+                &bot_key,
+                chat,
+                options.lane,
+                true,
+                cancel,
+                |attempt_cancel| {
+                    let body_json = body_json.clone();
+                    async move {
+                        if options.can_send.is_some_and(|check| !check()) {
+                            return Ok(TelegramRecipientBlockRegistry::superseded_response());
                         }
-                    }
+                        let generation =
+                            self.private_recipients.capture_generation(bot_token, chat);
+                        if let Some(chat_id) =
+                            TelegramRecipientBlockRegistry::parse_private_chat(chat)
+                        {
+                            if self.private_recipients.is_blocked(bot_token, chat_id) {
+                                return Ok(TelegramRecipientBlockRegistry::rejected_response());
+                            }
+                        }
 
-                    let started = self.audit_logger.log_request(
-                        "POST",
-                        url,
-                        &http::HeaderMap::new(),
-                        None,
-                        || Some(crate::logging::PRIVATE_TELEGRAM_BODY),
-                    );
-                    let req = self
-                        .http
-                        .post(url)
-                        .header(reqwest::header::CONTENT_TYPE, "application/json")
-                        .body(body_json);
-                    let resp = self
-                        .execute_http(req, "POST", url, started, &attempt_cancel, None)
-                        .await?;
-                    Ok(self
-                        .private_recipients
-                        .process_response(bot_token, chat, generation, resp))
-                }
-            })
+                        let started = self.audit_logger.log_request(
+                            "POST",
+                            url,
+                            &http::HeaderMap::new(),
+                            None,
+                            || Some(crate::logging::PRIVATE_TELEGRAM_BODY),
+                        );
+                        let req = self
+                            .http
+                            .post(url)
+                            .header(reqwest::header::CONTENT_TYPE, "application/json")
+                            .body(body_json);
+                        let resp = self
+                            .execute_http(req, "POST", url, started, &attempt_cancel, None)
+                            .await?;
+                        Ok(self
+                            .private_recipients
+                            .process_response(bot_token, chat, generation, resp))
+                    }
+                },
+            )
             .await
             .map_err(map_gate_error)
     }
@@ -2445,6 +2672,28 @@ impl TelegramApiClient {
         lane: SendLane,
         cancel: CancellationToken,
     ) -> Result<TelegramHttpResponse, PostError> {
+        self.post_multipart_checked(bot_token, url, chat, form, lane, cancel,
+            None::<&fn(CancellationToken) -> std::future::Ready<Result<bool, PhotoDeliveryCanceled>>>).await
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Same parameters as post_multipart plus a guard"
+    )]
+    async fn post_multipart_checked<F, Fut>(
+        &self,
+        bot_token: &str,
+        url: &str,
+        chat: Option<&str>,
+        form: Form,
+        lane: SendLane,
+        cancel: CancellationToken,
+        can_send: Option<&F>,
+    ) -> Result<TelegramHttpResponse, PostError>
+    where
+        F: Fn(CancellationToken) -> Fut + Send + Sync,
+        Fut: Future<Output = Result<bool, PhotoDeliveryCanceled>> + Send,
+    {
         if let Some(chat_id) = TelegramRecipientBlockRegistry::parse_private_chat(chat) {
             if self.private_recipients.is_blocked(bot_token, chat_id) {
                 return Ok(TelegramRecipientBlockRegistry::rejected_response());
@@ -2458,6 +2707,11 @@ impl TelegramApiClient {
             .send(&bot_key, chat, lane, false, cancel, |attempt_cancel| {
                 let form_opt = form_slot.take();
                 async move {
+                    if let Some(guard) = can_send {
+                        if !matches!(guard(attempt_cancel.clone()).await, Ok(true)) {
+                            return Ok(TelegramRecipientBlockRegistry::superseded_response());
+                        }
+                    }
                     let generation = self.private_recipients.capture_generation(bot_token, chat);
                     if let Some(chat_id) = TelegramRecipientBlockRegistry::parse_private_chat(chat)
                     {
@@ -3027,6 +3281,23 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     #[test]
+    fn command_menu_has_one_entry_per_public_action() {
+        let payload = TelegramApiClient::command_menu();
+        let commands = payload["commands"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| item["command"].as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            commands,
+            ["start", "schedule", "add", "ask", "settings", "help", "cancel"]
+        );
+        assert_eq!(payload["commands"][2]["description"], "Додати графік");
+        assert_eq!(payload["commands"][4]["description"], "Ще");
+    }
+
+    #[test]
     fn html_to_plain_text_strips_tags_decodes_entities_and_keeps_links() {
         assert_eq!(
             html_to_plain_text("<b>🏠 Чат <Дім> &amp; Ко</b>"),
@@ -3059,6 +3330,113 @@ mod tests {
         );
         assert!(!is_rate_limited(&plain));
         assert_eq!(read_result_retry_after(&plain), None);
+    }
+
+    #[tokio::test]
+    async fn voice_download_checks_telegram_identity_and_ogg_opus() -> anyhow::Result<()> {
+        let server = MockServer::start().await;
+        let api = TelegramApiClient::new(TelegramApiClientConfig {
+            api_base_url: server.uri(),
+            ..Default::default()
+        })?;
+        Mock::given(method("POST"))
+            .and(path("/bot1:test/getFile"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                json!({"ok":true,"result":{"file_id":"a","file_path":"voice/file_1.oga"}}),
+            ))
+            .mount(&server)
+            .await;
+        let mut audio = vec![0; 36];
+        audio[..4].copy_from_slice(b"OggS");
+        audio[28..].copy_from_slice(b"OpusHead");
+        Mock::given(method("GET"))
+            .and(path("/file/bot1:test/voice/file_1.oga"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(audio.clone()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        assert!(api.download_voice("1:test", "b").await.is_none());
+        assert_eq!(api.download_voice("1:test", "a").await, Some(audio));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn superseded_text_and_queued_photo_never_reach_http() -> anyhow::Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let server = MockServer::start().await;
+        let api = TelegramApiClient::new(TelegramApiClientConfig {
+            api_base_url: server.uri(),
+            ..Default::default()
+        })?;
+        let text = api
+            .send_text_checked(
+                "1:token",
+                "-1001",
+                "stale",
+                SendTextOptions::default(),
+                SendLane::Background,
+                CancellationToken::new(),
+                Some(&|| false),
+            )
+            .await?;
+        let checks = AtomicUsize::new(0);
+        let photo = api
+            .send_publication_photo(
+                "1:token",
+                SendPhotoRequest {
+                    chat_id: "-1002",
+                    image_bytes: b"image",
+                    caption: "stale",
+                    file_name: "test.png",
+                    reply_to_message_id: None,
+                    message_thread_id: None,
+                    disable_notification: None,
+                },
+                SendLane::Background,
+                |_| std::future::ready(Ok(checks.fetch_add(1, Ordering::SeqCst) == 0)),
+                CancellationToken::new(),
+            )
+            .await?;
+        assert!(checks.load(Ordering::SeqCst) >= 2);
+        let edit = api
+            .edit_photo_checked(
+                "1:token",
+                EditPhotoRequest {
+                    chat_id: "-1003",
+                    message_id: 9,
+                    image_bytes: b"png".to_vec(),
+                    caption: "stale",
+                    file_name: "test.png",
+                },
+                SendLane::Background,
+                CancellationToken::new(),
+                &|| false,
+            )
+            .await?;
+        for as_text in [true, false] {
+            let result = api
+                .edit_schedule_message(
+                    "1:token",
+                    ScheduleMessageEdit {
+                        chat_id: "-1004",
+                        message_id: 9,
+                        body: "stale",
+                        as_text,
+                    },
+                    SendLane::Background,
+                    CancellationToken::new(),
+                    &|| false,
+                )
+                .await?;
+            assert_eq!(result.status_code, Some(409));
+            assert_eq!(result.error_text.as_deref(), Some("publication_superseded"));
+        }
+        for result in [text, photo, edit] {
+            assert_eq!(result.status_code, Some(409));
+            assert_eq!(result.error_text.as_deref(), Some("publication_superseded"));
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+        Ok(())
     }
 
     #[tokio::test]
@@ -3613,7 +3991,7 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/bot1:tok/getChatMember"))
             .respond_with(ResponseTemplate::new(200).set_body_string(
-                r#"{"ok":true,"result":{"status":"administrator","can_manage_topics":true,"can_pin_messages":true}}"#,
+                r#"{"ok":true,"result":{"status":"administrator","can_manage_topics":true,"can_pin_messages":true,"can_post_messages":false}}"#,
             ))
             .mount(&server)
             .await;
@@ -3662,6 +4040,7 @@ mod tests {
         assert!(member.success);
         assert_eq!(member.can_manage_topics, Some(true));
         assert_eq!(member.can_pin_messages, Some(true));
+        assert_eq!(member.can_post_messages, Some(false));
 
         let topic = api
             .create_forum_topic(

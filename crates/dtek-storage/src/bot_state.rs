@@ -29,6 +29,83 @@ use crate::sqlite::{
     open_rw_create, run_blocking, table_exists,
 };
 
+/// Public half-hour slots for the selected groups only. No tenant identifiers,
+/// house details or arbitrary database text leave this read-only projection.
+pub async fn line_comparison_slots(
+    path: &Path,
+    region: &str,
+    groups: &[String],
+    now: DateTime<Utc>,
+    tz: chrono_tz::Tz,
+) -> StorageResult<BTreeMap<String, String>> {
+    use dtek_core::time::local_day_epoch;
+    let date = now.with_timezone(&tz).date_naive();
+    let epoch = local_day_epoch(date, tz);
+    // A fixed 48-cell scale would misrepresent a daylight-saving transition.
+    if date
+        .succ_opt()
+        .is_none_or(|next| local_day_epoch(next, tz) - epoch != 86_400)
+        || groups.is_empty()
+        || groups.len() > 32
+    {
+        return Ok(BTreeMap::new());
+    }
+    let path = path.to_owned();
+    let region = region.to_owned();
+    let groups = groups.to_vec();
+    run_blocking(move || {
+        let conn = crate::sqlite::open_read_only(&path, 100)?;
+        let mut query = conn.prepare(
+            "SELECT d.published_group_key, d.published_schedule_halves_json, MAX(d.updated_at_utc)
+             FROM subscriptions s JOIN subscription_day_messages d
+               ON s.subscription_id = d.subscription_id
+             WHERE s.region_id = ?1 AND d.day_epoch = ?2 AND d.message_id > 0
+               AND s.enabled = 1 AND s.line_selection_needs_confirmation = 0
+               AND s.is_all_groups_subscription = 0 AND COALESCE(s.last_sync_error,'') = ''
+               AND d.pending_publish_operation_key IS NULL
+               AND d.published_group_key = s.group_key
+               AND (d.schedule_slots_summary LIKE 'відключення:%'
+                    OR d.schedule_slots_summary LIKE 'можливі:%'
+                    OR d.schedule_slots_summary = 'відключень за графіком не очікується')
+             GROUP BY d.published_group_key, d.published_schedule_halves_json
+             HAVING MAX(d.updated_at_utc) IS NOT NULL;",
+        )?;
+        let mut rows = query.query(params![region, epoch])?;
+        let mut result = BTreeMap::new();
+        let mut seen = HashSet::new();
+        while let Some(row) = rows.next()? {
+            let key: String = row.get(0)?;
+            if !groups.contains(&key) {
+                continue;
+            }
+            let updated = row.get::<_, String>(2)?;
+            let Some(at) = parse_dotnet_datetime_utc(&updated) else {
+                continue;
+            };
+            if at > now || at < now - Duration::hours(6) {
+                continue;
+            }
+            // If recent publications disagree, let the owner check the operator.
+            if !seen.insert(key.clone()) {
+                result.remove(&key);
+                continue;
+            }
+            let encoded: String = row.get(1)?;
+            if let Some(slots) = confirmed_half_hours(&encoded, &key) {
+                result.insert(key, slots);
+            }
+        }
+        Ok(result)
+    })
+    .await
+}
+
+fn confirmed_half_hours(encoded: &str, key: &str) -> Option<String> {
+    let map = serde_json::from_str::<BTreeMap<String, String>>(encoded).ok()?;
+    let slots = map.get(key)?;
+    (slots.len() == 48 && slots.bytes().all(|b| matches!(b, b'0'..=b'2'))).then(|| slots.clone())
+}
+
 const DEFAULT_STATE_KEY: &str = "default";
 
 const LIST_TYPE_CITY_CANDIDATES: i32 = 1;
@@ -517,7 +594,10 @@ impl BotStateSqliteStore {
     /// Computes a deterministic UPPERCASE SHA-256 content hash of a `SetupSessionState`.
     pub fn setup_session_content_hash(session: &SetupSessionState) -> StorageResult<String> {
         let wire = SetupSessionHashWire::from(session);
-        let bytes = serde_json::to_vec(&wire)?;
+        let mut bytes = serde_json::to_vec(&wire)?;
+        if let Some(attempt) = &session.setup_attempt {
+            bytes.extend_from_slice(attempt.id.as_bytes());
+        }
         Ok(sha256_hex_upper(&bytes))
     }
 
@@ -598,6 +678,7 @@ impl BotStateSqliteStore {
                 Some(&pending.subscription_plans),
                 pending.stale_subscription_ids.as_deref(),
             )?;
+            crate::setup_attempts::close_unused(&tx)?;
             sync_source_sync_regions(
                 &tx,
                 &pending.region_json,
@@ -860,8 +941,9 @@ fn load_state_from_conn(conn: &Connection) -> StorageResult<(Option<BotPersisten
                     setup_suggested_group_key, setup_webapp_launch_id, setup_webapp_launch_consumed,
                     setup_view_revision, binding_shared_address_id, manage_return_list_page,
                     setup_line_id, setup_line_label, setup_wizard_message_id, use_chat_fallback_mode,
-                    assistant_address_target, webapp_preferences_json, assistant_funnel_id
-             FROM setup_sessions;",
+                    assistant_address_target, webapp_preferences_json, assistant_funnel_id,
+                    a.id, a.started_ms, a.route, a.outcome
+             FROM setup_sessions LEFT JOIN setup_attempts a ON a.id=setup_sessions.setup_attempt_id;",
         )?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
@@ -908,6 +990,7 @@ fn load_state_from_conn(conn: &Connection) -> StorageResult<(Option<BotPersisten
                     .as_deref()
                     .and_then(try_deserialize_setup_webapp_prefs),
                 assistant_funnel_id: funnel_raw,
+                setup_attempt: crate::setup_attempts::read(row, 35)?,
                 ..SetupSessionState::default()
             };
             state.setup_sessions.insert(session_key, session);
@@ -948,8 +1031,9 @@ fn load_state_from_conn(conn: &Connection) -> StorageResult<(Option<BotPersisten
                     reminder_minutes, reminder_configured_at_utc, selected_line_id,
                     last_confirmed_group_key, last_confirmed_line_count,
                     line_selection_needs_confirmation, assistant_funnel_id,
-                    assistant_first_delivery_at_utc
-             FROM subscriptions;",
+                    assistant_first_delivery_at_utc, a.id, a.started_ms, a.route, a.outcome
+             FROM subscriptions LEFT JOIN setup_attempts a
+                ON a.id=subscriptions.setup_attempt_id AND a.accepted_ms IS NULL;",
         )?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
@@ -962,6 +1046,7 @@ fn load_state_from_conn(conn: &Connection) -> StorageResult<(Option<BotPersisten
             let first_del_raw: Option<String> = row.get(34)?;
 
             let mut sub = ChannelSubscriptionState {
+                setup_attempt: crate::setup_attempts::read(row, 35)?,
                 subscription_id: subscription_id.clone(),
                 channel_chat_id: row.get(1)?,
                 message_thread_id: row.get(2)?,
@@ -1324,6 +1409,7 @@ fn sync_setup_sessions(
             ],
         )?;
 
+        crate::setup_attempts::open_session(tx, session_key, session)?;
         tx.execute(
             "DELETE FROM setup_session_list_items WHERE session_key = ?1;",
             params![session_key],
@@ -1532,6 +1618,9 @@ fn sync_subscriptions(
                         .map(format_dotnet_offset_o),
                 ],
             )?;
+            if let Some(attempt) = &sub.setup_attempt {
+                crate::setup_attempts::saved(tx, sub_id, attempt, Utc::now().timestamp_millis())?;
+            }
         }
 
         let mut existing_day_keys: HashSet<String> = match plan {
@@ -2071,6 +2160,9 @@ fn ensure_database_ready_sync(
         "TEXT NOT NULL DEFAULT ''",
     )?;
     ensure_column_exists(&conn, "setup_sessions", "assistant_funnel_id", "TEXT NULL")?;
+    ensure_column_exists(&conn, "setup_sessions", "setup_attempt_id", "TEXT NULL")?;
+    ensure_column_exists(&conn, "subscriptions", "setup_attempt_id", "TEXT NULL")?;
+    crate::setup_attempts::init(&conn)?;
     ensure_column_exists(&conn, "subscriptions", "assistant_funnel_id", "TEXT NULL")?;
     ensure_column_exists(
         &conn,
@@ -2099,13 +2191,19 @@ fn ensure_database_ready_sync(
 
 impl From<&PostAppearanceSettings> for PostAppearanceSettingsDto {
     fn from(s: &PostAppearanceSettings) -> Self {
-        Self {
+        let mut settings = Self {
             image_template_id: s.image_template_id.clone(),
             custom_image_template_html: s.custom_image_template_html.clone(),
             show_schedule_changes: s.show_schedule_changes,
+            change_frame: s.change_frame,
+            show_change_intervals: s.show_change_intervals,
             quiet_hours_enabled: s.quiet_hours_enabled,
+            emergency_sound_enabled: s.emergency_sound_enabled,
+            emergency_delete_minutes: s.emergency_delete_minutes,
+            selected_group_keys: s.selected_group_keys.clone(),
             quiet_hours_start: s.quiet_hours_start,
             quiet_hours_end: s.quiet_hours_end,
+            quiet_hours_ranges: s.quiet_hours_ranges.clone(),
             show_date_line: s.show_date_line,
             show_address_line: s.show_address_line,
             show_group_line: s.show_group_line,
@@ -2130,19 +2228,27 @@ impl From<&PostAppearanceSettings> for PostAppearanceSettingsDto {
             custom_address_text: s.custom_address_text.clone(),
             header_text: s.header_text.clone(),
             footer_text: s.footer_text.clone(),
-        }
+        };
+        settings.sync_quiet_hours_legacy();
+        settings
     }
 }
 
 impl From<PostAppearanceSettingsDto> for PostAppearanceSettings {
     fn from(d: PostAppearanceSettingsDto) -> Self {
-        Self {
+        let mut settings = Self {
             image_template_id: d.image_template_id,
             custom_image_template_html: d.custom_image_template_html,
             show_schedule_changes: d.show_schedule_changes,
+            change_frame: d.change_frame,
+            show_change_intervals: d.show_change_intervals,
             quiet_hours_enabled: d.quiet_hours_enabled,
+            emergency_sound_enabled: d.emergency_sound_enabled,
+            emergency_delete_minutes: d.emergency_delete_minutes,
+            selected_group_keys: d.selected_group_keys,
             quiet_hours_start: d.quiet_hours_start,
             quiet_hours_end: d.quiet_hours_end,
+            quiet_hours_ranges: d.quiet_hours_ranges,
             show_date_line: d.show_date_line,
             show_address_line: d.show_address_line,
             show_group_line: d.show_group_line,
@@ -2167,7 +2273,9 @@ impl From<PostAppearanceSettingsDto> for PostAppearanceSettings {
             custom_address_text: d.custom_address_text,
             header_text: d.header_text,
             footer_text: d.footer_text,
-        }
+        };
+        settings.sync_quiet_hours_legacy();
+        settings
     }
 }
 
@@ -2189,6 +2297,10 @@ struct SetupWebAppPreferencesCamel {
     dtek_outage_emergency_only: Option<bool>,
     reminder_minutes: i32,
     delete_old_message_on_schedule_update: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    show_address_line: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    custom_address_text: Option<String>,
     pending_private_setup_fingerprint: Option<String>,
 }
 
@@ -2201,6 +2313,8 @@ impl Default for SetupWebAppPreferencesCamel {
             dtek_outage_emergency_only: None,
             reminder_minutes: 0,
             delete_old_message_on_schedule_update: false,
+            show_address_line: None,
+            custom_address_text: None,
             pending_private_setup_fingerprint: None,
         }
     }
@@ -2215,6 +2329,8 @@ impl From<&SetupWebAppPreferences> for SetupWebAppPreferencesCamel {
             dtek_outage_emergency_only: p.dtek_outage_emergency_only,
             reminder_minutes: p.reminder_minutes,
             delete_old_message_on_schedule_update: p.delete_old_message_on_schedule_update,
+            show_address_line: p.show_address_line,
+            custom_address_text: p.custom_address_text.clone(),
             pending_private_setup_fingerprint: p.pending_private_setup_fingerprint.clone(),
         }
     }
@@ -2229,6 +2345,8 @@ impl From<SetupWebAppPreferencesCamel> for SetupWebAppPreferences {
             dtek_outage_emergency_only: c.dtek_outage_emergency_only,
             reminder_minutes: c.reminder_minutes,
             delete_old_message_on_schedule_update: c.delete_old_message_on_schedule_update,
+            show_address_line: c.show_address_line,
+            custom_address_text: c.custom_address_text,
             pending_private_setup_fingerprint: c.pending_private_setup_fingerprint,
         }
     }
@@ -2619,7 +2737,15 @@ fn deserialize_legacy_state_json(raw: &str) -> Option<BotPersistentState> {
         || obj.contains_key("UserPreferences")
         || obj.contains_key("SetupSessions");
     if looks_pascal {
-        return serde_json::from_value::<BotPersistentState>(val).ok();
+        let mut state = serde_json::from_value::<BotPersistentState>(val).ok()?;
+        for settings in state
+            .subscriptions
+            .values_mut()
+            .filter_map(|sub| sub.post_appearance_settings.as_mut())
+        {
+            settings.sync_quiet_hours_legacy();
+        }
+        return Some(state);
     }
     let camel = serde_json::from_value::<LegacyBotPersistentStateCamel>(val).ok()?;
     let now = Utc::now();
@@ -2644,6 +2770,7 @@ fn deserialize_legacy_state_json(raw: &str) -> Option<BotPersistentState> {
         state.setup_sessions.insert(
             k,
             SetupSessionState {
+                setup_attempt: None,
                 user_id: s.user_id,
                 chat_id: s.chat_id,
                 step: s.step,
@@ -2727,6 +2854,7 @@ fn deserialize_legacy_state_json(raw: &str) -> Option<BotPersistentState> {
         state.subscriptions.insert(
             k,
             ChannelSubscriptionState {
+                setup_attempt: None,
                 assistant_funnel_id: sub.assistant_funnel_id,
                 assistant_first_delivery_at_utc: sub.assistant_first_delivery_at_utc,
                 subscription_id: sub.subscription_id,

@@ -2,6 +2,7 @@
 //! interactive sync, delivery metrics, and resolved-schedule retention.
 
 pub mod flow;
+pub(crate) mod health;
 pub mod house_outages;
 pub mod interactive_sync;
 pub mod publish;
@@ -30,11 +31,11 @@ pub use flow::{
     is_delete_message_result_successful, is_expired_publication_day,
     is_message_level_edit_rejection, is_message_not_modified, is_mykolaiv_schedule_source,
     is_rate_limited, is_schedule_hash_equivalent, is_today_in_timezone, no_outages_operation_key,
-    prepend_schedule_update_banner_with_group, prune_daily_change_history, publication_button_hint,
-    publication_notice_label, publication_snapshot_fingerprint, read_house_outage_observation,
-    read_retry_after, read_schedule_source_update, read_schedule_version_stamp,
-    resolve_preferred_schedule_message_id, resolve_schedule_hash, resolve_target_day_epochs,
-    sibling_line_publications, supports_dtek_house_outage_notifications,
+    prepend_schedule_update_banner_with_group, prune_daily_change_history, public_address_label,
+    publication_button_hint, publication_notice_label, publication_snapshot_fingerprint,
+    read_house_outage_observation, read_retry_after, read_schedule_source_update,
+    read_schedule_version_stamp, resolve_preferred_schedule_message_id, resolve_schedule_hash,
+    resolve_target_day_epochs, sibling_line_publications, supports_dtek_house_outage_notifications,
     supports_schedule_reminders, try_build_schedule_cancellation_notification_text, CaptionRefresh,
     ChangeHistoryInput, FramedCaptionInput, PendingPublishRollback, PublicationDeliveryView,
     PublicationLookupQuery, PublishResult, ScheduleChangeNotificationInput,

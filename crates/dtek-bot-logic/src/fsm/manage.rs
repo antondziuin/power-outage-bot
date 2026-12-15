@@ -20,37 +20,41 @@ use dtek_core::models::{
 use dtek_core::regions::source_id_for_region;
 
 use crate::error::BotResult;
-use crate::fingerprints::data_api_publication_config_fingerprint;
+use crate::fingerprints::{data_api_publication_config_fingerprint, data_api_settlement};
 use crate::fsm::helpers::{
     answer_callback_query_safe, build_daily_history_messages, build_daily_history_text,
-    build_history_txt_file_name, build_manage_chat_button_text, build_manage_chat_display_name,
-    data_api_address_matches, data_api_enabled, data_api_to_legacy_lookup,
-    find_owned_subscription_by_selector, format_admin_timestamp, format_epoch_dd_mm_yyyy,
-    has_automatic_group_address, has_hourly_graph, is_chat_with_bot_subscription,
-    leave_all_groups_mode, manage_config_fingerprint_for_sub, owned_subscriptions_sorted,
-    prune_daily_change_history, publication_button_hint, queue_interactive_sync,
+    build_history_txt_file_name, build_manage_chat_display_name, data_api_address_matches,
+    data_api_enabled, data_api_to_legacy_lookup, find_owned_subscription_by_selector,
+    format_admin_timestamp, format_epoch_dd_mm_yyyy, format_group_value_for_ui,
+    has_automatic_group_address, has_hourly_graph, leave_all_groups_mode,
+    manage_config_fingerprint_for_sub, prune_daily_change_history, queue_interactive_sync,
     remember_owner_notified_sync_error, resolve_subscription_group_text_for_ui,
     resolve_target_day_epochs_in_schedule, retire_inline_controls, save_state_snapshot,
     send_navigation_failure, send_or_edit_inline_keyboard, send_or_edit_inline_keyboard_result,
     send_private_text_safe, supports_dtek_house_outage_notifications, supports_schedule_reminders,
     truncate_text_for_message, try_build_topic_display_text, try_parse_manage_send_day_payload,
     try_resolve_manage_schedule_day_preview, uses_data_api, webapp_url_for_settings,
-    MANAGE_LIST_PAGE_SIZE, TEMPLATE_EDITOR_SYNC_KIND,
+    TEMPLATE_EDITOR_SYNC_KIND,
 };
 use crate::fsm::navigation::{
-    close_setup_session, navigate_to_manage_list, navigate_to_settings, return_to_main_menu,
+    close_setup_session, has_saved_addresses_screen, navigate_to_manage_list, navigate_to_settings,
+    return_to_main_menu, schedule_count,
 };
 use crate::fsm::post_appearance::{
     activate_post_appearance_launch, apply_manage_appearance_preset,
     apply_manage_appearance_toggle, prepare_post_appearance_launch, render_manage_post_appearance,
     send_manage_appearance_legacy_webapp, PreparedPostAppearanceLaunch,
 };
+use crate::fsm::schedule_view::{
+    access_issue, day_send_callback, day_send_text, issue_for, quiet_hours_label,
+};
 use crate::fsm::setup_wizard::{load_region_group_candidates, start_setup};
 use crate::outage_text::build_manual_group_label;
 use crate::parsing::{
     build_manage_target_payload, compact_manage_selector, is_strict_gpv_key,
     sanitize_for_telegram_html, short_callback_hash, try_parse_manage_group_pick_payload,
-    try_parse_manage_show_day_payload, try_parse_manage_target_payload,
+    try_parse_manage_show_day_payload, try_parse_manage_target_payload, MAIN_MENU_NEW_BUTTON,
+    MAIN_MENU_SAVED_BUTTON, MAIN_MENU_SCHEDULES_BUTTON, MAIN_MENU_SCHEDULE_BUTTON,
     MANAGE_SEND_TO_CHANNEL_BUTTON, MANAGE_SHOW_TODAY_BUTTON, MANAGE_SHOW_TOMORROW_BUTTON,
 };
 use crate::ports::{BotPorts, BotRuntimeConfig, InlineButton, SendLane, SendTextRequest};
@@ -100,6 +104,7 @@ pub fn manage_state_callback(
         "delete_old_on_update" => "do",
         "dtek_emergency_only" => "de",
         "notify_restoration" => "re",
+        "emergency_sound" => "es",
         other => other,
     };
     let bit = if desired { 1 } else { 0 };
@@ -496,6 +501,21 @@ fn add_detailed_notification_settings_rows(
     )];
     rows.insert(insert_at, kind_row);
     rows.insert(insert_at + 1, rest_row);
+    let sound = sub
+        .post_appearance_settings
+        .as_ref()
+        .is_none_or(|s| s.emergency_sound_enabled);
+    rows.insert(
+        insert_at + 2,
+        vec![InlineButton::callback(
+            if sound {
+                "🔔 Аварії зі звуком поза тихими годинами"
+            } else {
+                "🔕 Аварії завжди без звуку"
+            },
+            manage_state_callback(sub, "emergency_sound", !sound, page),
+        )],
+    );
 }
 
 // ── Automatic Group (`AutomaticGroup.cs`) ────────────────────────────────────
@@ -931,14 +951,14 @@ pub fn build_address_edit_quota_view(
     let tail = if !user.enabled {
         "Обліковий запис вимкнено адміністратором."
     } else if full {
-        "Для нової адреси немає вільного місця. Оберіть збережену адресу або видаліть непотрібну в розділі «Адреси»."
+        "Для нової адреси немає вільного місця. Оберіть збережену адресу або видаліть непотрібну в розділі «Збережені адреси»."
     } else {
         "Нова адреса займе ще одне місце. Збережену можна використати повторно."
     };
     let text = format!(
         "Зміна адреси для чату\n\nЧат: {}\nВикористано адрес: {}/{}.\n\n\
 Зміниться адреса лише цього чату. Попередня адреса залишиться збереженою. {tail}",
-        sanitize_for_telegram_html(&editing.channel_display_name),
+        sanitize_for_telegram_html(&build_manage_chat_display_name(editing)),
         user.address_count,
         user.address_limit
     );
@@ -950,9 +970,12 @@ pub fn build_address_edit_quota_view(
             reuse,
         )]);
     }
-    buttons.push(vec![InlineButton::callback("🏠 Адреси", "shared:list:0")]);
     buttons.push(vec![InlineButton::callback(
-        "⬅️ До налаштувань чату",
+        MAIN_MENU_SAVED_BUTTON,
+        "shared:list:0",
+    )]);
+    buttons.push(vec![InlineButton::callback(
+        "⬅️ До налаштувань",
         format!(
             "manage:open:{}",
             build_manage_target_payload(&editing.subscription_id, normalized_page)
@@ -968,6 +991,7 @@ pub async fn try_prepare_owned_address_edit(
     chat_id: i64,
     user_id: i64,
     editing: &ChannelSubscriptionState,
+    return_list_page: i32,
 ) -> BotResult<bool> {
     if chat_id != user_id || user_id <= 0 {
         return Ok(true);
@@ -977,7 +1001,7 @@ pub async fn try_prepare_owned_address_edit(
     };
     match api.get_user(user_id).await {
         Ok(user) => {
-            let (text, buttons) = build_address_edit_quota_view(editing, &user, 0);
+            let (text, buttons) = build_address_edit_quota_view(editing, &user, return_list_page);
             let shown =
                 send_or_edit_inline_keyboard(state, ports, config, chat_id, None, &text, &buttons)
                     .await?;
@@ -996,7 +1020,7 @@ pub async fn try_prepare_owned_address_edit(
                 ports,
                 config,
                 chat_id,
-                "Зміниться адреса лише цього чату. Нова адреса займе місце у розділі «Адреси»; попередню адресу не буде видалено автоматично.",
+                "Адреса зміниться лише для цього чату. Попередня залишиться в розділі «Збережені адреси».",
                 false,
             )
             .await?;
@@ -1032,119 +1056,41 @@ pub async fn render_legacy_manage_list(
     edit_message_id: Option<i32>,
     notice: Option<&str>,
 ) -> BotResult<bool> {
-    let owned = {
-        let s = state.borrow();
-        owned_subscriptions_sorted(&s, user_id)
-    };
-    let api_on = data_api_enabled(ports, config);
-    let connect_label = if api_on {
-        "➕ Підключити канал/групу"
-    } else {
-        "➕ Налаштувати надсилання"
-    };
-    let connect_cb = if api_on {
-        "shared:list:0"
-    } else {
-        "manage:add:0"
-    };
-
-    let mut text = String::from("📣 Канали/групи\n");
-    if let Some(n) = notice.map(str::trim).filter(|v| !v.is_empty()) {
-        text.push_str(&sanitize_for_telegram_html(n));
-        text.push('\n');
-    }
-
-    if owned.is_empty() {
-        text.push('\n');
-        text.push_str("Ви ще не підключили надсилання графіків.\n");
-        text.push_str(if api_on {
-            "Оберіть збережену адресу, а потім підключіть канал чи групу в її картці."
+    // Old messages and unavailable targets lead back to the single schedule picker.
+    let count = schedule_count(&state.borrow(), user_id);
+    let text = notice
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(if count == 0 {
+            "Додайте графік за адресою або групою."
         } else {
-            "Натисніть «Налаштувати надсилання», оберіть адресу та куди надсилати графік."
+            "Відкрийте графік, щоб змінити його налаштування."
         });
-
-        let mut footer_row = Vec::new();
-        if api_on {
-            footer_row.push(InlineButton::callback("📋 Адреси", "shared:list:0"));
-        }
-        footer_row.push(InlineButton::callback("🏠 Головне меню", "manage:menu:0"));
-
-        let empty_rows = vec![
-            vec![
-                InlineButton::callback(connect_label, connect_cb),
-                InlineButton::callback("🔄 Оновити", "manage:list:0"),
-            ],
-            footer_row,
-        ];
-        return send_or_edit_inline_keyboard(
-            state,
-            ports,
-            config,
-            chat_id,
-            edit_message_id,
-            text.trim(),
-            &empty_rows,
-        )
-        .await;
-    }
-
-    let total_pages = owned.len().div_ceil(MANAGE_LIST_PAGE_SIZE).max(1) as i32;
-    let page_index = requested_page_index.clamp(0, total_pages - 1);
-    let start = (page_index as usize) * MANAGE_LIST_PAGE_SIZE;
-    let page_items = owned.iter().skip(start).take(MANAGE_LIST_PAGE_SIZE);
-
-    text.push_str(&format!("\nПідключень: {}\n", owned.len()));
-    if total_pages > 1 {
-        text.push_str(&format!("Сторінка: {}/{total_pages}\n", page_index + 1));
-    }
-    text.push_str("\nОберіть підключення:");
-
-    let mut rows: Vec<Vec<InlineButton>> = Vec::new();
-    for item in page_items {
-        let hint = publication_button_hint(item, &owned);
-        let label =
-            build_manage_chat_button_text(item, (!hint.is_empty()).then_some(hint.as_str()));
+    let mut rows = Vec::new();
+    if count > 0 {
         rows.push(vec![InlineButton::callback(
-            label,
-            format!(
-                "manage:open:{}",
-                build_manage_target_payload(&item.subscription_id, page_index)
-            ),
+            if count == 1 {
+                MAIN_MENU_SCHEDULE_BUTTON
+            } else {
+                MAIN_MENU_SCHEDULES_BUTTON
+            },
+            format!("manage:schedules:{}", requested_page_index.max(0)),
         )]);
     }
-
-    if total_pages > 1 {
-        let mut nav = Vec::new();
-        if page_index > 0 {
-            nav.push(InlineButton::callback(
-                "⬅️",
-                format!("manage:list:{}", page_index - 1),
-            ));
-        }
-        nav.push(InlineButton::callback(
-            format!("{}/{total_pages}", page_index + 1),
-            "manage:noop:list",
-        ));
-        if page_index < total_pages - 1 {
-            nav.push(InlineButton::callback(
-                "➡️",
-                format!("manage:list:{}", page_index + 1),
-            ));
-        }
-        rows.push(nav);
+    rows.push(vec![InlineButton::callback(
+        MAIN_MENU_NEW_BUTTON,
+        "manage:new:0",
+    )]);
+    if has_saved_addresses_screen(&state.borrow(), ports, config) {
+        rows.push(vec![InlineButton::callback(
+            MAIN_MENU_SAVED_BUTTON,
+            "shared:list:0",
+        )]);
     }
-
-    rows.push(vec![
-        InlineButton::callback(connect_label, connect_cb),
-        InlineButton::callback("🔄 Оновити", format!("manage:list:{page_index}")),
-    ]);
-
-    let mut bottom_footer = Vec::new();
-    if api_on {
-        bottom_footer.push(InlineButton::callback("📋 Адреси", "shared:list:0"));
-    }
-    bottom_footer.push(InlineButton::callback("🏠 Головне меню", "manage:menu:0"));
-    rows.push(bottom_footer);
+    rows.push(vec![InlineButton::callback(
+        "🏠 Головне меню",
+        "manage:menu:0",
+    )]);
 
     send_or_edit_inline_keyboard(
         state,
@@ -1152,10 +1098,66 @@ pub async fn render_legacy_manage_list(
         config,
         chat_id,
         edit_message_id,
-        text.trim(),
+        &sanitize_for_telegram_html(text),
         &rows,
     )
     .await
+}
+
+async fn show_schedule_notice(
+    state: &Rc<RefCell<BotRuntimeState>>,
+    ports: &BotPorts,
+    config: &BotRuntimeConfig,
+    chat_id: i64,
+    edit_message_id: Option<i32>,
+    target: &str,
+    notice: &str,
+) -> BotResult<()> {
+    let rows = vec![vec![InlineButton::callback(
+        "⬅️ До графіка",
+        format!("manage:schedule:{target}"),
+    )]];
+    send_or_edit_inline_keyboard(
+        state,
+        ports,
+        config,
+        chat_id,
+        edit_message_id,
+        &sanitize_for_telegram_html(notice),
+        &rows,
+    )
+    .await?;
+    Ok(())
+}
+
+/// A schedule page and the shared-address list have independent pagination. A direct bind
+/// starts at page zero and is offered only for this bot's exact, owned address mapping.
+fn shared_chat_target(
+    state: &BotRuntimeState,
+    ports: &BotPorts,
+    config: &BotRuntimeConfig,
+    sub: &ChannelSubscriptionState,
+) -> Option<String> {
+    if !data_api_enabled(ports, config) || !has_automatic_group_address(sub) {
+        return None;
+    }
+    let routing = crate::data_api::DataApiRoutingState::from_runtime(state, config);
+    if !crate::data_api::is_data_api_personal_address(config, &routing, sub) {
+        return None;
+    }
+    let binding = routing.find_saved_binding(&sub.subscription_id)?;
+    (routing.bot_id > 0
+        && binding.bot_id == routing.bot_id
+        && binding
+            .legacy_subscription_id
+            .eq_ignore_ascii_case(&sub.subscription_id)
+        && binding.telegram_user_id == sub.owner_user_id
+        && binding.user_subscription_id > 0
+        && source_id_for_region(&sub.region_id) == Some(binding.source_id.as_str())
+        && data_api_settlement(&sub.region_id, &sub.city) == binding.settlement
+        && sub.street == binding.street
+        && sub.house == binding.building)
+        .then(|| format!("shared:bind:{}|0", binding.user_subscription_id))
 }
 
 #[expect(
@@ -1207,56 +1209,42 @@ pub async fn render_manage_chat_actions_core(
     return_list_page: i32,
     show_advanced: bool,
 ) -> BotResult<()> {
-    let tz = config.time_zone();
-    let now = Utc::now();
-    {
-        let mut s = state.borrow_mut();
-        if let Some(live) = s
-            .persistent
-            .subscriptions
-            .get_mut(&subscription.subscription_id)
-        {
-            if prune_daily_change_history(live, tz, now) {
-                s.state_dirty = true;
-            }
-        }
-    }
-
     let normalized_page = return_list_page.max(0);
     let manage_target = build_manage_target_payload(&subscription.subscription_id, normalized_page);
-    let group_text = resolve_subscription_group_text_for_ui(subscription, "невідома");
+    let mut group_text = resolve_subscription_group_text_for_ui(subscription, "невідома");
+    if !subscription.is_all_groups_subscription {
+        group_text.insert_str(0, "Група ");
+    }
     let manual_group_advice =
         get_manual_group_schedule_advice(state, ports, config, subscription, normalized_page).await;
 
-    let mut text = String::from("Налаштування надсилання\n");
+    let mut text = String::from(if show_advanced {
+        "⚙️ <b>Сповіщення та інші дії</b>\n"
+    } else {
+        "⚙️ <b>Налаштування графіка</b>\n"
+    });
     if let Some(n) = notice.map(str::trim).filter(|v| !v.is_empty()) {
         text.push_str(&sanitize_for_telegram_html(n));
         text.push('\n');
     }
-    text.push('\n');
+    let topic = try_build_topic_display_text(subscription)
+        .map(|name| format!(" · {}", sanitize_for_telegram_html(&name)))
+        .unwrap_or_default();
     text.push_str(&format!(
-        "Куди надсилати: {}\n",
-        sanitize_for_telegram_html(&build_manage_chat_display_name(subscription))
+        "\n📍 {}\n🔌 {}\n💬 {}{topic}\n",
+        sanitize_for_telegram_html(super::schedule_view::overview_address(subscription)),
+        sanitize_for_telegram_html(&group_text),
+        sanitize_for_telegram_html(&build_manage_chat_display_name(subscription)),
     ));
-    if let Some(topic) = try_build_topic_display_text(subscription) {
-        text.push_str(&format!("Тема: {}\n", sanitize_for_telegram_html(&topic)));
+    if !subscription.enabled {
+        text.push_str("⏸ Надсилання на паузі.\n");
     }
-    text.push_str(&format!(
-        "Надсилання в цей чат: {}\n",
-        if subscription.enabled {
-            "увімкнено"
-        } else {
-            "призупинено"
-        }
-    ));
-    text.push_str(&format!(
-        "Адреса: {}\n",
-        sanitize_for_telegram_html(&subscription.address_label)
-    ));
-    text.push_str(&format!(
-        "Група: {}\n",
-        sanitize_for_telegram_html(&group_text)
-    ));
+    if let Some(issue) = issue_for(subscription) {
+        text.push_str(&format!("\n⚠️ {issue}\n"));
+    }
+    if let Some(hours) = quiet_hours_label(&state.borrow(), &subscription.channel_chat_id) {
+        text.push_str(&format!("\n🔕 Увесь чат без звуку {hours}.\n"));
+    }
     if let Some(ref advice) = manual_group_advice {
         text.push('\n');
         text.push_str(&advice.text);
@@ -1265,9 +1253,11 @@ pub async fn render_manage_chat_actions_core(
 
     let supports_outage = supports_dtek_house_outage_notifications(subscription);
     let toggle_label = if subscription.enabled {
-        "⏸ Пауза в цьому чаті"
+        "⏸ Пауза"
+    } else if access_issue(subscription) {
+        "🔄 Перевірити й відновити"
     } else {
-        "▶️ Відновити в цьому чаті"
+        "▶️ Відновити"
     };
     let schedule_notify_label = if subscription.notify_on_schedule_changes {
         "🔔 Зміни графіка: увімкнено"
@@ -1280,23 +1270,28 @@ pub async fn render_manage_chat_actions_core(
         "🔕 Вимкнення ДТЕК: вимкнено"
     };
     let delete_old_label = if subscription.delete_old_message_on_schedule_update {
-        "🧹 Видаляти старе: ON"
+        "🧹 Видаляти старе: так"
     } else {
-        "🧹 Видаляти старе: OFF"
+        "🧹 Видаляти старе: ні"
     };
 
-    let (today_preview, _) =
-        try_resolve_manage_schedule_day_preview(subscription, "today", tz, now);
-    let (tomorrow_preview, _) =
-        try_resolve_manage_schedule_day_preview(subscription, "tomorrow", tz, now);
-    let has_today = today_preview.is_some();
-    let has_tomorrow = tomorrow_preview.is_some();
-
     if !show_advanced {
-        let mut compact_rows: Vec<Vec<InlineButton>> = Vec::new();
+        let edit_address = if subscription.line_selection_needs_confirmation {
+            "⚡ Вибрати лінію"
+        } else {
+            "📍 Змінити адресу"
+        };
+        let mut compact_rows = vec![vec![
+            InlineButton::callback(edit_address, format!("manage:edit:{manage_target}")),
+            InlineButton::callback(
+                "🔢 Змінити групу",
+                format!("manage:group_change:{manage_target}"),
+            ),
+        ]];
         let mut settings_launch: Option<PreparedPostAppearanceLaunch> = None;
-
-        if config.bot.setup_web_app_enabled && !config.bot.setup_web_app_url.trim().is_empty() {
+        let web_app =
+            config.bot.setup_web_app_enabled && !config.bot.setup_web_app_url.trim().is_empty();
+        if web_app {
             if config.bot.setup_web_app_authentication_enabled {
                 if let Ok(settings_url) = webapp_url_for_settings(
                     &config.bot.setup_web_app_url,
@@ -1312,7 +1307,7 @@ pub async fn render_manage_chat_actions_core(
                     .await
                     {
                         compact_rows.push(vec![InlineButton::web_app(
-                            "⚙️ Налаштувати у формі",
+                            "🔔 Сповіщення й вигляд",
                             launch.url.clone(),
                         )]);
                         settings_launch = Some(launch);
@@ -1320,19 +1315,41 @@ pub async fn render_manage_chat_actions_core(
                 }
             } else {
                 compact_rows.push(vec![InlineButton::callback(
-                    "⚙️ Налаштувати у формі",
+                    "🔔 Сповіщення й вигляд",
                     format!("manage:aw:{manage_target}"),
                 )]);
             }
-            text.push_str("\nУ формі можна змінити сповіщення, нагадування та вигляд графіків.");
-        } else {
+        }
+        let form_available = settings_launch.is_some()
+            || (web_app && !config.bot.setup_web_app_authentication_enabled);
+        compact_rows.push(vec![InlineButton::callback(
+            if form_available {
+                "⚙️ Інші дії в боті"
+            } else {
+                "🔔 Сповіщення й вигляд"
+            },
+            format!("manage:details:{manage_target}"),
+        )]);
+
+        if !subscription.enabled && access_issue(subscription) {
             compact_rows.push(vec![InlineButton::callback(
-                "⚙️ Налаштування в чаті",
-                format!("manage:details:{manage_target}"),
+                "🔀 Змінити чат",
+                format!("manage:move:{manage_target}"),
+            )]);
+        } else if subscription.enabled
+            && !subscription.line_selection_needs_confirmation
+            && !crate::outage_text::is_obsolete_group_error(subscription.last_sync_error.as_deref())
+            && issue_for(subscription).is_some()
+        {
+            compact_rows.push(vec![InlineButton::callback(
+                "🔄 Перевірити ще раз",
+                format!("manage:sync:{manage_target}"),
             )]);
         }
-
-        compact_rows.push(vec![InlineButton::callback(
+        if let Some(ref advice) = manual_group_advice {
+            compact_rows.extend(advice.buttons.clone());
+        }
+        let mut delivery = vec![InlineButton::callback(
             toggle_label,
             manage_state_callback(
                 subscription,
@@ -1340,42 +1357,16 @@ pub async fn render_manage_chat_actions_core(
                 !subscription.enabled,
                 normalized_page,
             ),
-        )]);
-
-        if has_today || has_tomorrow {
-            let mut previews = Vec::new();
-            let compact_sel = compact_manage_selector(&subscription.subscription_id);
-            if has_today {
-                previews.push(InlineButton::callback(
-                    MANAGE_SHOW_TODAY_BUTTON,
-                    format!("manage:show_day:{compact_sel}|today|{normalized_page}"),
-                ));
-            }
-            if has_tomorrow {
-                previews.push(InlineButton::callback(
-                    MANAGE_SHOW_TOMORROW_BUTTON,
-                    format!("manage:show_day:{compact_sel}|tomorrow|{normalized_page}"),
-                ));
-            }
-            compact_rows.push(previews);
-        }
-
-        if let Some(ref advice) = manual_group_advice {
-            compact_rows.extend(advice.buttons.clone());
-        }
-
-        if config.bot.setup_web_app_enabled && !config.bot.setup_web_app_url.trim().is_empty() {
-            compact_rows.push(vec![InlineButton::callback(
-                "Інші дії та налаштування",
-                format!("manage:details:{manage_target}"),
-            )]);
-        }
-
+        )];
+        delivery.push(
+            match shared_chat_target(&state.borrow(), ports, config, subscription) {
+                Some(target) => InlineButton::callback("📣 Додати чат", target),
+                None => InlineButton::callback(MAIN_MENU_NEW_BUTTON, "manage:new:0"),
+            },
+        );
+        compact_rows.push(delivery);
         compact_rows.push(vec![
-            InlineButton::callback(
-                "⬅️ Мої підключення",
-                format!("manage:list:{normalized_page}"),
-            ),
+            InlineButton::callback("⬅️ До графіка", format!("manage:schedule:{manage_target}")),
             InlineButton::callback("🏠 Головне меню", "manage:menu:0"),
         ]);
 
@@ -1427,16 +1418,6 @@ pub async fn render_manage_chat_actions_core(
                 normalized_page,
             ),
         )],
-        vec![
-            InlineButton::callback(
-                "🏠 Інша адреса для чату",
-                format!("manage:edit:{manage_target}"),
-            ),
-            InlineButton::callback(
-                "🔀 Змінити групу",
-                format!("manage:group_change:{manage_target}"),
-            ),
-        ],
     ];
 
     if supports_outage {
@@ -1454,12 +1435,30 @@ pub async fn render_manage_chat_actions_core(
         );
     }
 
+    if !subscription.enabled && access_issue(subscription) {
+        rows.insert(
+            1,
+            vec![InlineButton::callback(
+                "🔀 Змінити чат",
+                format!("manage:move:{manage_target}"),
+            )],
+        );
+    }
     add_detailed_notification_settings_rows(&mut rows, subscription, normalized_page);
 
     if let Some(ref advice) = manual_group_advice {
         rows.extend(advice.buttons.clone());
     }
 
+    let now = Utc::now();
+    let tz = config.time_zone();
+    let available = |day| {
+        try_resolve_manage_schedule_day_preview(subscription, day, tz, now)
+            .0
+            .is_some()
+    };
+    let has_today = available("today");
+    let has_tomorrow = available("tomorrow");
     if has_today || has_tomorrow {
         let mut sched_row = Vec::new();
         let compact_sel = compact_manage_selector(&subscription.subscription_id);
@@ -1484,26 +1483,24 @@ pub async fn render_manage_chat_actions_core(
             format!("manage:appearance:{manage_target}"),
         ),
         InlineButton::callback(
-            "🖼 Оновити зображення",
+            "🖼 Оновити фото",
             format!("manage:rephoto_sub:{manage_target}"),
         ),
     ]);
 
-    rows.push(vec![
-        InlineButton::callback(
-            "ℹ️ Сервісна інфо",
-            format!("manage:service:{manage_target}"),
-        ),
-        InlineButton::callback(
-            "🗑 Прибрати надсилання",
-            format!("manage:delete:{manage_target}"),
-        ),
-    ]);
+    rows.push(vec![InlineButton::callback(
+        "ℹ️ Про графік",
+        format!("manage:service:{manage_target}"),
+    )]);
+    rows.push(vec![InlineButton::callback(
+        "🗑 Припинити надсилання",
+        format!("manage:delete:{manage_target}"),
+    )]);
 
-    rows.push(vec![
-        InlineButton::callback("⬅️ До підключення", format!("manage:open:{manage_target}")),
-        InlineButton::callback("🏠 Головне меню", "manage:menu:0"),
-    ]);
+    rows.push(vec![InlineButton::callback(
+        "⬅️ До налаштувань",
+        format!("manage:open:{manage_target}"),
+    )]);
 
     let _ = send_or_edit_inline_keyboard(
         state,
@@ -1534,24 +1531,12 @@ pub async fn render_manage_service_info(
 ) -> BotResult<()> {
     let tz = config.time_zone();
     let now = Utc::now();
-    let history_count = {
-        let mut s = state.borrow_mut();
-        let mut pruned = false;
-        let count = if let Some(live) = s
-            .persistent
-            .subscriptions
-            .get_mut(&subscription.subscription_id)
-        {
-            pruned = prune_daily_change_history(live, tz, now);
-            live.change_history.len()
-        } else {
-            subscription.change_history.len()
-        };
-        if pruned {
-            s.state_dirty = true;
-        }
-        count
-    };
+    let today = now.with_timezone(&tz).date_naive();
+    let history_count = subscription
+        .change_history
+        .iter()
+        .filter(|entry| entry.timestamp_utc.with_timezone(&tz).date_naive() == today)
+        .count();
 
     let normalized_page = return_list_page.max(0);
     let manage_target = build_manage_target_payload(&subscription.subscription_id, normalized_page);
@@ -1610,7 +1595,7 @@ pub async fn render_manage_service_info(
     }
     append_detailed_notification_settings_text(&mut text, subscription);
     text.push_str(&format!(
-        "Видаляти старе повідомлення при оновленні: {}",
+        "Видаляти попередню версію графіка на ту саму дату: {}",
         if subscription.delete_old_message_on_schedule_update {
             "увімкнено"
         } else {
@@ -1625,10 +1610,10 @@ pub async fn render_manage_service_info(
             format!("manage:history:{manage_target}"),
         )]);
     }
-    rows.push(vec![
-        InlineButton::callback("⬅️ До налаштувань", format!("manage:open:{manage_target}")),
-        InlineButton::callback("🏠 Головне меню", "manage:menu:0"),
-    ]);
+    rows.push(vec![InlineButton::callback(
+        "⬅️ До сповіщень та дій",
+        format!("manage:details:{manage_target}"),
+    )]);
 
     let _ = send_or_edit_inline_keyboard(
         state,
@@ -1702,10 +1687,11 @@ pub async fn show_manage_group_pick(
         .iter()
         .map(|g| {
             let is_current = active_group.is_some_and(|a| a.eq_ignore_ascii_case(g));
+            let group = format_group_value_for_ui(Some(g), g);
             let label = if is_current {
-                format!("✓ {g}")
+                format!("✓ {group}")
             } else {
-                g.clone()
+                group
             };
             InlineButton::callback(
                 label,
@@ -1713,7 +1699,15 @@ pub async fn show_manage_group_pick(
             )
         })
         .collect();
-    for chunk in group_buttons.chunks(2) {
+    let columns = if groups
+        .iter()
+        .all(|g| format_group_value_for_ui(Some(g), g).chars().count() <= 5)
+    {
+        4
+    } else {
+        2
+    };
+    for chunk in group_buttons.chunks(columns) {
         rows.push(chunk.to_vec());
     }
 
@@ -1723,7 +1717,7 @@ pub async fn show_manage_group_pick(
     )]);
 
     let text = format!(
-        "Налаштування надсилання\n\nКуди надсилати: {}\nАдреса: {}\n\nОберіть групу для цього надсилання.",
+        "🔢 <b>Оберіть групу</b>\n\n💬 {}\n📍 {}",
         sanitize_for_telegram_html(&build_manage_chat_display_name(subscription)),
         sanitize_for_telegram_html(&subscription.address_label)
     );
@@ -1761,10 +1755,9 @@ pub async fn render_manage_delete_confirm(
             manage_confirmation_callback(subscription, "delete_ok", normalized_page, Utc::now()),
         )],
         vec![InlineButton::callback(
-            "⬅️ Назад",
-            format!("manage:open:{manage_target}"),
+            "⬅️ До сповіщень та дій",
+            format!("manage:details:{manage_target}"),
         )],
-        vec![InlineButton::callback("🏠 Головне меню", "manage:menu:0")],
     ];
     let _ =
         send_or_edit_inline_keyboard(state, ports, config, chat_id, edit_message_id, &text, &rows)
@@ -1792,13 +1785,45 @@ async fn apply_manage_setting(
     answer_callback_query_safe(ports, config, callback_id, None).await;
     let now = Utc::now();
 
+    // Re-read the callback below after getChat/getChatMember in case settings changed.
+    if action == "toggle" {
+        let before = try_read_owned_fresh_manage_callback(
+            &state.borrow(),
+            user_id,
+            action,
+            payload,
+            false,
+            now,
+        );
+        if let Some(sub) = before
+            .subscription
+            .as_ref()
+            .filter(|sub| before.fresh && before.desired && !sub.enabled && access_issue(sub))
+        {
+            if !super::helpers::can_resume_chat(state, ports, config, &sub.channel_chat_id, user_id)
+                .await
+            {
+                return render_manage_chat_actions(
+                    state,
+                    ports,
+                    config,
+                    chat_id,
+                    sub,
+                    message_id,
+                    Some(super::helpers::RESUME_ACCESS_DENIED),
+                    before.page,
+                )
+                .await;
+            }
+        }
+    }
     let (row, page, desired, fresh, supported) = {
         let mut s = state.borrow_mut();
         let res = try_read_owned_fresh_manage_callback(&s, user_id, action, payload, false, now);
         let supported = res.subscription.as_ref().is_some_and(|sub| {
             !matches!(
                 action,
-                "notify_outage" | "dtek_emergency_only" | "notify_restoration"
+                "notify_outage" | "dtek_emergency_only" | "notify_restoration" | "emergency_sound"
             ) || supports_dtek_house_outage_notifications(sub)
         });
         let updated = if res.fresh && supported {
@@ -1810,6 +1835,10 @@ async fn apply_manage_setting(
                         "notify_outage" => sub.notify_on_outage_info_changes,
                         "dtek_emergency_only" => sub.dtek_outage_emergency_only,
                         "notify_restoration" => sub.notify_on_restoration_time_changes,
+                        "emergency_sound" => sub
+                            .post_appearance_settings
+                            .as_ref()
+                            .is_none_or(|s| s.emergency_sound_enabled),
                         _ => sub.delete_old_message_on_schedule_update,
                     };
                     if current != res.desired {
@@ -1818,6 +1847,11 @@ async fn apply_manage_setting(
                             "notify_schedule" => sub.notify_on_schedule_changes = res.desired,
                             "notify_outage" => sub.notify_on_outage_info_changes = res.desired,
                             "dtek_emergency_only" => sub.dtek_outage_emergency_only = res.desired,
+                            "emergency_sound" => {
+                                sub.post_appearance_settings
+                                    .get_or_insert_with(Default::default)
+                                    .emergency_sound_enabled = res.desired;
+                            }
                             "notify_restoration" => {
                                 sub.notify_on_restoration_time_changes = res.desired
                             }
@@ -1877,8 +1911,24 @@ async fn apply_manage_setting(
         return Ok(());
     }
 
+    let mut resume_notice = None;
+    if action == "toggle" && desired && access_issue(&sub) {
+        resume_notice = Some(
+            queue_interactive_sync(
+                state,
+                ports,
+                config,
+                chat_id,
+                user_id,
+                Some(&sub.subscription_id),
+                false,
+                "manual",
+            )
+            .await,
+        );
+    }
     let notice = match (action, desired) {
-        ("toggle", true) => "Надсилання в цей чат увімкнено.",
+        ("toggle", true) => resume_notice.as_deref().unwrap_or("Надсилання в цей чат увімкнено."),
         ("toggle", false) => "Надсилання в цей чат призупинено.",
         ("notify_schedule", true) => "Сповіщення про зміни графіка в цьому чаті увімкнено.",
         ("notify_schedule", false) => "Сповіщення про зміни графіка в цьому чаті вимкнено.",
@@ -1890,6 +1940,8 @@ async fn apply_manage_setting(
         ("dtek_emergency_only", false) => {
             "У цьому чаті повідомлятимемо про всі вимкнення ДТЕК: аварійні, стабілізаційні та планові."
         }
+        ("emergency_sound", true) => "Аварійні повідомлення матимуть звук поза тихими годинами, якщо це дозволено в Telegram.",
+        ("emergency_sound", false) => "Аварійні повідомлення завжди надходитимуть без звуку.",
         ("notify_restoration", true) => {
             "Сповіщення про зміну орієнтовного часу відновлення увімкнено."
         }
@@ -2056,9 +2108,40 @@ pub async fn handle_manage_callback(
     action: &str,
     payload: &str,
 ) -> BotResult<()> {
+    if user_id <= 0 || chat_id != user_id {
+        answer_callback_query_safe(
+            ports,
+            config,
+            callback_id,
+            Some("Відкрийте меню в особистому чаті з ботом."),
+        )
+        .await;
+        return Ok(());
+    }
     let message_id = (callback_message_id > 0).then_some(callback_message_id);
 
     match action {
+        "issues" | "schedules" | "schedule" => {
+            answer_callback_query_safe(ports, config, callback_id, None).await;
+            super::schedule_view::render_overview(
+                state, ports, config, user_id, message_id, action, payload,
+            )
+            .await?;
+            return Ok(());
+        }
+        "new" => {
+            answer_callback_query_safe(ports, config, callback_id, None).await;
+            super::navigation::navigate_to_add(state, ports, config, chat_id, user_id, message_id)
+                .await?;
+            return Ok(());
+        }
+        "help" => {
+            answer_callback_query_safe(ports, config, callback_id, None).await;
+            return super::commands::show_help_screen(
+                state, ports, config, chat_id, user_id, message_id,
+            )
+            .await;
+        }
         "settings" => {
             answer_callback_query_safe(ports, config, callback_id, None).await;
             let _ =
@@ -2095,6 +2178,33 @@ pub async fn handle_manage_callback(
                     .set_advanced_menu_enabled(user_id, was_advanced);
             }
             return Ok(());
+        }
+        "known_group" => {
+            answer_callback_query_safe(ports, config, callback_id, None).await;
+            return super::setup_wizard::start_known_group_setup(state, ports, config, user_id)
+                .await;
+        }
+        "move" => {
+            let target = try_parse_manage_target_payload(payload).and_then(|(selector, page)| {
+                find_owned_subscription_by_selector(&state.borrow(), user_id, &selector)
+                    .filter(|sub| !sub.enabled && access_issue(sub))
+                    .map(|sub| (sub, page))
+            });
+            let Some((sub, page)) = target else {
+                answer_callback_query_safe(
+                    ports,
+                    config,
+                    callback_id,
+                    Some("Підключення змінилося. Відкрийте список ще раз."),
+                )
+                .await;
+                return Ok(());
+            };
+            answer_callback_query_safe(ports, config, callback_id, None).await;
+            return super::setup_wizard::start_chat_move(
+                state, ports, config, &sub, message_id, page,
+            )
+            .await;
         }
         "add" => {
             answer_callback_query_safe(ports, config, callback_id, Some("Відкриваю додавання..."))
@@ -2231,6 +2341,7 @@ pub async fn handle_manage_callback(
         | "notify_outage"
         | "dtek_emergency_only"
         | "notify_restoration"
+        | "emergency_sound"
         | "delete_old_on_update" => {
             apply_manage_setting(
                 state,
@@ -2389,64 +2500,69 @@ pub async fn handle_manage_callback(
                 Utc::now(),
             );
             let Some(day_state) = day_opt else {
-                render_manage_chat_actions(
+                show_schedule_notice(
                     state,
                     ports,
                     config,
                     chat_id,
-                    &subscription,
                     message_id,
-                    Some(&format!("Розклад на {day_label} зараз недоступний.")),
-                    return_page,
+                    &build_manage_target_payload(&subscription.subscription_id, return_page),
+                    &format!("Розклад на {day_label} зараз недоступний."),
                 )
                 .await?;
                 return Ok(());
             };
             if day_state.message_id <= 0 {
-                render_manage_chat_actions(
+                show_schedule_notice(
                     state,
                     ports,
                     config,
                     chat_id,
-                    &subscription,
                     message_id,
-                    Some(&format!("Розклад на {day_label} ще не опубліковано.")),
-                    return_page,
+                    &build_manage_target_payload(&subscription.subscription_id, return_page),
+                    &format!("Розклад на {day_label} ще не опубліковано."),
                 )
                 .await?;
                 return Ok(());
             }
 
-            let send_day_payload = if day_state.day_epoch > 0 {
-                format!(
-                    "{}|{}|{}",
-                    compact_manage_selector(&subscription.subscription_id),
-                    day_state.day_epoch,
-                    return_page
-                )
-            } else {
-                build_manage_target_payload(&subscription.subscription_id, return_page)
-            };
-
-            let date_str = format_epoch_dd_mm_yyyy(day_state.day_epoch, tz);
-            let summary = if day_state.schedule_slots_summary.trim().is_empty() {
-                "дані графіка недоступні"
-            } else {
-                day_state.schedule_slots_summary.trim()
-            };
-            let preview_text = format!(
-                "📅 Розклад на {day_label} ({date_str})\n🏠 {}\n🔌 {}\n{}",
-                sanitize_for_telegram_html(&subscription.address_label),
+            let mut preview_rows = Vec::new();
+            let mut preview_text = format!(
+                "📅 Розклад на {day_label} ({})\n🏠 {}\n🔌 {}\n{}",
+                format_epoch_dd_mm_yyyy(day_state.day_epoch, tz),
+                sanitize_for_telegram_html(super::schedule_view::overview_address(&subscription)),
                 sanitize_for_telegram_html(&resolve_subscription_group_text_for_ui(
                     &subscription,
                     "невідома"
                 )),
-                sanitize_for_telegram_html(summary)
+                sanitize_for_telegram_html(&day_state.schedule_slots_summary),
             );
-            let preview_rows = vec![vec![InlineButton::callback(
-                MANAGE_SEND_TO_CHANNEL_BUTTON,
-                format!("manage:send_day:{send_day_payload}"),
-            )]];
+            if let Some(callback) =
+                day_send_callback(&subscription, &day_state, return_page, tz, Utc::now())
+            {
+                let target = build_manage_chat_display_name(&subscription);
+                let topic = try_build_topic_display_text(&subscription)
+                    .map(|name| format!(" · {name}"))
+                    .unwrap_or_default();
+                preview_text = format!(
+                    "Попередній перегляд для чату «{}»\n\n{}",
+                    sanitize_for_telegram_html(&format!("{target}{topic}")),
+                    day_send_text(&subscription, &day_state, tz),
+                );
+                preview_rows.push(vec![InlineButton::callback(
+                    MANAGE_SEND_TO_CHANNEL_BUTTON,
+                    callback,
+                )]);
+            } else if let Some(issue) = issue_for(&subscription) {
+                preview_text.push_str(&format!("\n\n⚠️ Останній збережений графік. {issue}"));
+            }
+            preview_rows.push(vec![InlineButton::callback(
+                "⬅️ До графіка",
+                format!(
+                    "manage:schedule:{}",
+                    build_manage_target_payload(&subscription.subscription_id, return_page)
+                ),
+            )]);
             let res = ports
                 .telegram
                 .send_inline_keyboard(
@@ -2457,30 +2573,25 @@ pub async fn handle_manage_callback(
                     SendLane::Interactive,
                 )
                 .await?;
-            let notice = if res.success {
-                format!("Розклад на {day_label} надіслано окремим повідомленням.")
-            } else {
-                format!(
-                    "Не вдалося надіслати розклад на {day_label}: {}",
-                    res.error_text.as_deref().unwrap_or("невідома помилка")
+            if !res.success {
+                show_schedule_notice(
+                    state,
+                    ports,
+                    config,
+                    chat_id,
+                    message_id,
+                    &build_manage_target_payload(&subscription.subscription_id, return_page),
+                    "Не вдалося надіслати попередній перегляд. Спробуйте ще раз.",
                 )
-            };
-            render_manage_chat_actions(
-                state,
-                ports,
-                config,
-                chat_id,
-                &subscription,
-                message_id,
-                Some(&notice),
-                return_page,
-            )
-            .await?;
+                .await?;
+            }
+            // The preview is a separate message. Keep the initiating schedule or details intact.
             return Ok(());
         }
         "send_day" => {
             answer_callback_query_safe(ports, config, callback_id, None).await;
-            let Some((selector, day_key, return_page)) = try_parse_manage_send_day_payload(payload)
+            let Some((selector, day_key, return_page, _)) =
+                try_parse_manage_send_day_payload(payload)
             else {
                 let _ = render_legacy_manage_list(
                     state,
@@ -2490,12 +2601,12 @@ pub async fn handle_manage_callback(
                     user_id,
                     0,
                     message_id,
-                    Some("Не вдалося визначити день розкладу."),
+                    Some("Попередній перегляд застарів. Відкрийте актуальний графік ще раз."),
                 )
                 .await?;
                 return Ok(());
             };
-            let sub = find_owned_subscription_by_selector(&state.borrow(), user_id, &selector);
+            let sub = find_owned_subscription_by_selector(&state.borrow(), user_id, selector);
             let Some(subscription) = sub else {
                 let _ = render_legacy_manage_list(
                     state,
@@ -2510,70 +2621,64 @@ pub async fn handle_manage_callback(
                 .await?;
                 return Ok(());
             };
-            if callback_message_id <= 0 {
-                render_manage_chat_actions(
-                    state,
-                    ports,
-                    config,
-                    chat_id,
-                    &subscription,
-                    None,
-                    Some("Не вдалося визначити повідомлення для відправки."),
-                    return_page,
-                )
-                .await?;
-                return Ok(());
-            }
-            if is_chat_with_bot_subscription(&subscription) {
-                render_manage_chat_actions(
-                    state,
-                    ports,
-                    config,
-                    chat_id,
-                    &subscription,
-                    None,
-                    Some("Для цієї адреси цільовий чат — приватний чат з ботом."),
-                    return_page,
-                )
-                .await?;
-                return Ok(());
-            }
-
             let tz = config.time_zone();
-            let day_state = day_key
-                .as_deref()
-                .and_then(|k| subscription.day_messages.get(k))
-                .or_else(|| subscription.day_messages.values().next());
-            let body = if let Some(ds) = day_state {
-                let date_str = format_epoch_dd_mm_yyyy(ds.day_epoch, tz);
-                let summary = if ds.schedule_slots_summary.trim().is_empty() {
-                    "дані графіка недоступні"
-                } else {
-                    ds.schedule_slots_summary.trim()
-                };
-                format!(
-                    "📅 {date_str}\n🏠 {}\n🔌 {}\n{}",
-                    sanitize_for_telegram_html(&subscription.address_label),
-                    sanitize_for_telegram_html(&resolve_subscription_group_text_for_ui(
-                        &subscription,
-                        "невідома"
-                    )),
-                    sanitize_for_telegram_html(summary)
+            let now = Utc::now();
+            let day = subscription.day_messages.get(day_key).filter(|day| {
+                callback_message_id > 0
+                    && chat_id == user_id
+                    && day.day_epoch.to_string() == day_key
+                    && day_send_callback(&subscription, day, return_page, tz, now).is_some_and(
+                        |expected| expected.strip_prefix("manage:send_day:") == Some(payload),
+                    )
+            });
+            let Some(day) = day else {
+                render_manage_chat_actions(
+                    state,
+                    ports,
+                    config,
+                    chat_id,
+                    &subscription,
+                    message_id,
+                    Some(
+                        "Перегляд застарів або надсилання призупинено. Оберіть актуальний графік.",
+                    ),
+                    return_page,
                 )
-            } else {
-                format!(
-                    "🏠 {}\n🔌 {}",
-                    sanitize_for_telegram_html(&subscription.address_label),
-                    sanitize_for_telegram_html(&resolve_subscription_group_text_for_ui(
-                        &subscription,
-                        "невідома"
-                    ))
-                )
+                .await?;
+                return Ok(());
             };
-
+            let current = state.borrow().publication_reader();
+            let can_send = || {
+                current(&subscription.subscription_id).is_some_and(|live| {
+                    live.owner_user_id == user_id
+                        && live.day_messages.get(day_key).is_some_and(|d| {
+                            d.day_epoch.to_string() == day_key
+                                && day_send_callback(&live, d, return_page, tz, Utc::now())
+                                    .is_some_and(|expected| {
+                                        expected.strip_prefix("manage:send_day:") == Some(payload)
+                                    })
+                        })
+                })
+            };
+            if !super::helpers::can_resume_chat(
+                state,
+                ports,
+                config,
+                &subscription.channel_chat_id,
+                user_id,
+            )
+            .await
+            {
+                return render_manage_chat_actions(
+                    state, ports, config, chat_id, &subscription, message_id,
+                    Some("Не вдалося підтвердити права на публікацію. Перевірте свої права адміністратора й дозвіл бота надсилати повідомлення."),
+                    return_page,
+                ).await;
+            }
+            let body = day_send_text(&subscription, day, tz);
             let send_res = ports
                 .telegram
-                .send_text(
+                .send_publication_text(
                     &config.bot.bot_token,
                     SendTextRequest {
                         chat_id: subscription.channel_chat_id.clone(),
@@ -2584,10 +2689,19 @@ pub async fn handle_manage_callback(
                         message_thread_id: subscription.message_thread_id,
                         disable_notification: false,
                     },
+                    &can_send,
                 )
                 .await?;
 
             if !send_res.success {
+                let reason = match send_res.error_text.as_deref() {
+                    Some("publication_superseded") => {
+                        "Графік або налаштування змінилися. Перегляньте актуальний графік."
+                            .to_owned()
+                    }
+                    Some(err) => format!("Не вдалося надіслати графік у чат. {err}"),
+                    None => "Telegram не підтвердив надсилання. Спочатку перевірте чат.".to_owned(),
+                };
                 render_manage_chat_actions(
                     state,
                     ports,
@@ -2595,41 +2709,38 @@ pub async fn handle_manage_callback(
                     chat_id,
                     &subscription,
                     None,
-                    Some(&format!(
-                        "Не вдалося відправити в канал/групу: {}",
-                        send_res.error_text.as_deref().unwrap_or("невідома помилка")
-                    )),
+                    Some(&reason),
                     return_page,
                 )
                 .await?;
                 return Ok(());
             }
 
-            if let (Some(mid), Some(ref dk)) = (send_res.message_id.filter(|&id| id > 0), &day_key)
-            {
+            if let Some(mid) = send_res.message_id.filter(|&id| id > 0 && can_send()) {
                 let mut s = state.borrow_mut();
                 if let Some(live) = s
                     .persistent
                     .subscriptions
                     .get_mut(&subscription.subscription_id)
                 {
-                    if let Some(dm) = live.day_messages.get_mut(dk) {
+                    if let Some(dm) = live.day_messages.get_mut(day_key).filter(|dm| {
+                        dm.message_id == day.message_id && dm.content_hash == day.content_hash
+                    }) {
                         dm.manual_reply_message_id = Some(mid);
-                        dm.updated_at_utc = Utc::now();
                         s.state_dirty = true;
+                        s.publish_snapshot();
                     }
                 }
             }
 
-            render_manage_chat_actions(
+            show_schedule_notice(
                 state,
                 ports,
                 config,
                 chat_id,
-                &subscription,
                 None,
-                Some("Розклад відправлено в канал/групу."),
-                return_page,
+                &build_manage_target_payload(&subscription.subscription_id, return_page),
+                "Графік надіслано в чат.",
             )
             .await?;
             retire_inline_controls(ports, config, chat_id, callback_message_id).await;
@@ -2811,7 +2922,9 @@ pub async fn handle_manage_callback(
                         );
                     }
                     remember_owner_notified_sync_error(live);
-                    live.last_sync_error = None;
+                    if !super::schedule_view::access_issue(live) {
+                        live.last_sync_error = None;
+                    }
                     live.updated_at_utc = Utc::now();
                     s.state_dirty = true;
                     s.publish_snapshot();
@@ -2970,28 +3083,8 @@ pub async fn handle_manage_callback(
             };
             let tz = config.time_zone();
             let now = Utc::now();
-            let sub = {
-                let mut s = state.borrow_mut();
-                let found = find_owned_subscription_by_selector(&s, user_id, &selector);
-                if let Some(ref f) = found {
-                    let mut pruned = false;
-                    let result = if let Some(live) =
-                        s.persistent.subscriptions.get_mut(&f.subscription_id)
-                    {
-                        pruned = prune_daily_change_history(live, tz, now);
-                        Some(live.clone())
-                    } else {
-                        found
-                    };
-                    if pruned {
-                        s.state_dirty = true;
-                    }
-                    result
-                } else {
-                    None
-                }
-            };
-            let Some(subscription) = sub else {
+            let sub = find_owned_subscription_by_selector(&state.borrow(), user_id, &selector);
+            let Some(mut subscription) = sub else {
                 let _ = render_legacy_manage_list(
                     state,
                     ports,
@@ -3006,6 +3099,8 @@ pub async fn handle_manage_callback(
                 return Ok(());
             };
 
+            // History is a view. Filter the owned copy without pruning persisted records.
+            prune_daily_change_history(&mut subscription, tz, now);
             let history_text = build_daily_history_text(&subscription, tz, now);
             let file_name = build_history_txt_file_name(&subscription, tz, now);
             let date_label = now.with_timezone(&tz).format("%d.%m.%Y").to_string();
@@ -3045,15 +3140,14 @@ pub async fn handle_manage_callback(
                 }
             };
 
-            render_manage_chat_actions(
+            show_schedule_notice(
                 state,
                 ports,
                 config,
                 chat_id,
-                &subscription,
                 message_id,
-                Some(&notice),
-                return_page,
+                &build_manage_target_payload(&subscription.subscription_id, return_page),
+                &notice,
             )
             .await?;
             return Ok(());
@@ -3145,7 +3239,7 @@ pub async fn handle_manage_callback(
                     }
                 }
                 if data_api_enabled(ports, config) {
-                    "Надсилання графіків у цей чат припинено. Адреса залишається в розділі «Адреси»; уже надіслані повідомлення збережено."
+                    "Надсилання припинено. Збережені адреси й попередні повідомлення залишилися."
                 } else {
                     "Підключення прибрано. Раніше надіслані повідомлення залишено."
                 }

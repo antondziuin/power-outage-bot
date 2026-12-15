@@ -81,6 +81,21 @@ impl ChromiumDayRendererAdapter {
 
 #[async_trait]
 impl DayRendererPort for ChromiumDayRendererAdapter {
+    async fn render_withdrawal(
+        &self,
+        day: chrono::NaiveDate,
+        options: &TelegramChannelOutageBotOptions,
+        base: &Path,
+    ) -> BotResult<Option<Vec<u8>>> {
+        let opts = DayRenderOptions::from(options);
+        let cancel = CancelOnDrop::new();
+        self.renderer
+            .render_withdrawal(day, &opts, base, cancel.token())
+            .await
+            .map(Some)
+            .map_err(map_render_err)
+    }
+
     async fn warm_up(
         &self,
         options: &TelegramChannelOutageBotOptions,

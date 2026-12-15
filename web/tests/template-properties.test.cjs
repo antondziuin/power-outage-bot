@@ -159,7 +159,7 @@ test('A picked label or block can be moved, duplicated and deleted; generated ce
   assert.equal(actions.length, 3);
   api.select({ kind: 'slot', key: 'slot:schedule-slot:no', label: 'Погодинні слоти', state: 'no', scope: 'all', properties: {} });
   assert.equal(nodes.field('propertyActions').hidden, true);
-  assert.match(nodes.field('propertyNote').textContent, /малює з графіка сам/);
+  assert.match(nodes.field('propertyNote').textContent, /Клітинки заповнює бот.*лише вигляд/);
   assert.equal(nodes.field('propertySlotLegend').textContent, 'Клітинки');
 });
 

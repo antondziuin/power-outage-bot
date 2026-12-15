@@ -1,7 +1,7 @@
 (function (global) {
     'use strict';
     const MAX_IMAGE_TEMPLATE_BYTES = 256 * 1024;
-    const IMAGE_TEMPLATE_CONCEPT_IDS = ['timeline', 'agenda', 'radial', 'mosaic'];
+    const IMAGE_TEMPLATE_CONCEPT_IDS = ['clean', 'timeline', 'agenda', 'radial', 'mosaic'];
     // Mirrors Shared/ScheduleStateIcons.cs: the bot emits the identical, CSS-hidden icon in every slot.
     const CROSSED_BOLT_PATH = 'M18.75 17.87L2.13 1.25L1.25 2.13L5.25 6.14L4.38 9.86C4.35 9.95 4.35 10.05 4.37 10.14C4.4 10.23 4.44 10.32 4.5 10.39C4.56 10.47 4.64 10.53 4.72 10.57C4.81 10.61 4.9 10.63 5 10.63H8.02L6.88 18.03C6.85 18.17 6.88 18.31 6.95 18.43C7.02 18.55 7.12 18.65 7.25 18.7C7.33 18.73 7.41 18.75 7.5 18.75C7.6 18.75 7.69 18.73 7.78 18.69C7.86 18.64 7.94 18.58 7.99 18.51L12.17 13.05L17.87 18.75L18.75 17.87ZM14.08 10.54L16.12 7.88C16.18 7.79 16.23 7.69 16.24 7.58C16.25 7.47 16.23 7.36 16.19 7.26C16.14 7.15 16.06 7.05 15.96 6.98C15.86 6.91 15.75 6.88 15.63 6.87H12.66L13.75 2.01C13.77 1.92 13.77 1.82 13.75 1.73C13.73 1.64 13.68 1.55 13.63 1.48C13.56 1.41 13.49 1.35 13.4 1.31C13.32 1.27 13.22 1.25 13.13 1.25H6.88C6.73 1.25 6.59 1.29 6.48 1.38C6.36 1.47 6.28 1.59 6.25 1.73L6.06 2.54L14.08 10.54Z';
     const BOLT_PATH = 'M11.9 8.5L4.43 1.18L3.75 4.47L3.02 7.87C3 7.95 3 8.04 3.02 8.13C3.04 8.21 3.08 8.29 3.14 8.36C3.2 8.43 3.27 8.48 3.35 8.52C3.43 8.55 3.52 8.57 3.6 8.57H6.36L5.45 15.34C5.44 15.47 5.46 15.59 5.53 15.7C5.59 15.81 5.69 15.9 5.81 15.95C5.88 15.98 5.96 16 6.04 16C6.12 16 6.21 15.98 6.29 15.94C6.37 15.9 6.43 15.84 6.48 15.77L10.2 10.79L11.9 8.5ZM11.9 8.5L13.72 6.06C13.78 5.98 13.81 5.88 13.82 5.78C13.83 5.68 13.81 5.58 13.77 5.49C13.72 5.39 13.65 5.3 13.56 5.24C13.47 5.18 13.36 5.14 13.25 5.14H10.53L11.44 0.7C11.46 0.61 11.46 0.53 11.44 0.44C11.42 0.36 11.38 0.28 11.32 0.21C11.26 0.14 11.19 0.09 11.11 0.05C11.03 0.02 10.95 0 10.86 0H5.14C5.01 0 4.89 0.04 4.78 0.12C4.68 0.2 4.61 0.31 4.58 0.44L4.43 1.18L11.9 8.5Z';
@@ -25,6 +25,12 @@
             return ICON_MARKER_STATES.includes(state) ? wholeIcon('schedule-legend-icon', state) : marker;
         });
     }
+
+    // Keep the example caption and exported templates in sync with the native
+    // preview catalog. Demo outages must not be presented as today's schedule.
+    const sampleDay = Object.freeze({
+        date: '9 листопада 2026', shortDate: '09.11.2026', weekday: 'Понеділок', time: '13:21'
+    });
 
     // Mirrors CustomScheduleHtmlRenderer.BuildWeekdays; the sample date (9 November 2026) is a Monday.
     function replaceWeekdayMarkers(html) {
@@ -284,8 +290,23 @@
         return ' schedule-change-half' + (first ? ' schedule-change-first-' + first : '') + (second ? ' schedule-change-second-' + second : '');
     }
     // Mirrors BuiltInScheduleHtmlRenderer.ChangeLegendHtml.
+    function rangeLabels(slots, diff) {
+        const clock = half => String(Math.floor(half / 2)).padStart(2, '0') + (half % 2 ? ':30' : ':00');
+        const names = diff ? { added: ['delta-time delta-added', '+ '], removed: ['delta-time delta-removed', '− '],
+            changed: ['delta-time delta-changed', '↔ '] } : { no: ['off', ''], maybe: ['maybe', 'Можливо '], unknown: ['unknown', 'Немає даних '] };
+        let html = '';
+        for (let start = 0, end; start < 48; start = end) {
+            const kind = slots[start];
+            end = start + 1;
+            while (end < 48 && slots[end] === kind) end++;
+            if (!Object.hasOwn(names, kind)) continue;
+            const [className, prefix] = names[kind];
+            html += '<span class="' + className + '">' + prefix + clock(start) + '–' + clock(end) + '</span>';
+        }
+        return html;
+    }
     function changeLegend(kinds) {
-        const shown = [['added', 'Нове відключення'], ['removed', 'Скасоване відключення'], ['changed', 'Змінено тип відключення']]
+        const shown = [['added', '+ Нове відключення'], ['removed', '− Скасоване відключення'], ['changed', '↔ Змінено тип відключення']]
             .filter(([kind]) => kinds.has(kind));
         return shown.length ? '<div class="schedule-change-legend"><span class="schedule-change-title">Зміни в графіку:</span>'
             + shown.map(([kind, label]) => '<span class="schedule-change-key"><span class="schedule-change-swatch schedule-change-' + kind
@@ -474,23 +495,58 @@
         return html;
     }
 
+    function groupLabels(groupKeys) {
+        return Array.isArray(groupKeys)
+            ? groupKeys.filter(key => typeof key === 'string' && /^GPV\d{1,4}\.\d{1,4}$/.test(key)).slice(0, 240).map(key => key.slice(3)) : [];
+    }
+
+    // The native catalog contains twelve illustrative groups. Fill the protected
+    // document once, before measuring it, without duplicating SVGs in srcdoc.
+    function setNativeGroups(frame, keys) {
+        const labels = groupLabels(keys);
+        if (!labels.length) return;
+        const body = frame.contentDocument?.querySelector('.day-groups-container #matrix tbody');
+        const sample = body?.rows[0];
+        if (!sample) return;
+        if (!sample.querySelector('th[scope="row"]')) {
+            // The legacy numeric preset has one column per group and one row per hour.
+            const header = body.parentElement?.tHead?.rows[0];
+            const title = header?.querySelector('th[scope="col"]');
+            if (!title || !Array.from(body.rows).every(row => row.cells.length)) return;
+            header.replaceChildren(...labels.map(label => {
+                const cell = title.cloneNode(true);
+                cell.textContent = label;
+                return cell;
+            }));
+            for (const row of body.rows) {
+                const hour = row.cells[0];
+                row.replaceChildren(...labels.map(() => hour.cloneNode(true)));
+            }
+            return;
+        }
+        body.replaceChildren(...labels.map(label => {
+            const row = sample.cloneNode(true);
+            row.querySelector('th[scope="row"]').textContent = 'Група ' + label;
+            return row;
+        }));
+    }
+
     function createRenderer(options = {}) {
         const subscriptionMeta = options.subscriptionMeta || {};
         const imageTemplateDefaultCss = options.defaultCss || '';
-    function buildCustomTemplatePreview(html, fullSchedule = true) {
+    function buildCustomTemplatePreview(html) {
         const layout = layoutOf(html);
         const numeric = layout !== 'standard';
         const singleGroup = subscriptionMeta?.isAllGroupsSubscription === false;
         // The bot draws one row or column per group of the region; a region can have sixty of them.
-        const known = Array.isArray(subscriptionMeta?.groupKeys)
-            ? subscriptionMeta.groupKeys.filter(key => typeof key === 'string' && /^GPV\d{1,4}\.\d{1,4}$/.test(key)).slice(0, 240).map(key => key.slice(3)) : [];
+        const known = groupLabels(subscriptionMeta?.groupKeys);
         const labels = known.length ? known : Array.from({ length: 12 }, (_, index) => (Math.floor(index / 2) + 1) + '.' + (index % 2 + 1));
         const times = Array.from({ length: 24 }, (_, index) => String(index).padStart(2, '0') + ':00');
         const rowCount = numeric ? times.length : labels.length;
         const columnCount = numeric ? labels.length : times.length;
         const states = ['no', 'no', 'no', 'no', 'maybe', 'maybe', 'yes', 'yes', 'yes', 'yes'];
         // The editor can show the cells real days also bring: changes on the half hour.
-        const sampled = options.sampleSplits && !IMAGE_TEMPLATE_CONCEPT_IDS.includes(layout) && layout !== 'splitday'
+        const sampled = options.sampleSplits
             ? { 3: 'nmfirst', 5: 'mfirst', 9: 'second' } : {};
         // The editor's change sample, like the bot's for a published change: the previous version had every outage an hour later.
         const HALF_STATES = {
@@ -498,42 +554,44 @@
             first: ['no', 'yes'], second: ['yes', 'no'], mfirst: ['maybe', 'yes'], msecond: ['yes', 'maybe'],
             nmfirst: ['no', 'maybe'], nmsecond: ['maybe', 'no']
         };
-        const sampleHalves = Array.from({ length: 24 }, (_, hour) => sampled[hour] || states[hour % states.length])
-            .flatMap(state => HALF_STATES[state] || ['unknown', 'unknown']);
+        const sampleHours = times.map((_, hour) => sampled[hour] || states[hour % states.length]);
+        const sampleHalves = sampleHours.flatMap(state => HALF_STATES[state]);
+        const showChangeIntervals = options.showChangeIntervals === true;
         const showChanges = options.sampleChanges && layout !== 'markup';
         const sampleChanges = showChanges ? sampleHalves.map((state, half) => markupChange(state, sampleHalves[(half + 46) % 48])) : null;
-        const slot = (hour, index) => {
-            const state = sampled[index] || states[index % states.length];
+        const slot = (hour, index, title = '', caption = '') => {
+            const state = sampleHours[index];
             const split = !['yes', 'no', 'maybe', 'unknown'].includes(state);
-            return '<div class="schedule-slot schedule-state-' + state + hourChangeClasses(sampleChanges, index) + '">' + stateIcon(state) + '<span class="schedule-time">'
+            return '<div class="schedule-slot schedule-state-' + state + hourChangeClasses(sampleChanges, index)
+                + '"' + (title ? ' title="' + title + '"' : '') + '>' + stateIcon(state) + '<span class="schedule-time">'
                 + (split ? '<span class="schedule-time-half-left">' + hour.slice(0, 3)
-                    + '</span><span class="schedule-time-half-right">00</span>' : hour) + '</span></div>';
+                    + '</span><span class="schedule-time-half-right">00</span>' : hour) + '</span>'
+                + (caption ? '<span class="slot-caption">' + caption + '</span>' : '') + '</div>';
         };
         let matrix;
+        const changesByGroup = [];
         if (layout === 'markup') {
             const parsed = parseMarkup(html);
             if (!parsed) throw new Error('Макет markup потребує блоку <div data-schedule-markup> з розміткою графіка.');
             html = html.slice(0, parsed.start) + html.slice(parsed.end);
-            const halfStates = {
-                yes: ['yes', 'yes'], no: ['no', 'no'], maybe: ['maybe', 'maybe'], unknown: ['unknown', 'unknown'],
-                first: ['no', 'yes'], second: ['yes', 'no'], mfirst: ['maybe', 'yes'], msecond: ['yes', 'maybe'],
-                nmfirst: ['no', 'maybe'], nmsecond: ['maybe', 'no']
-            };
             const keys = singleGroup ? [subscriptionMeta?.groupKey ? subscriptionMeta.groupKey.replace(/^GPV/, '') : '1.1'] : labels;
             // Neighbouring groups get shifted samples, so a card or row design shows different days side by side.
             const groups = keys.map((label, index) => {
                 const halves = Array.from({ length: 24 }, (_, hour) => sampled[hour] || states[(hour + index * 3) % states.length])
-                    .flatMap(state => halfStates[state]);
+                    .flatMap(state => HALF_STATES[state]);
                 // The editor's change sample: the previous version had every outage an hour later.
                 const previous = options.sampleChanges ? halves.map((_, half) => halves[(half + 46) % 48]) : null;
                 return { key: 'GPV' + label, name: 'Група ' + label, halves, previous };
             });
             matrix = expandMarkup(parsed.definition, groups, singleGroup);
+            if (options.sampleChanges) for (const group of groups) {
+                changesByGroup.push([group.key.slice(3), group.halves.map((state, half) => markupChange(state, group.previous[half]))]);
+            }
         } else if (IMAGE_TEMPLATE_CONCEPT_IDS.includes(layout) || layout === 'splitday') {
-            matrix = buildConceptTemplatePreview(layout, singleGroup, labels, states, slot, sampleChanges);
+            matrix = buildConceptTemplatePreview(layout, singleGroup, labels, sampleHours, sampleHalves, slot, sampleChanges, showChangeIntervals);
         } else if (layout === 'intervals') {
             const rows = singleGroup ? [subscriptionMeta?.groupKey ? subscriptionMeta.groupKey.replace(/^GPV/, '') : '1.1'] : labels;
-            matrix = buildIntervalsPreview(rows, hour => sampled[hour] || states[hour % states.length], sampleChanges);
+            matrix = buildIntervalsPreview(rows, sampleHalves, sampleChanges);
         } else if (singleGroup) {
             matrix = '<div class="schedule-grid">' + Array.from({ length: 24 }, (_, index) =>
                 slot(String(index).padStart(2, '0') + ':00', index)).join('') + '</div>';
@@ -552,15 +610,22 @@
             }
             matrix += '</tbody></table>';
         }
-        if (sampleChanges) matrix += changeLegend(new Set(sampleChanges.filter(Boolean)));
+        if (sampleChanges) for (const label of singleGroup ? [''] : labels) changesByGroup.push([label, sampleChanges]);
+        if (changesByGroup.length) {
+            matrix += changeLegend(new Set(changesByGroup.flatMap(([, slots]) => slots.filter(Boolean))));
+            if (showChangeIntervals && layout !== 'clean') for (const [label, slots] of changesByGroup) {
+                const ranges = rangeLabels(slots, true);
+                if (ranges) matrix += '<div class="delta-row">' + (singleGroup ? '' : '<strong>' + encodeLiteral(label) + '</strong>') + ranges + '</div>';
+            }
+        }
         const escape = text => String(text).replace(/[&<>"']/g, character =>
             ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[character]);
         const group = subscriptionMeta?.groupLabel || (subscriptionMeta?.groupKey ? 'Група ' + subscriptionMeta.groupKey.replace(/^GPV/, '') : 'Обрана група');
-        const values = { date: '9 листопада 2026', weekday: 'Понеділок', region: 'Приклад області',
-            group: singleGroup ? escape(group) : fullSchedule ? 'Усі групи' : 'Група 1.1',
+        const values = { date: sampleDay.date, weekday: sampleDay.weekday, region: 'Приклад області',
+            group: singleGroup ? escape(group) : subscriptionMeta.selectedGroupsOnly ? 'Вибрані групи' : 'Усі групи',
             address: singleGroup ? escape(typeof subscriptionMeta?.addressLabel === 'string' ? subscriptionMeta.addressLabel : 'Приклад адреси')
-                : fullSchedule ? 'Обласний графік' : 'Приклад адреси',
-            updatedAt: '09.11.2026 13:21' };
+                : '', // The all-groups renderer always receives an empty address.
+            updatedAt: sampleDay.shortDate + ' ' + sampleDay.time };
         let rendered = replaceWeekdayMarkers(replaceIconMarkers(html.replace(/<!--[\s\S]*?-->/g, '').replace('{{schedule}}', () => matrix)))
             .replace(/\{\{(date|weekday|region|group|address|updatedAt)\}\}/g, (_, key) => values[key]);
         if (imageTemplateDefaultCss) {
@@ -574,12 +639,7 @@
 
     // Mirrors CustomScheduleHtmlRenderer.BuildIntervals: half-hour columns under hour headers, and every run of
     // outage (or possible outage) half-hours is one merged cell with its start and end time on one line.
-    function buildIntervalsPreview(rows, hourState, changes = null) {
-        const halfStates = {
-            yes: ['yes', 'yes'], no: ['no', 'no'], maybe: ['maybe', 'maybe'], unknown: ['unknown', 'unknown'],
-            first: ['no', 'yes'], second: ['yes', 'no'], mfirst: ['maybe', 'yes'], msecond: ['yes', 'maybe'],
-            nmfirst: ['no', 'maybe'], nmsecond: ['maybe', 'no']
-        };
+    function buildIntervalsPreview(rows, halves, changes = null) {
         const halfTime = half => String(Math.floor(half / 2)).padStart(2, '0') + (half % 2 ? ':30' : ':00');
         const shortTime = half => half % 2 ? halfTime(half) : String(half / 2).padStart(2, '0');
         const label = (start, end, room = end - start) => {
@@ -612,7 +672,6 @@
         let html = '<table class="schedule-table schedule-interval-table"><thead><tr>' + STANDARD_CORNER_HEADER
             + Array.from({ length: 24 }, (_, hour) => '<th scope="col" class="schedule-hour" colspan="2">' + String(hour).padStart(2, '0') + '-' + String(hour + 1).padStart(2, '0') + '</th>').join('')
             + '</tr></thead><tbody>';
-        const halves = Array.from({ length: 24 }, (_, hour) => hourState(hour)).flatMap(state => halfStates[state] || ['unknown', 'unknown']);
         for (const row of rows) {
             html += '<tr><th scope="row" class="schedule-group"><span class="schedule-group-prefix">Група </span>' + row + '</th>';
             for (let start = 0; start < 48;) {
@@ -657,13 +716,8 @@
         return policy + rendered;
     }
 
-    function buildConceptTemplatePreview(layout, singleGroup, labels, states, slot, changes) {
+    function buildConceptTemplatePreview(layout, singleGroup, labels, hours, halves, slot, changes, showChangeIntervals) {
         const stateLabels = { yes: 'Є світло', no: 'Немає світла', maybe: 'Можливе відключення', unknown: 'Немає даних' };
-        const halfStates = {
-            yes: ['yes', 'yes'], no: ['no', 'no'], maybe: ['maybe', 'maybe'], unknown: ['unknown', 'unknown'],
-            first: ['no', 'yes'], second: ['yes', 'no'], mfirst: ['maybe', 'yes'], msecond: ['yes', 'maybe'],
-            nmfirst: ['no', 'maybe'], nmsecond: ['maybe', 'no']
-        };
         const time = minute => String(Math.floor(minute / 60)).padStart(2, '0') + ':' + String(minute % 60).padStart(2, '0');
         const duration = minutes => minutes === 0 ? '0 год' : minutes < 60 ? minutes + ' хв'
             : Math.floor(minutes / 60) + ' год' + (minutes % 60 ? ' ' + minutes % 60 + ' хв' : '');
@@ -673,8 +727,6 @@
             ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[character]);
         const changeClass = index => changes?.[index] ? ' schedule-change-' + changes[index] : '';
         const card = label => {
-            const hours = Array.from({ length: 24 }, (_, hour) => states[hour % states.length]);
-            const halves = hours.flatMap(state => halfStates[state]);
             const segment = index => '<span class="schedule-segment schedule-state-' + halves[index] + changeClass(index) + '" title="'
                 + time(index * 30) + '–' + time((index + 1) * 30) + ' · ' + stateLabels[halves[index]]
                 + '"><span class="segment-label">' + time(index * 30) + '</span></span>';
@@ -683,13 +735,14 @@
                 const title = time(hour * 60) + '–' + time(hour * 60 + 30) + ' · ' + stateLabels[first]
                     + '; ' + time(hour * 60 + 30) + '–' + time((hour + 1) * 60) + ' · ' + stateLabels[second];
                 const text = first === second ? stateLabels[first] : 'Зміна о ' + time(hour * 60 + 30);
-                return slot(time(hour * 60), hour).replace('><span class="schedule-time">',
-                    ' title="' + title + '"><span class="schedule-time">').replace('</span></div>',
-                        '</span>' + (caption ? '<span class="slot-caption">' + text + '</span>' : '') + '</div>');
+                return slot(time(hour * 60), hour, title, caption ? text : '');
             };
             let markup = '<section class="schedule-group-card"><h2 class="schedule-group-title">'
-                + safeLabel(singleGroup ? selectedTitle : 'Група ' + label) + '</h2>';
-            if (layout === 'timeline') {
+                + safeLabel(layout === 'clean' ? (singleGroup ? selectedTitle.replace(/^Група /, '') : label) : singleGroup ? selectedTitle : 'Група ' + label) + '</h2>';
+            if (layout === 'clean') {
+                markup += '<div><div class="timeline-track">' + halves.map((_, index) => segment(index)).join('')
+                    + '</div><div class="clean-times">' + ((showChangeIntervals && changes && rangeLabels(changes, true)) || rangeLabels(halves, false) || 'Без відключень') + '</div></div>';
+            } else if (layout === 'timeline') {
                 markup += '<div class="schedule-timeline"><div class="timeline-axis">'
                     + [0, 360, 720, 1080, 1440].map(minute => '<span>' + time(minute) + '</span>').join('')
                     + '</div><div class="timeline-track">' + halves.map((_, index) => segment(index)).join('') + '</div></div>';
@@ -758,10 +811,9 @@
             }
             return markup + '</section>';
         };
-        const selectedHalves = Array.from({ length: 24 }, (_, hour) => halfStates[states[hour % states.length]]).flat();
-        const summary = singleGroup ? '<div class="schedule-summary">' + Object.keys(stateLabels).map(state =>
+        const summary = singleGroup && layout !== 'clean' ? '<div class="schedule-summary">' + Object.keys(stateLabels).map(state =>
             '<div class="summary-item summary-' + state + '"><strong class="summary-value">'
-            + duration(selectedHalves.filter(value => value === state).length * 30)
+            + duration(halves.filter(value => value === state).length * 30)
             + '</strong><span class="summary-label">' + stateLabels[state] + '</span></div>').join('') + '</div>' : '';
         return '<div class="schedule-concept schedule-' + layout + ' schedule-' + (singleGroup ? 'individual' : 'regional') + '">'
             + summary + '<div class="schedule-groups">' + (singleGroup ? card('', 0) : labels.map(card).join('')) + '</div></div>';
@@ -770,16 +822,48 @@
         return { preview: buildCustomTemplatePreview, protect: protectTemplatePreview };
     }
 
-    function fitPreview(frame, { width, height, availableWidth, scale = 'fit', reserveSpace = true }) {
+    // Match the worker's native selectors and CUSTOM_DIMENSIONS_SCRIPT. The iframe
+    // is a layout viewport. Only the measured capture rectangle belongs in the post.
+    function captureBox(frame, crop) {
+        const doc = frame.contentDocument;
+        if (!doc?.body) return null;
+        const target = crop === 'native'
+            ? doc.querySelector('.day-groups-container, .day-container')
+            : doc.querySelector('[data-schedule-container]') || doc.body;
+        if (!target) return null;
+        const { left, top, width, height } = target.getBoundingClientRect();
+        if (![left, top, width, height].every(Number.isFinite) || width <= 0 || height <= 0
+            || left + width > 32768 || top + height > 32768) return null;
+        return { left, top, width, height };
+    }
+
+    function fitPreview(frame, { width, height, availableWidth, scale = 'fit', reserveSpace = true, crop }) {
         if (!Number.isFinite(width) || width <= 0 || !Number.isFinite(height) || height <= 0)
             throw new RangeError('Preview dimensions must be positive finite numbers.');
-        const available = Number.isFinite(availableWidth) && availableWidth > 0 ? availableWidth : width;
-        const requested = scale === 'fit' ? Math.min(1, available / width) : Number(scale);
+        // A fixed-width table can extend beyond the original viewport. Give it
+        // room to paint before scaling, just as captureBeyondViewport does in CDP.
+        let box = null;
+        if (crop && reserveSpace) {
+            frame.style.width = width + 'px';
+            frame.style.height = height + 'px';
+            box = captureBox(frame, crop);
+            if (box && (box.left + box.width > width || box.top + box.height > height)) {
+                width = Math.max(width, Math.ceil(box.left + box.width));
+                height = Math.max(height, Math.ceil(box.top + box.height));
+                frame.style.width = width + 'px';
+                frame.style.height = height + 'px';
+                box = captureBox(frame, crop);
+            }
+        }
+        const capture = box || { width, height, left: 0, top: 0 };
+        const available = Number.isFinite(availableWidth) && availableWidth > 0 ? availableWidth : capture.width;
+        const requested = scale === 'fit' ? Math.min(1, available / capture.width) : Number(scale);
         const factor = Number.isFinite(requested) && requested > 0 ? requested : 1;
-        const size = { scale: factor, width: width * factor, height: height * factor };
+        const size = { scale: factor, width: capture.width * factor, height: capture.height * factor };
         // WebKit applies iframe zoom to its child viewport. Transform keeps the template layout
         // at the same fixed dimensions used to render the published image.
-        Object.assign(frame.style, { display: 'block', position: 'absolute', left: '0', top: '0',
+        Object.assign(frame.style, { display: 'block', position: 'absolute',
+            left: capture.left ? -capture.left * factor + 'px' : '0', top: capture.top ? -capture.top * factor + 'px' : '0',
             width: width + 'px', height: height + 'px', maxWidth: 'none', flexShrink: '0',
             zoom: '1', transformOrigin: '0 0', transform: 'scale(' + factor + ')' });
         if (reserveSpace && frame.parentElement?.style) Object.assign(frame.parentElement.style, {
@@ -804,11 +888,11 @@
 
     function updatePreview(frame, html, sizing) {
         const canvas = frame.parentElement;
-        const sameOrigin = sizing.sameOrigin === true;
+        const sameOrigin = sizing.sameOrigin === true || Boolean(sizing.crop);
         const sandbox = sameOrigin ? 'allow-same-origin' : '';
         const ready = (current, options) => { if (typeof options.onReady === 'function') options.onReady(current); };
-        // Every preview disables scripts. The standalone editor explicitly opts into DOM
-        // inspection; all other previews retain an opaque origin. Swap only painted buffers.
+        // Only inspection and measuring protected srcdoc need DOM access.
+        // Scripts remain disabled by both the sandbox and the preview CSP.
         if (!frame.cloneNode || !canvas?.append || !frame.addEventListener) {
             frame.setAttribute?.('sandbox', sandbox);
             fitPreview(frame, sizing);
@@ -823,7 +907,6 @@
             previewStates.set(frame, state);
         }
         const active = state.active;
-        fitPreview(active, state.html ? { ...state.sizing, availableWidth: sizing.availableWidth, scale: sizing.scale } : sizing);
         if (state.html === html && state.sameOrigin === sameOrigin) {
             cancelPreview(active);
             state.sizing = sizing;
@@ -831,6 +914,7 @@
             ready(active, sizing);
             return active;
         }
+        fitPreview(active, state.html ? { ...state.sizing, availableWidth: sizing.availableWidth, scale: sizing.scale } : sizing);
         if (state.pending?.html === html && state.pending.sameOrigin === sameOrigin) {
             state.pending.sizing = sizing;
             fitPreview(state.pending.frame, { ...sizing, reserveSpace: false });
@@ -844,6 +928,8 @@
         next.removeAttribute('srcdoc');
         next.removeAttribute('hidden');
         next.setAttribute('sandbox', sandbox);
+        if (sizing.crop) next.setAttribute('scrolling', 'no');
+        else next.removeAttribute('scrolling');
         next.setAttribute('referrerpolicy', 'no-referrer');
         next.setAttribute('aria-hidden', 'true');
         next.setAttribute('inert', '');
@@ -875,6 +961,8 @@
             ready(next, pending.sizing);
         };
         pending.loaded = () => {
+            if (pending.sizing.crop === 'native') setNativeGroups(next, pending.sizing.nativeGroupKeys);
+            if (sameOrigin) global.joinScheduleFrames?.(next.contentDocument);
             // Wait for the loaded document to have a paint opportunity before replacing
             // the old image. Check identity again: a later edit may already have won.
             if (global.requestAnimationFrame) global.requestAnimationFrame(() => global.requestAnimationFrame(commit));
@@ -891,6 +979,7 @@
     }
 
     global.ScheduleTemplateCore = Object.freeze({
+        sampleDay,
         normalize: normalizeImageTemplate,
         layoutOf,
         preview: (html, options = {}) => createRenderer(options).preview(html),

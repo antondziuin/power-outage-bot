@@ -621,6 +621,8 @@ pub struct TelegramChannelOutageBotOptions {
     pub open_ai_temperature: f64,
     pub open_ai_max_tokens: i32,
     pub open_ai_assistant_enabled: bool,
+    pub assistant_full_text_log_enabled: bool,
+    pub assistant_full_text_log_retained_file_count_limit: i32,
     pub open_ai_assistant_auto_reply_on_free_text: bool,
     pub open_ai_assistant_max_input_chars: i32,
     pub open_ai_assistant_context_max_subscriptions: i32,
@@ -720,6 +722,8 @@ impl Default for TelegramChannelOutageBotOptions {
             open_ai_temperature: 0.2,
             open_ai_max_tokens: 180,
             open_ai_assistant_enabled: true,
+            assistant_full_text_log_enabled: false,
+            assistant_full_text_log_retained_file_count_limit: 3,
             open_ai_assistant_auto_reply_on_free_text: true,
             open_ai_assistant_max_input_chars: 1000,
             open_ai_assistant_context_max_subscriptions: 6,
@@ -931,6 +935,14 @@ impl TelegramChannelOutageBotOptions {
         section.bind_bool(
             "OpenAiAssistantEnabled",
             &mut opts.open_ai_assistant_enabled,
+        )?;
+        section.bind_bool(
+            "AssistantFullTextLogEnabled",
+            &mut opts.assistant_full_text_log_enabled,
+        )?;
+        section.bind_i32(
+            "AssistantFullTextLogRetainedFileCountLimit",
+            &mut opts.assistant_full_text_log_retained_file_count_limit,
         )?;
         section.bind_bool(
             "OpenAiAssistantAutoReplyOnFreeText",

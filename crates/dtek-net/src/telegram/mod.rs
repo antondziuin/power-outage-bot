@@ -10,7 +10,7 @@ pub use block_registry::{BlockedRecipientObserver, TelegramRecipientBlockRegistr
 pub use client::{
     html_to_plain_text, is_rate_limited, read_result_retry_after, CopyMessageRequest,
     EditInlineKeyboardRequest, EditPhotoRequest, QuietChatPredicate, ReplyKeyboardMessage,
-    SendDocumentRequest, SendPhotoRequest, SendTextOptions, TelegramApiClient,
+    ScheduleMessageEdit, SendDocumentRequest, SendPhotoRequest, SendTextOptions, TelegramApiClient,
     TelegramApiClientConfig, TelegramCanceled, TelegramLaneClient, WebAppButtonMessage,
     DEFAULT_TELEGRAM_API_BASE_URL,
 };

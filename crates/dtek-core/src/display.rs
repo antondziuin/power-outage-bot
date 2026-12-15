@@ -6,13 +6,39 @@ use chrono_tz::Tz;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::models::{ChannelSubscriptionState, PostAppearanceSettings};
+use crate::models::{ChannelSubscriptionState, HourState, PostAppearanceSettings};
 use crate::time::{format_dd_mm_yyyy, local_day_epoch, local_to_utc_lenient, ukrainian_weekday};
 
 /// Subscription label helper (`Shared/SubscriptionDisplayLabel.cs`).
 pub struct SubscriptionDisplayLabel;
 
 impl SubscriptionDisplayLabel {
+    /// Remove only the exact generated group suffix when another field shows it.
+    /// Callers keep the original subscription label for standalone notices and hashes.
+    #[must_use]
+    pub fn without_repeated_group<'a>(
+        address: &'a str,
+        group: &str,
+        is_group_only: bool,
+        appearance: Option<&PostAppearanceSettings>,
+    ) -> &'a str {
+        if !is_group_only
+            || !group.starts_with("Група ")
+            || appearance
+                .and_then(|s| s.custom_address_text.as_deref())
+                .is_some_and(|alias| !alias.trim().is_empty())
+        {
+            return address;
+        }
+        if address == group {
+            return "";
+        }
+        address
+            .strip_suffix(group)
+            .and_then(|prefix| prefix.strip_suffix(", "))
+            .unwrap_or(address)
+    }
+
     /// Strips the legacy trailing `"(без адреси)"` suffix (case-insensitive) if present.
     pub fn without_legacy_address_suffix(label: Option<&str>) -> String {
         const SUFFIX: &str = "(без адреси)";
@@ -100,6 +126,10 @@ impl ScheduleNotificationTimeHelper {
         let mut found_intervals = false;
 
         for section in summary.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+            if matches!(section, PARTIAL_SUMMARY | REFERENCE_SUMMARY) {
+                parts.push(section.to_string());
+                continue;
+            }
             let matches = find_interval_matches(section);
             let Some(first_match) = matches.first() else {
                 continue;
@@ -166,6 +196,69 @@ impl ScheduleNotificationTimeHelper {
         }
     }
 
+    /// End of a verified scheduled outage at this instant, never an estimate of physical restoration.
+    #[must_use]
+    pub fn active_outage_end(
+        summary: &str,
+        day_epoch: i64,
+        now_utc: DateTime<Utc>,
+        tz: Tz,
+    ) -> Option<DateTime<Utc>> {
+        let date = DateTime::<Utc>::from_timestamp(day_epoch, 0)?
+            .with_timezone(&tz)
+            .date_naive();
+        let mut active_end = None;
+        for (start, end) in mandatory_ranges(summary)? {
+            let from = schedule_boundary(date, start, tz)?;
+            let until = schedule_boundary(date, end, tz)?;
+            if from <= now_utc && now_utc < until {
+                active_end = Some(until);
+            }
+        }
+        active_end
+    }
+
+    /// Compare original boundaries before the notification renderer clips active intervals to now.
+    #[must_use]
+    pub fn describe_interval_shift(
+        previous: &str,
+        current: &str,
+        day_epoch: i64,
+        now_utc: DateTime<Utc>,
+        tz: Tz,
+    ) -> Option<String> {
+        let old = mandatory_ranges(previous)?;
+        let new = mandatory_ranges(current)?;
+        let (&[(a, b)], &[(c, d)]) = (old.as_slice(), new.as_slice()) else {
+            return None;
+        };
+        let (label, before, after) = match (a == c, b == d) {
+            (false, true) => ("Початок", a, c),
+            (true, false) => ("Завершення", b, d),
+            _ => return None,
+        };
+        let date = DateTime::<Utc>::from_timestamp(day_epoch, 0)?
+            .with_timezone(&tz)
+            .date_naive();
+        let from = schedule_boundary(date, before, tz)?;
+        let to = schedule_boundary(date, after, tz)?;
+        let delta = (to - from).num_minutes();
+        if from.max(to) <= now_utc || delta != i64::from(after - before) {
+            return None;
+        }
+        let direction = if after < before {
+            "раніше"
+        } else {
+            "пізніше"
+        };
+        let duration = ScheduleCaptionBuilder::format_duration_minutes((after - before).abs());
+        Some(format!(
+            "{label} на {duration} {direction} — о {} замість {}",
+            format_time(after),
+            format_time(before)
+        ))
+    }
+
     /// Returns `true` when the relevant (non-past) portion of the schedule summary changed.
     pub fn has_meaningful_change(
         previous: Option<&str>,
@@ -183,6 +276,36 @@ impl ScheduleNotificationTimeHelper {
         Self::format_relevant_schedule_summary(Some(prev), day_epoch, now_utc, tz)
             != Self::format_relevant_schedule_summary(Some(curr), day_epoch, now_utc, tz)
     }
+}
+
+// Only canonical, fully verified summaries qualify. Never strip trust warnings
+// or infer the type of a bare time range from a legacy notification.
+fn mandatory_ranges(summary: &str) -> Option<Vec<(i32, i32)>> {
+    let ranges = summary.trim().strip_prefix("відключення:")?;
+    let mut result = Vec::new();
+    let mut last_end = 0;
+    for range in ranges.split(',') {
+        let (start, end) = range.trim().split_once('-')?;
+        if !is_hhmm(start.as_bytes()) || !is_hhmm(end.as_bytes()) {
+            return None;
+        }
+        let start = parse_clock_minutes(start)?;
+        let end = parse_clock_minutes(end)?;
+        if start < last_end || start >= end {
+            return None;
+        }
+        result.push((start, end));
+        last_end = end;
+    }
+    Some(result)
+}
+
+fn schedule_boundary(date: NaiveDate, minutes: i32, tz: Tz) -> Option<DateTime<Utc>> {
+    date.and_time(NaiveTime::MIN)
+        .checked_add_signed(Duration::minutes(i64::from(minutes)))?
+        .and_local_timezone(tz)
+        .single()
+        .map(|dt| dt.with_timezone(&Utc))
 }
 
 struct IntervalMatch<'a> {
@@ -372,7 +495,37 @@ pub struct DayCaptionBuildResult {
     pub schedule_slots_summary: String,
     pub has_scheduled_outages: bool,
     pub has_schedule_data: bool,
+    /// Every expected supplier interval is present and has a recognized status.
+    pub has_complete_schedule: bool,
+    /// The group is a fallback and has not been reconfirmed for this address.
+    pub reference_only: bool,
     pub caption_meta_signature: String,
+}
+
+const PARTIAL_SUMMARY: &str = "неповний графік";
+const REFERENCE_SUMMARY: &str = "довідковий графік, чергу не підтверджено";
+
+impl DayCaptionBuildResult {
+    /// Return only interval information for trust-only transition detection.
+    #[must_use]
+    pub fn strip_status(summary: &str) -> &str {
+        let mut value = summary.trim();
+        for prefix in [PARTIAL_SUMMARY, REFERENCE_SUMMARY] {
+            if let Some(rest) = value.strip_prefix(prefix) {
+                value = rest.trim_start_matches(';').trim_start();
+            }
+        }
+        if value == "відключень за графіком не очікується" {
+            ""
+        } else {
+            value
+        }
+    }
+
+    #[must_use]
+    pub fn confirms_no_outages(&self) -> bool {
+        self.has_complete_schedule && !self.reference_only && !self.has_scheduled_outages
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -385,6 +538,9 @@ struct TimeZoneSlot {
 pub struct ScheduleCaptionBuilder;
 
 impl ScheduleCaptionBuilder {
+    /// Backwards compatibility with stored subscriptions predating the explicit snapshot flag.
+    pub const REFERENCE_GROUP_SUFFIX: &'static str = " (довідковий графік)";
+
     /// Builds 48 half-hour cell characters (`'0'`=yes, `'1'`=no, `'2'`=maybe, `'3'`=unknown)
     /// using the schedule JSON's supplier slot boundaries.
     pub fn build_half_hour_cells(root: &Value, group_key: &str, day_epoch: i64) -> String {
@@ -469,7 +625,51 @@ impl ScheduleCaptionBuilder {
         tz: Tz,
         appearance: Option<&PostAppearanceSettings>,
     ) -> DayCaptionBuildResult {
-        let group_label = resolve_group_label(schedule_root, group_key, fallback_group_label);
+        Self::build_for_publication(
+            schedule_root,
+            group_key,
+            day_epoch,
+            publish_day_label,
+            address_label,
+            fallback_group_label,
+            outage_info,
+            tz,
+            appearance,
+            false,
+        )
+    }
+
+    /// The generated group-only label can be shortened in the visible caption.
+    /// Keep the original label in both hashes to avoid editing old posts on upgrade.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "same inputs as build plus group-only context"
+    )]
+    pub fn build_for_publication(
+        schedule_root: &Value,
+        group_key: &str,
+        day_epoch: i64,
+        publish_day_label: Option<&str>,
+        address_label: &str,
+        fallback_group_label: Option<&str>,
+        outage_info: Option<&str>,
+        tz: Tz,
+        appearance: Option<&PostAppearanceSettings>,
+        is_group_only: bool,
+    ) -> DayCaptionBuildResult {
+        let reference_only = schedule_root.get("referenceOnly").and_then(Value::as_bool)
+            == Some(true)
+            || fallback_group_label
+                .is_some_and(|label| label.trim_end().ends_with(Self::REFERENCE_GROUP_SUFFIX));
+        let group_label = resolve_group_label(
+            schedule_root,
+            group_key,
+            fallback_group_label.map(|label| {
+                label
+                    .trim_end()
+                    .trim_end_matches(Self::REFERENCE_GROUP_SUFFIX)
+            }),
+        );
         let day_schedule = try_get_day_schedule(schedule_root, day_epoch, group_key);
         let has_day_schedule = day_schedule.is_some();
         let time_zone_slots = resolve_time_zone_slots(schedule_root);
@@ -544,11 +744,16 @@ impl ScheduleCaptionBuilder {
             }
         }
 
-        let trimmed_outage_info = outage_info.map(str::trim).unwrap_or("");
+        let trimmed_outage_info = outage_info
+            .filter(|_| !reference_only)
+            .map(str::trim)
+            .unwrap_or("");
         let trimmed_fact_update = fact_update.as_deref().map(str::trim).unwrap_or("");
         let merged_mandatory = merge_chunks(&mandatory_chunks);
         let merged_probable = merge_chunks(&probable_chunks);
         let has_schedule_data = has_day_schedule && has_any_slot_data;
+        let has_complete_schedule = day_schedule
+            .is_some_and(|day| has_complete_coverage(schedule_root, day, &time_zone_slots));
 
         let default_appearance = PostAppearanceSettings::default();
         let s = appearance.unwrap_or(&default_appearance);
@@ -592,6 +797,21 @@ impl ScheduleCaptionBuilder {
         let mut details_section = Vec::new();
         let mut footer_section = Vec::new();
 
+        // Always precede customizable fields so hiding a label or reaching Telegram's
+        // length limit cannot drop the qualification.
+        if reference_only {
+            header_section.push(
+                "⚠️ Довідковий графік. Оператор не підтвердив чергу для цієї адреси.".to_string(),
+            );
+        }
+        if has_schedule_data && !has_complete_schedule {
+            header_section.push("⚠️ Графік неповний. Частина годин невідома.".to_string());
+        }
+        let warning = header_section.join("\n");
+        if !warning.is_empty() {
+            let _ = write!(content_sig, "|{warning}");
+        }
+
         if let Some(h) = s
             .header_text
             .as_deref()
@@ -604,7 +824,15 @@ impl ScheduleCaptionBuilder {
             meta_section.push(date_line);
         }
         if s.show_address_line {
-            meta_section.push(format!("{address_emoji} {effective_address_label}"));
+            let address = SubscriptionDisplayLabel::without_repeated_group(
+                effective_address_label,
+                normalized_group_label,
+                is_group_only && s.show_group_line,
+                appearance,
+            );
+            if !address.is_empty() {
+                meta_section.push(format!("{address_emoji} {address}"));
+            }
         }
         if s.show_group_line {
             meta_section.push(format!("{group_emoji} {normalized_group_label}"));
@@ -612,14 +840,27 @@ impl ScheduleCaptionBuilder {
 
         let has_scheduled_outages =
             has_schedule_data && (!merged_mandatory.is_empty() || !merged_probable.is_empty());
-        let schedule_slots_summary =
-            build_schedule_slots_summary(has_schedule_data, &merged_mandatory, &merged_probable);
+        let mut summary = Vec::new();
+        if has_schedule_data && !has_complete_schedule {
+            summary.push(PARTIAL_SUMMARY.to_string());
+        }
+        if reference_only {
+            summary.push(REFERENCE_SUMMARY.to_string());
+        }
+        if summary.is_empty() || has_scheduled_outages || !has_schedule_data {
+            summary.push(build_schedule_slots_summary(
+                has_schedule_data,
+                &merged_mandatory,
+                &merged_probable,
+            ));
+        }
+        let schedule_slots_summary = summary.join("; ");
 
         if !has_schedule_data {
             schedule_section.push(format!(
                 "{no_data_emoji} Дані графіка для цієї доби недоступні"
             ));
-        } else if !has_scheduled_outages {
+        } else if !has_scheduled_outages && has_complete_schedule && !reference_only {
             schedule_section.push(format!(
                 "{no_outage_emoji} Відключень за графіком не очікується"
             ));
@@ -727,7 +968,14 @@ impl ScheduleCaptionBuilder {
             },
             appearance_hash,
         ];
-        let caption_meta_signature = sha256_lower_hex(&caption_meta_parts.join("\u{001f}"));
+        let mut caption_meta = caption_meta_parts.join("\u{001f}");
+        if !has_schedule_data {
+            caption_meta.push_str("\u{001f}missing");
+        }
+        if !warning.is_empty() {
+            let _ = write!(caption_meta, "\u{001f}{warning}");
+        }
+        let caption_meta_signature = sha256_lower_hex(&caption_meta);
 
         DayCaptionBuildResult {
             caption,
@@ -739,6 +987,8 @@ impl ScheduleCaptionBuilder {
             schedule_slots_summary,
             has_scheduled_outages,
             has_schedule_data,
+            has_complete_schedule,
+            reference_only,
             caption_meta_signature,
         }
     }
@@ -754,6 +1004,7 @@ impl ScheduleCaptionBuilder {
     ) -> DayCaptionBuildResult {
         let has_outages = Self::any_group_has_outages_for_day(schedule_root, day_epoch);
         let has_day_data = has_any_day_data(schedule_root, day_epoch);
+        let has_complete_schedule = has_day_data && all_groups_complete(schedule_root, day_epoch);
         let fact_update = schedule_root
             .get("fact")
             .and_then(|f| try_read_string(f, "update"));
@@ -802,6 +1053,10 @@ impl ScheduleCaptionBuilder {
         let mut details_section = Vec::new();
         let mut footer_section = Vec::new();
 
+        if has_day_data && !has_complete_schedule {
+            header_section
+                .push("⚠️ Не вдалося прочитати всі години в опублікованому графіку.".to_string());
+        }
         if let Some(h) = s
             .header_text
             .as_deref()
@@ -821,9 +1076,9 @@ impl ScheduleCaptionBuilder {
             schedule_section.push(format!(
                 "{no_data_emoji} Дані графіка для цієї доби недоступні"
             ));
-        } else if !has_outages {
+        } else if !has_outages && has_complete_schedule {
             schedule_section.push(format!(
-                "{no_outage_emoji} Відключень за графіком не очікується"
+                "{no_outage_emoji} В опублікованих групах відключень не очікується"
             ));
         }
         if s.show_update_time_line && !trimmed_fact_update.is_empty() {
@@ -851,19 +1106,27 @@ impl ScheduleCaptionBuilder {
             s.blank_line_between_sections,
         );
 
-        let content_sig_prefix = format!(
+        let mut content_sig_prefix = format!(
             "allgroups|{day_epoch}|hasDayData:{}|hasOutages:{}",
             if has_day_data { '1' } else { '0' },
             if has_outages { '1' } else { '0' }
         );
+        if has_day_data && !has_complete_schedule {
+            content_sig_prefix.push_str("|partial");
+        }
         let schedule_signature =
             Self::build_all_groups_schedule_signature(schedule_root, day_epoch);
         let appearance_hash = Self::build_appearance_hash(s);
         let signature = sha256_lower_hex(&format!(
             "{content_sig_prefix}|{region_label}|{trimmed_fact_update}|{appearance_hash}"
         ));
+        let caption_meta_signature = sha256_lower_hex(&format!(
+            "{content_sig_prefix}|{region_label}|{appearance_hash}"
+        ));
         let schedule_slots_summary = if has_day_data {
-            if has_outages {
+            if !has_complete_schedule {
+                "неповний графік"
+            } else if has_outages {
                 "є відключення"
             } else {
                 "відключень за графіком не очікується"
@@ -875,7 +1138,12 @@ impl ScheduleCaptionBuilder {
 
         DayCaptionBuildResult {
             caption: Self::escape_telegram_caption(&raw_caption),
-            group_label: "Всі групи".to_string(),
+            group_label: if s.selected_group_keys.is_empty() {
+                "Всі групи"
+            } else {
+                "Вибрані групи"
+            }
+            .to_string(),
             content_signature: signature.clone(),
             legacy_content_signature: signature,
             schedule_signature: schedule_signature.clone(),
@@ -883,8 +1151,70 @@ impl ScheduleCaptionBuilder {
             schedule_slots_summary,
             has_scheduled_outages: has_outages,
             has_schedule_data: has_day_data,
-            caption_meta_signature: String::new(),
+            has_complete_schedule,
+            reference_only: false,
+            caption_meta_signature,
         }
+    }
+
+    /// Add actual group intervals when the image is unavailable. The incoming header
+    /// is already escaped Telegram HTML. Keep each row whole, including its entities.
+    pub fn all_groups_text_fallback(
+        schedule_root: &Value,
+        day_epoch: i64,
+        caption: &str,
+    ) -> String {
+        const LIMIT: usize = 4096;
+        const MORE: &str = "\n⚠️ Показано лише частину груп.";
+        let mut text = if caption.encode_utf16().count() + MORE.encode_utf16().count() <= LIMIT {
+            caption.trim().to_string()
+        } else {
+            "Графік за групами".to_string()
+        };
+        let Some(day) = schedule_root
+            .get("fact")
+            .and_then(|fact| fact.get("data"))
+            .and_then(|data| data.get(day_epoch.to_string()))
+            .and_then(Value::as_object)
+        else {
+            return text;
+        };
+        let mut groups = day.keys().collect::<Vec<_>>();
+        groups.sort_unstable_by(|a, b| crate::comparers::compare_outage_groups(a, b));
+        for key in groups {
+            let built = Self::build(
+                schedule_root,
+                key,
+                day_epoch,
+                None,
+                "",
+                None,
+                None,
+                crate::time::KYIV_TZ,
+                None,
+            );
+            let label = if built.group_label.chars().count() > 100 {
+                key.chars().take(100).collect()
+            } else {
+                built.group_label
+            };
+            let row = format!("{label} — {}", built.schedule_slots_summary);
+            let row = Self::escape_telegram_caption(&row);
+            if text.encode_utf16().count()
+                + row.encode_utf16().count()
+                + MORE.encode_utf16().count()
+                + 1
+                > LIMIT
+            {
+                text.push_str(MORE);
+                break;
+            }
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(&row);
+        }
+        text
     }
 
     /// Truncates `caption` to Telegram's 1024 UTF-16 code-unit limit without splitting surrogate
@@ -963,6 +1293,9 @@ impl ScheduleCaptionBuilder {
         };
 
         let slots = resolve_time_zone_slots(schedule_root);
+        if !all_groups_complete(schedule_root, day_epoch) {
+            sb.push_str("partial|");
+        }
         let mut groups: Vec<(&String, &Value)> = day_node.iter().collect();
         groups.sort_by_key(|(a, _)| *a);
 
@@ -1077,14 +1410,18 @@ impl ScheduleCaptionBuilder {
             now_local.minute()
         );
 
+        let mut group_slots: BTreeMap<_, _> =
+            (1..=24).map(|hour| (hour.to_string(), "yes")).collect();
         if subscription.is_all_groups_subscription {
+            group_slots.insert("9".into(), "no");
+            group_slots.insert("10".into(), "no");
             let doc = serde_json::json!({
                 "fact": {
                     "today": day_epoch,
                     "update": updated_str,
                     "data": {
                         day_epoch.to_string(): {
-                            "GPV1.1": { "9": "no", "10": "no" }
+                            "GPV1.1": group_slots
                         }
                     }
                 }
@@ -1105,7 +1442,6 @@ impl ScheduleCaptionBuilder {
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or("GPV1.1");
-        let mut group_slots = BTreeMap::new();
         for (k, v) in [
             ("9", "no"),
             ("10", "no"),
@@ -1118,7 +1454,7 @@ impl ScheduleCaptionBuilder {
             ("21", "no"),
             ("22", "no"),
         ] {
-            group_slots.insert(k, v);
+            group_slots.insert(k.into(), v);
         }
         let doc = serde_json::json!({
             "fact": {
@@ -1136,8 +1472,8 @@ impl ScheduleCaptionBuilder {
         } else {
             &subscription.address_label
         };
-        let fallback_group = subscription.group_label.as_deref().unwrap_or("Група 1.1");
-        Self::build(
+        let fallback_group = subscription.group_label.as_deref().unwrap_or(group_key);
+        Self::build_for_publication(
             &doc,
             group_key,
             day_epoch,
@@ -1147,9 +1483,62 @@ impl ScheduleCaptionBuilder {
             Some("Планові роботи до 14:00"),
             tz,
             subscription.post_appearance_settings.as_ref(),
+            subscription.is_group_only(),
         )
         .caption
     }
+}
+
+/// Supplier windows describe the local clock face, including on DST transitions.
+/// Check the entire day and each boundary, not just the number of map entries.
+fn has_complete_coverage(root: &Value, day: &Value, slots: &[TimeZoneSlot]) -> bool {
+    let Some(hours) = day.as_object() else {
+        return false;
+    };
+    if hours.len() != slots.len()
+        || root
+            .get("preset")
+            .and_then(|p| p.get("time_zone"))
+            .is_some_and(|zones| zones.as_object().is_none_or(|map| map.len() != slots.len()))
+    {
+        return false;
+    }
+    let mut cursor = 0;
+    for slot in slots {
+        if slot.start_minutes != cursor {
+            return false;
+        }
+        let Some(token) = hours.get(&slot.slot_key).and_then(Value::as_str) else {
+            return false;
+        };
+        let minutes = slot.end_minutes - slot.start_minutes;
+        match HourState::from_token(token) {
+            HourState::Unknown => return false,
+            HourState::Yes | HourState::No | HourState::Maybe if minutes == 30 => {}
+            _ if minutes == 60 => {}
+            _ => return false,
+        }
+        cursor = slot.end_minutes;
+    }
+    cursor == 24 * 60
+}
+
+fn all_groups_complete(root: &Value, day_epoch: i64) -> bool {
+    let Some(groups) = root
+        .get("fact")
+        .and_then(|f| f.get("data"))
+        .and_then(|data| data.get(day_epoch.to_string()))
+        .and_then(Value::as_object)
+    else {
+        return false;
+    };
+    // The preset is a label dictionary, not the roster for a given date. It can
+    // contain retired queues as well as groups published for another day.
+    let slots = resolve_time_zone_slots(root);
+    !groups.is_empty()
+        && groups
+            .values()
+            .all(|day| has_complete_coverage(root, day, &slots))
 }
 
 fn has_any_day_data(schedule_root: &Value, day_epoch: i64) -> bool {
@@ -1190,86 +1579,50 @@ fn resolve_time_zone_slots(root: &Value) -> Vec<TimeZoneSlot> {
             .collect();
     };
 
-    let mut ordered: Vec<(String, i32, String)> = tz_node
+    // Never extend an interval up to the next start: doing so fills missing
+    // hours with the previous state, including an unwarranted "yes".
+    let mut slots = tz_node
         .iter()
-        .map(|(k, v)| {
-            let idx = k.parse::<i32>().unwrap_or(0);
-            (k.clone(), idx, read_time_label(v))
+        .filter_map(|(key, node)| {
+            let arr = node.as_array()?;
+            let label = arr.first()?.as_str().unwrap_or_default();
+            let range = label.split_once('-');
+            let start = match arr.get(1) {
+                Some(value) => parse_clock_minutes(value.as_str()?)?,
+                None => parse_clock_minutes(range.map_or(label, |(from, _)| from))?,
+            };
+            let mut end = match arr.get(2) {
+                Some(value) => parse_clock_minutes(value.as_str()?)?,
+                None => match range {
+                    Some((_, to)) => parse_clock_minutes(to)?,
+                    None => start + if tz_node.len() == 48 { 30 } else { 60 },
+                },
+            };
+            if end == 0 && start > 0 {
+                end = 24 * 60;
+            }
+            (start < end && end <= 24 * 60).then(|| TimeZoneSlot {
+                slot_key: key.clone(),
+                start_minutes: start,
+                end_minutes: end,
+            })
         })
-        .collect();
-    ordered.sort_by_key(|(_, idx, _)| *idx);
-
-    let mut slots = Vec::with_capacity(ordered.len());
-    for i in 0..ordered.len() {
-        let start = parse_start_minutes(&ordered[i].2).unwrap_or((i as i32) * 60);
-        let mut end = if i + 1 < ordered.len() {
-            parse_start_minutes(&ordered[i + 1].2).unwrap_or(((i + 1) as i32) * 60)
-        } else {
-            24 * 60
-        };
-        if end <= start {
-            end = start + 60;
-        }
-        slots.push(TimeZoneSlot {
-            slot_key: ordered[i].0.clone(),
-            start_minutes: start,
-            end_minutes: end.min(24 * 60),
-        });
-    }
+        .collect::<Vec<_>>();
+    slots.sort_by_key(|slot| slot.start_minutes);
     slots
 }
 
-fn read_time_label(node: &Value) -> String {
-    let Some(arr) = node.as_array() else {
-        return String::new();
-    };
-    if let Some(s) = arr.get(1).and_then(Value::as_str) {
-        return s.to_string();
-    }
-    if let Some(s) = arr.first().and_then(Value::as_str) {
-        return s.to_string();
-    }
-    String::new()
-}
-
-fn parse_start_minutes(value: &str) -> Option<i32> {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
+fn parse_clock_minutes(value: &str) -> Option<i32> {
+    let value = value.trim();
+    let (h, m) = value.split_once(':').unwrap_or((value, "00"));
+    if !(1..=2).contains(&h.len())
+        || m.len() != 2
+        || !h.bytes().chain(m.bytes()).all(|b| b.is_ascii_digit())
+    {
         return None;
     }
-
-    // HH:MM
-    if let Some((h_str, m_str)) = trimmed.split_once(':') {
-        if (1..=2).contains(&h_str.len())
-            && m_str.len() == 2
-            && h_str.bytes().all(|b| b.is_ascii_digit())
-            && m_str.bytes().all(|b| b.is_ascii_digit())
-        {
-            let h = h_str.parse::<i32>().ok()?.clamp(0, 24);
-            let m = m_str.parse::<i32>().ok()?.clamp(0, 59);
-            return Some(h * 60 + m);
-        }
-    }
-
-    // H - H
-    if let Some((s_str, e_str)) = trimmed.split_once('-') {
-        let st = s_str.trim();
-        let et = e_str.trim();
-        if (1..=2).contains(&st.len())
-            && (1..=2).contains(&et.len())
-            && st.bytes().all(|b| b.is_ascii_digit())
-            && et.bytes().all(|b| b.is_ascii_digit())
-        {
-            let h = st.parse::<i32>().ok()?.clamp(0, 24);
-            return Some(h * 60);
-        }
-    }
-
-    if let Ok(plain_hour) = trimmed.parse::<i32>() {
-        return Some(plain_hour.clamp(0, 24) * 60);
-    }
-
-    None
+    let (h, m) = (h.parse::<i32>().ok()?, m.parse::<i32>().ok()?);
+    ((h < 24 && m < 60) || (h == 24 && m == 0)).then_some(h * 60 + m)
 }
 
 fn merge_chunks(chunks: &[(i32, i32)]) -> Vec<(i32, i32)> {

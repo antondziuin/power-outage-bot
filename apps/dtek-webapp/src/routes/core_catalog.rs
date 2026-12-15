@@ -288,13 +288,44 @@ pub async fn address_group(State(state): State<Arc<WebAppState>>, req: Request) 
         )
         .await
     {
-        Ok(res) => json_ok(&json!({
-            "resolved": res.resolved,
-            "groupKey": res.group_key,
-            "groupLabel": res.group_label,
-            "lines": res.lines,
-            "error": res.error,
-        })),
+        Ok(res) => {
+            let comparison = if res.lines.len() > 1 {
+                let groups: Vec<_> = res
+                    .lines
+                    .iter()
+                    .map(|line| line.group_key.clone())
+                    .collect();
+                let tz = crate::schedule_analysis::resolve_response_timezone(Some(
+                    &state.config.time_zone_id,
+                ));
+                let now = state.clock.now_utc();
+                let slots = dtek_storage::bot_state::line_comparison_slots(
+                    &state.config.state_database_path(),
+                    &region_id,
+                    &groups,
+                    now,
+                    tz,
+                )
+                .await
+                .unwrap_or_default();
+                Some(
+                    json!({ "day": now.with_timezone(&tz).format("%d.%m").to_string(), "slots": slots }),
+                )
+            } else {
+                None
+            };
+            let mut response = json!({
+                "resolved": res.resolved,
+                "groupKey": res.group_key,
+                "groupLabel": res.group_label,
+                "lines": res.lines,
+                "error": res.error,
+            });
+            if let Some(data) = comparison {
+                response["comparison"] = data;
+            }
+            json_ok(&response)
+        }
         Err(err) => map_catalog_error(err, "Failed to resolve address group."),
     }
 }

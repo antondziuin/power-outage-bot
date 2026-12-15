@@ -61,7 +61,7 @@
 
             const titleEl = document.getElementById('dayGroupsTitle');
             if (titleEl && longDate) {
-              titleEl.textContent = `Всі групи на ${longDate}`;
+              titleEl.textContent = `${data.selectedGroupsOnly ? "Вибрані групи" : "Всі групи"} на ${longDate}`;
             }
             const weekdayEl = document.getElementById('dayGroupsWeekday');
             if (weekdayEl && weekday) {

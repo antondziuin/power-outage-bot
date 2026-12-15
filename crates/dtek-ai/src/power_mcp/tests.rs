@@ -681,7 +681,7 @@ async fn ambiguous_search_emits_address_choices_and_group_comparison_emits_no_si
                     "matches": [
                         {
                             "match_kind": "suggestion",
-                            "source_id": "dtek-krem",
+                            "source_id": "dtek-kyiv-oblast",
                             "source_label": "Київська область",
                             "settlement": "м. Бровари",
                             "street": "вул. Київська",
@@ -690,7 +690,7 @@ async fn ambiguous_search_emits_address_choices_and_group_comparison_emits_no_si
                         },
                         {
                             "match_kind": "suggestion",
-                            "source_id": "dtek-krem",
+                            "source_id": "dtek-kyiv-oblast",
                             "source_label": "Київська область",
                             "settlement": "м. Бровари",
                             "street": "вул. Київська",
@@ -707,7 +707,12 @@ async fn ambiguous_search_emits_address_choices_and_group_comparison_emits_no_si
                 } else {
                     format!("GPV{g}")
                 };
-                sample_group_schedule_result("dtek-krem", &canonical, "2026-04-20", &[10, 11])
+                sample_group_schedule_result(
+                    "dtek-kyiv-oblast",
+                    &canonical,
+                    "2026-04-20",
+                    &[10, 11],
+                )
             }
             _ => json!({ "structuredContent": {} }),
         }),
@@ -725,20 +730,14 @@ async fn ambiguous_search_emits_address_choices_and_group_comparison_emits_no_si
 
     let oa = MockOpenAiResponder::new(Arc::new(|_req, seq| match seq {
         0 => openai_tool_call(
-            "c_sug",
-            "search_addresses",
-            json!({ "query": "Бровари Київська 10" }),
-        ),
-        1 => openai_text("Оберіть потрібний будинок."),
-        2 => openai_tool_call(
             "c_g1",
             "get_schedule",
-            json!({ "source_id": "dtek-krem", "group": "4.1" }),
+            json!({ "source_id": "dtek-kyiv-oblast", "group": "4.1" }),
         ),
-        3 => openai_tool_call(
+        1 => openai_tool_call(
             "c_g2",
             "get_schedule",
-            json!({ "source_id": "dtek-krem", "group": "5.2" }),
+            json!({ "source_id": "dtek-kyiv-oblast", "group": "5.2" }),
         ),
         _ => openai_text("Порівняння черг 4.1 та 5.2 на сьогодні."),
     }));
@@ -770,6 +769,7 @@ async fn ambiguous_search_emits_address_choices_and_group_comparison_emits_no_si
     assert_eq!(choices.options.len(), 2);
     assert_eq!(choices.options[0].address.as_ref().unwrap().building, "10");
     assert_eq!(choices.options[1].address.as_ref().unwrap().building, "10А");
+    assert!(openai_server.received_requests().await.unwrap().is_empty());
 
     // 2. Comparing two groups (4.1 vs 5.2) NEVER emits a single group action button!
     let r_cmp = client
@@ -847,7 +847,7 @@ async fn current_power_status_wiremock_overrides_hallucinated_model_text() {
         all_mcp_tools_with_unknown(),
         Arc::new(|name, _args, _| match name {
             "get_schedule" => {
-                sample_group_schedule_result("dtek-krem", "GPV4.1", "2026-04-20", &[11, 12])
+                sample_group_schedule_result("dtek-kyiv-oblast", "GPV4.1", "2026-04-20", &[11, 12])
             }
             _ => json!({ "structuredContent": {} }),
         }),
@@ -867,7 +867,7 @@ async fn current_power_status_wiremock_overrides_hallucinated_model_text() {
         0 => openai_tool_call(
             "c_now",
             "get_schedule",
-            json!({ "source_id": "dtek-krem", "group": "4.1" }),
+            json!({ "source_id": "dtek-kyiv-oblast", "group": "4.1" }),
         ),
         _ => openai_text("Зараз світло точно є!"),
     }));
@@ -1000,7 +1000,7 @@ async fn prose_only_group_or_address_never_emits_action_buttons() {
 
     // Model mentions a group and address purely in prose without calling MCP tools.
     let oa = MockOpenAiResponder::new(Arc::new(|_, _| {
-        openai_text("Ймовірно, для м. Київ, вул. Хрещатик, 1 це Черга 5.2 (dtek-kem).")
+        openai_text("Ймовірно, для м. Київ, вул. Хрещатик, 1 це Черга 5.2 (dtek-kem). Світло точно буде о 12:00.")
     }));
     Mock::given(method("POST"))
         .and(path("/v1/chat/completions"))
@@ -1024,6 +1024,7 @@ async fn prose_only_group_or_address_never_emits_action_buttons() {
     assert!(reply.address.is_none());
     assert!(reply.group.is_none());
     assert!(reply.choices.is_none());
+    assert_eq!(reply.text, AssistantReplyEvidence::UNKNOWN_POWER_STATUS);
 }
 
 #[tokio::test]
@@ -1358,7 +1359,7 @@ async fn scoped_stats_retries_once_and_uncached_street_triggers_warmer() {
                 } else {
                     json!({
                         "structuredContent": {
-                            "source_id": "dtek-krem",
+                            "source_id": "dtek-kyiv-oblast",
                             "source_label": "Київська область",
                             "complete": true,
                             "exact": true,
@@ -1376,7 +1377,7 @@ async fn scoped_stats_retries_once_and_uncached_street_triggers_warmer() {
                             "catalog_streets": [{
                                 "match_kind": "exact_street",
                                 "houses_cached": false,
-                                "source_id": "dtek-krem",
+                                "source_id": "dtek-kyiv-oblast",
                                 "settlement": "м. Бровари",
                                 "street": "вул. Нова"
                             }]
@@ -1389,7 +1390,7 @@ async fn scoped_stats_retries_once_and_uncached_street_triggers_warmer() {
                             "has_more": false,
                             "matches": [{
                                 "match_kind": "exact_normalized",
-                                "source_id": "dtek-krem",
+                                "source_id": "dtek-kyiv-oblast",
                                 "settlement": "м. Бровари",
                                 "street": "вул. Нова",
                                 "building": "5"
@@ -1399,7 +1400,7 @@ async fn scoped_stats_retries_once_and_uncached_street_triggers_warmer() {
                 }
             }
             "address_preview" => sample_address_preview_result(
-                "dtek-krem",
+                "dtek-kyiv-oblast",
                 "м. Бровари",
                 "вул. Нова",
                 "5",
@@ -1430,7 +1431,7 @@ async fn scoped_stats_retries_once_and_uncached_street_triggers_warmer() {
             street: &'a str,
             _cancel: CancellationToken,
         ) -> BoxFuture<'a, Result<bool, AssistantError>> {
-            assert_eq!(source_id, "dtek-krem");
+            assert_eq!(source_id, "dtek-kyiv-oblast");
             assert_eq!(settlement, "м. Бровари");
             assert_eq!(street, "вул. Нова");
             self.0.fetch_add(1, Ordering::SeqCst);
@@ -1442,13 +1443,13 @@ async fn scoped_stats_retries_once_and_uncached_street_triggers_warmer() {
         0 => openai_tool_call(
             "c_stats",
             "source_building_stats",
-            json!({ "source_id": "dtek-krem" }),
+            json!({ "source_id": "dtek-kyiv-oblast" }),
         ),
         1 => openai_text("У Київській області 1234 будинків."),
         2 => openai_tool_call(
             "c_search",
             "search_addresses",
-            json!({ "source_id": "dtek-krem", "settlement": "м. Бровари", "street": "вул. Нова", "building": "5" }),
+            json!({ "source_id": "dtek-kyiv-oblast", "settlement": "м. Бровари", "street": "вул. Нова", "building": "5" }),
         ),
         _ => openai_text("Знайшов адресу м. Бровари, вул. Нова, 5."),
     }));
@@ -1499,7 +1500,7 @@ async fn scoped_stats_retries_once_and_uncached_street_triggers_warmer() {
     assert_eq!(
         r_addr.address,
         Some(AssistantAddressCandidate {
-            source_id: "dtek-krem".to_owned(),
+            source_id: "dtek-kyiv-oblast".to_owned(),
             settlement: "м. Бровари".to_owned(),
             street: "вул. Нова".to_owned(),
             building: "5".to_owned(),
@@ -1679,6 +1680,137 @@ fn question(text: &str) -> AssistantReplyRequest {
 }
 
 #[tokio::test]
+async fn personal_power_questions_verify_saved_houses_and_preserve_the_choice() {
+    let (openai, power) = clarification_servers(Arc::new(|name, args, _| {
+        assert_eq!(name, "address_preview");
+        let building = args["building"].as_str().unwrap();
+        let mut reply = sample_address_preview_result(
+            "dtek-kyiv",
+            "",
+            "вул. Миру",
+            building,
+            "GPV1.1",
+            "2026-12-12",
+            &[13, 14, 19],
+        );
+        let data = &mut reply["structuredContent"];
+        data["address_label"] = json!(format!("вул. Миру, {building}"));
+        data["state"]["address"] = args.clone();
+        data["state"]["outage"] = json!({"reported":false});
+        data["state"]["lines"][0]["schedule"]["days"][0]["hours"]["19"] = json!("second");
+        reply
+    }))
+    .await;
+    let opts = test_options(&openai, &power);
+    let house = |num: &str| AssistantAddressCandidate {
+        source_id: "dtek-kyiv".into(),
+        settlement: String::new(),
+        street: "вул. Миру".into(),
+        building: num.into(),
+    };
+    let client = clarification_client();
+    let ask = |q| question(q).with_address_hints(vec![house("7")]);
+    for (q, expected) in [
+        ("Коли у мене відключать світло?", "18:30–19:00"),
+        ("А коли дадуть світло?", "до 14:00"),
+        ("Коли закінчиться відключення?", "до 14:00"),
+        ("До котрої не буде світла?", "до 14:00"),
+        ("А світло де?", "12:00–14:00"),
+        ("Чи є у мене світло?", "12:00–14:00"),
+        ("Коли сьогодні вимкнуть світло?", "18:30–19:00"),
+        ("Через скільки вимкнуть?", "18:30–19:00"),
+        ("Когда у меня отключат свет?", "18:30–19:00"),
+    ] {
+        let r = client.reply_with_address(&opts, ask(q)).await.unwrap();
+        assert!(
+            r.text.contains(expected) && r.text.contains("Миру, 7"),
+            "{q}: {}",
+            r.text
+        );
+    }
+    let client = clarification_client();
+    let many =
+        question("Коли у мене відключать світло?").with_address_hints(vec![house("7"), house("9")]);
+    let r = client.reply_with_address(&opts, many).await.unwrap();
+    let options = r.choices.unwrap().options;
+    assert_eq!(options.len(), 2);
+    let chosen = &options[1];
+    let r = client
+        .reply_with_address(
+            &opts,
+            question(&chosen.label).with_chosen_address(chosen.address.clone()),
+        )
+        .await
+        .unwrap();
+    assert!(
+        r.text.contains("Миру, 9") && r.text.contains("18:30–19:00"),
+        "{}",
+        r.text
+    );
+    assert!(openai.received_requests().await.unwrap().is_empty());
+}
+
+#[test]
+fn saved_place_never_overrides_an_explicit_destination_or_setup() {
+    for q in [
+        "Коли вимкнуть світло у Броварах?",
+        "Коли у мене відключать світло на Миру 15?",
+        "Коли вимкнуть світло для групи 3.2?",
+        "Повідомляй коли вимкнуть світло",
+        "Додай адресу",
+        "Коли світло на роботі?",
+        "Коли вимкнуть світло у мами?",
+    ] {
+        assert!(!conversation::plain_power_question(q), "{q}");
+    }
+}
+
+#[tokio::test]
+async fn saved_queue_and_mixed_targets_use_fresh_verified_hours() {
+    let (openai, power) = clarification_servers(Arc::new(|name, args, _| {
+        assert_eq!(name, "get_schedule");
+        assert_eq!(args["source_id"], "dtek-kyiv");
+        assert_eq!(args["group"], "1.1");
+        sample_group_schedule_result("dtek-kyiv", "GPV1.1", "2026-12-12", &[8, 17])
+    }))
+    .await;
+    let opts = test_options(&openai, &power);
+    let group = AssistantGroupCandidate {
+        source_id: "dtek-kyiv".into(),
+        group: "GPV1.1".into(),
+    };
+    for mixed in [false, true] {
+        let client = clarification_client();
+        let ask = |q| question(q).with_group_hints(vec![group.clone()]);
+        let mut request = ask("Коли відключать світло?");
+        if mixed {
+            request = request.with_address_hints(vec![AssistantAddressCandidate {
+                source_id: "dtek-kyiv".into(),
+                settlement: String::new(),
+                street: "Миру".into(),
+                building: "9".into(),
+            }]);
+        }
+        let mut r = client.reply_with_address(&opts, request).await.unwrap();
+        if mixed {
+            let choices = r.choices.unwrap();
+            assert_eq!(choices.options.len(), 2);
+            r = client
+                .reply_with_address(&opts, ask(choices.options[1].follow_up.as_deref().unwrap()))
+                .await
+                .unwrap();
+        }
+        assert_eq!(r.group, Some(group.clone()));
+        assert!(
+            r.text.contains("16:00") && !r.text.contains("07:00"),
+            "{}",
+            r.text
+        );
+    }
+    assert!(openai.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn group_9_1_offers_kyiv_city_and_dnipro_and_click_fetches_the_selected_schedule() {
     let (openai, power) = clarification_servers(Arc::new(|name, args, _| match name {
         "list_sources" => json!({"structuredContent": {"sources": [
@@ -1724,31 +1856,12 @@ async fn group_9_1_offers_kyiv_city_and_dnipro_and_click_fetches_the_selected_sc
     let follow_up = choices.options[0].follow_up.as_deref().unwrap();
     assert_eq!(follow_up, "група 9.1, Київ");
 
-    let oa = MockOpenAiResponder::new(Arc::new(|req, seq| {
-        if seq == 0 {
-            assert!(req["messages"][0]["content"]
-                .as_str()
-                .unwrap()
-                .contains("requested_group"));
-            openai_tool_call(
-                "kyiv",
-                "get_schedule",
-                json!({"source_id":"dtek-kyiv","group":"9.1"}),
-            )
-        } else {
-            openai_text("Графік групи 9.1")
-        }
-    }));
-    Mock::given(method("POST"))
-        .and(path("/v1/chat/completions"))
-        .respond_with(oa)
-        .mount(&openai)
-        .await;
     let selected = client
         .reply_with_address(&opts, question(follow_up))
         .await
         .unwrap();
     assert_eq!(selected.group.unwrap().source_id, "dtek-kyiv");
+    assert!(openai.received_requests().await.unwrap().is_empty());
     assert!(selected.choices.is_none());
     assert!(selected.text.contains("08:00–10:00"), "{}", selected.text);
 }
@@ -1800,5 +1913,1340 @@ async fn initial_ambiguous_settlement_lookup_is_used_without_a_second_model_look
         .as_deref()
         .unwrap()
         .contains("Київська область"));
+    assert!(openai.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn subscription_group_and_region_work_in_either_order_without_guessing() {
+    let (openai, power) = clarification_servers(Arc::new(|name, args, _| match name {
+        "list_sources" => json!({"structuredContent": {"sources": [
+            {"id": "dtek-kyiv", "enabled": true},
+            {"id": "dtek-dnipro", "enabled": true}
+        ]}}),
+        "resolve_location" => {
+            assert_eq!(args["query"], "Киев");
+            json!({"structuredContent": {
+                "lookup_status": "matched", "has_more": false,
+                "matches": [{"source_id": "dtek-kyiv", "enabled": true, "source_label": "Київ"}]
+            }})
+        }
+        "get_schedule" => {
+            assert_eq!(args["group"], "18.1");
+            sample_group_schedule_result(
+                args["source_id"].as_str().unwrap(),
+                "GPV18.1",
+                "2026-12-12",
+                &[8],
+            )
+        }
+        _ => panic!("unexpected tool {name}"),
+    }))
+    .await;
+    let opts = test_options(&openai, &power);
+    let client = clarification_client();
+    let ask_region = client
+        .reply_with_address(&opts, question("Підпиши мене на групу 18.1"))
+        .await
+        .unwrap();
+    assert_eq!(ask_region.choices.unwrap().options.len(), 2);
+    let selected = client
+        .reply_with_address(&opts, question("Киев"))
+        .await
+        .unwrap();
+    let group = selected.group.unwrap();
+    assert_eq!(
+        (group.source_id.as_str(), group.group.as_str()),
+        ("dtek-kyiv", "GPV18.1")
+    );
+    assert!(!selected.text.contains("GPV"));
+    assert!(selected.text.contains(CHOOSE_CHAT));
+    let by_button = clarification_client();
+    let ask = by_button
+        .reply_with_address(&opts, question("Додай 18.1"))
+        .await
+        .unwrap();
+    let choices = ask.choices.unwrap();
+    let follow_up = choices.options[0].follow_up.as_deref().unwrap();
+    let chosen = by_button
+        .reply_with_address(&opts, question(follow_up))
+        .await
+        .unwrap();
+    assert_eq!(chosen.text, selected.text);
+    assert!(openai.received_requests().await.unwrap().is_empty());
+
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(MockOpenAiResponder::new(Arc::new(|_, _| {
+            openai_text("Уточніть номер групи.")
+        })))
+        .mount(&openai)
+        .await;
+    let other = clarification_client();
+    let city = other
+        .reply_with_address(&opts, question("Киев"))
+        .await
+        .unwrap();
+    assert!(city.address.is_none() && city.group.is_none());
+    let reply = other
+        .reply_with_address(&opts, question("Добавь группу 18.1"))
+        .await
+        .unwrap();
+    assert_eq!(reply.group, Some(group));
+    assert_eq!(openai.received_requests().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn exact_address_variants_require_choice_and_the_selected_house_is_rechecked() {
+    let (openai, power) = clarification_servers(Arc::new(|name, args, _| match name {
+        "search_addresses" => json!({"structuredContent": {
+            "ambiguous": true, "has_more": false,
+            "matches": [
+                {"match_kind":"exact_normalized", "source_id":"dtek-kyiv", "settlement":"",
+                 "street":"вул. Соборна", "building":"4Б"},
+                {"match_kind":"exact_normalized", "source_id":"dtek-kyiv", "settlement":"",
+                 "street":"просп. Соборний", "building":"4Б"}
+            ]
+        }}),
+        "address_preview" => {
+            assert_eq!(args["street"], "просп. Соборний");
+            assert_eq!(args["building"], "4Б");
+            let mut result = sample_address_preview_result(
+                "dtek-kyiv",
+                "",
+                "просп. Соборний",
+                "4Б",
+                "GPV3.1",
+                "2026-12-12",
+                &[8],
+            );
+            let mut second = result["structuredContent"]["state"]["lines"][0].clone();
+            second["label"] = json!("Друга лінія");
+            second["group"] = json!("GPV3.2");
+            second["group_name"] = json!("Черга 3.2");
+            result["structuredContent"]["state"]["lines"]
+                .as_array_mut()
+                .unwrap()
+                .push(second);
+            result
+        }
+        _ => panic!("unexpected tool {name}"),
+    }))
+    .await;
+    let oa = MockOpenAiResponder::new(Arc::new(|_, seq| match seq {
+        0 => openai_tool_call(
+            "find",
+            "search_addresses",
+            json!({"query": "Київ Соборна 4Б"}),
+        ),
+        1 => openai_tool_call(
+            "guess",
+            "address_preview",
+            json!({
+                "source_id":"dtek-kyiv","settlement":"","street":"вул. Соборна","building":"4Б"
+            }),
+        ),
+        _ => openai_text("Я вже підключив сповіщення."),
+    }));
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(oa)
+        .mount(&openai)
+        .await;
+    let opts = test_options(&openai, &power);
+    let client = clarification_client();
+    let variants = client
+        .reply_with_address(&opts, question("Добавь Киев Соборная 4Б"))
+        .await
+        .unwrap();
+    assert!(variants.address.is_none() && variants.group.is_none());
+    let choices = variants.choices.unwrap();
+    assert_eq!(choices.options.len(), 2);
+    assert!(
+        choices.options[0].label.contains("вул.") && choices.options[1].label.contains("просп.")
+    );
+    let second = choices.options[1].address.clone();
+    let reply = client
+        .reply_with_address(
+            &opts,
+            question("Графік за цією адресою").with_chosen_address(second.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply.address, second);
+    assert!(reply.group.is_none() && reply.choices.is_none());
+    assert!(!reply.text.contains("підключив"), "{}", reply.text);
+    assert!(
+        reply.text.contains("3.1") && reply.text.contains("3.2"),
+        "{}",
+        reply.text
+    );
+}
+
+#[test]
+fn pending_wrong_source_and_conflicting_preview_identity_never_confirm_a_house() {
+    assert!(evidence_helpers::mentions_building(
+        "Київ, вул. Нова 4-Б",
+        "4/б"
+    ));
+    for question in [
+        "Київ, вул. Нова",
+        "Київ Нова 14",
+        "Київ Нова 4-А",
+        "Київ Нова 4а",
+    ] {
+        assert!(!evidence_helpers::mentions_building(question, "4"));
+    }
+    let mut session = Conversation::new(Utc::now());
+    let mut result = sample_address_preview_result(
+        "dtek-kyiv",
+        "",
+        "вул. Тестова",
+        "10",
+        "GPV3.1",
+        "2026-12-12",
+        &[9],
+    );
+    let args =
+        json!({"source_id":"dtek-kyiv","settlement":"","street":"вул. Тестова","building":"10"});
+    for status in ["pending", "unavailable", "not_found", "needs_selection"] {
+        result["structuredContent"]["lookup_status"] = json!(status);
+        assert!(
+            remember_address_candidates(&mut session, "address_preview", &args, &result).is_none()
+        );
+    }
+    result["structuredContent"]["lookup_status"] = json!("matched");
+    result["structuredContent"]["state"]["address"] =
+        json!({"source_id":"dtek-kyiv","settlement":"","street":"вул. Тестова","building":"10А"});
+    assert!(remember_address_candidates(&mut session, "address_preview", &args, &result).is_none());
+    let search = json!({"structuredContent": {
+        "ambiguous": false,"has_more": false,
+        "matches":[{"source_id":"dtek-dnipro","match_kind":"exact_normalized","settlement":"Дніпро","street":"вул. Тестова","building":"10"}]
+    }});
+    assert!(
+        remember_address_candidates(&mut session, "search_addresses", &args, &search).is_none()
+    );
+    assert!(session.address_candidates.is_empty());
+}
+
+#[test]
+fn read_only_assistant_never_claims_setup_completed() {
+    for phrase in [
+        "Я підписав вас",
+        "Подписка оформлена",
+        "Адресу додано",
+        "Вас підключено",
+        "Буду надсилати графік",
+    ] {
+        assert!(conversation::claims_subscription_change(phrase), "{phrase}");
+    }
+    assert!(!conversation::claims_subscription_change(
+        "Уточніть номер будинку або тип вулиці."
+    ));
+}
+
+#[tokio::test]
+async fn fresh_setup_does_not_reuse_old_city_and_wrong_number_cannot_reoffer_previous_group() {
+    let (openai, power) = clarification_servers(Arc::new(|name, args, _| match name {
+        "list_sources" => json!({"structuredContent": {"sources": [
+            {"id": "dtek-kyiv", "enabled": true}, {"id":"dtek-dnipro","enabled":true}
+        ]}}),
+        "get_schedule" => {
+            let source = args["source_id"].as_str().unwrap();
+            let number = args["group"].as_str().unwrap();
+            sample_group_schedule_result(source, &format!("GPV{number}"), "2026-12-13", &[7])
+        }
+        "resolve_location" => json!({"structuredContent":{"lookup_status":"unknown"}}),
+        _ => panic!("unexpected tool {name}"),
+    }))
+    .await;
+    let opts = test_options(&openai, &power);
+    let client = clarification_client();
+    let verified = client
+        .reply_with_address(&opts, question("група 8.1, Київ"))
+        .await
+        .unwrap();
+    assert_eq!(verified.group.unwrap().group, "GPV8.1");
+    assert!(
+        verified.text.contains("Київ · Група 8.1"),
+        "{}",
+        verified.text
+    );
+    assert!(!verified.text.contains("07:00"));
+
+    let oa = MockOpenAiResponder::new(Arc::new(|_, seq| match seq {
+        0 => openai_tool_call(
+            "old",
+            "get_schedule",
+            json!({"source_id":"dtek-kyiv", "group":"8.1"}),
+        ),
+        _ => openai_text("Підключив групу 8.1."),
+    }));
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(oa)
+        .mount(&openai)
+        .await;
+    let wrong = client
+        .reply_with_address(&opts, question("Київ група 999.9 підключи"))
+        .await
+        .unwrap();
+    assert!(wrong.group.is_none() && wrong.address.is_none() && wrong.clear_previous_actions);
+    assert!(
+        wrong.text.contains("999.9") && wrong.text.contains("регіон"),
+        "{}",
+        wrong.text
+    );
+    assert!(!wrong.text.contains("8.1") && !wrong.text.contains("погодинний"));
+
+    let new_group = client
+        .reply_with_address(&opts, question("Додай групу 3.2"))
+        .await
+        .unwrap();
+    assert!(new_group.group.is_none() && new_group.address.is_none());
+    assert_eq!(new_group.choices.unwrap().options.len(), 2);
+    assert!(new_group.text.contains("3.2") && new_group.text.contains("регіон"));
+}
+
+#[tokio::test]
+async fn conflicting_dates_and_groups_ask_before_offering_a_subscription() {
+    let (openai, power) =
+        clarification_servers(Arc::new(|_, _, _| panic!("no lookups needed"))).await;
+    let opts = test_options(&openai, &power);
+    let client = clarification_client();
+    for (request, detail) in [
+        ("Коли не буде світла вчора завтра", "дату"),
+        ("Коли відключення сьогодні 32 грудня?", "дату"),
+        ("Покажи графік 31.02.2026", "дату"),
+        ("Когда выключения сегодня 13 декабря?", "дату"),
+        ("Підпиши на групу 1.1 або 2.1 в Києві", "кілька груп"),
+        ("Подключи 8.1 и 3.2", "кілька груп"),
+    ] {
+        let reply = client
+            .reply_with_address(&opts, question(request))
+            .await
+            .unwrap();
+        assert!(reply.group.is_none() && reply.address.is_none() && reply.clear_previous_actions);
+        assert!(reply.text.contains(detail), "{request} -> {}", reply.text);
+    }
+    assert!(openai.received_requests().await.unwrap().is_empty());
+    assert!(power.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn verified_setup_uses_catalogue_text_without_model_denials() {
+    let (openai, power) = clarification_servers(Arc::new(|name, _, _| match name {
+        "search_addresses" => json!({"structuredContent": {
+            "ambiguous": false, "has_more": false,
+            "matches": [{"match_kind":"exact_normalized", "source_id":"dtek-kyiv", "settlement":"",
+                "street":"вул. Хрещатик", "building":"15"}]
+        }}),
+        "get_schedule" => sample_group_schedule_result("dtek-kyiv", "GPV8.1", "2026-12-13", &[8]),
+        _ => panic!("unexpected tool {name}"),
+    }))
+    .await;
+    let oa = MockOpenAiResponder::new(Arc::new(|_, seq| match seq {
+        0 => openai_tool_call(
+            "group",
+            "get_schedule",
+            json!({"source_id":"dtek-kyiv","group":"8.1"}),
+        ),
+        _ => openai_text("Додати не можу, але адресу знайшов."),
+    }));
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(oa)
+        .mount(&openai)
+        .await;
+    let opts = test_options(&openai, &power);
+    let client = clarification_client();
+    let home = client
+        .reply_with_address(&opts, question("Додай адресу Київ вул. Хрещатик 15"))
+        .await
+        .unwrap();
+    assert_eq!(home.address.unwrap().building, "15");
+    assert!(openai.received_requests().await.unwrap().is_empty());
+    assert_eq!(
+        home.text,
+        format!("Київ, вул. Хрещатик, буд. 15\n\n{CHOOSE_CHAT}")
+    );
+    let offer = client
+        .reply_with_address(&opts, question("Підключи групу 8.1 у Києві"))
+        .await
+        .unwrap();
+    assert_eq!(offer.group.unwrap().group, "GPV8.1");
+    assert_eq!(offer.text, format!("Київ · Група 8.1\n\n{CHOOSE_CHAT}"));
+}
+
+#[tokio::test]
+async fn city_and_number_fetch_verified_schedule_without_guessing_or_duplicate_heading() {
+    let (openai, power) = clarification_servers(Arc::new(|name, args, _| {
+        assert_eq!(name, "get_schedule");
+        assert_eq!(args["source_id"], "dtek-dnipro");
+        assert_eq!(args["group"], "3.2");
+        let mut result =
+            sample_group_schedule_result("dtek-dnipro", "GPV3.2", "2026-12-13", &[8, 9]);
+        result["structuredContent"]["source_label"] = json!("Дніпро та Дніпропетровська область");
+        result
+    }))
+    .await;
+    let opts = test_options(&openai, &power);
+    let client = clarification_client();
+    let reply = client
+        .reply_with_address(&opts, question("Дніпро 3.2 завтра коли буде світло"))
+        .await
+        .unwrap();
+    assert_eq!(reply.group.unwrap().group, "GPV3.2");
+    assert_eq!(
+        reply
+            .text
+            .matches("Дніпро та Дніпропетровська область")
+            .count(),
+        1
+    );
+    assert!(reply.text.contains("07:00–09:00"), "{}", reply.text);
+    assert!(!reply.text.contains(CHOOSE_CHAT));
+    let duration = client
+        .reply_with_address(&opts, question("Скільки годин без світла загалом"))
+        .await
+        .unwrap();
+    assert!(duration.text.contains("загалом 2 год"), "{}", duration.text);
+    assert!(duration.text.contains("13.12.2026"), "{}", duration.text);
+    assert!(openai.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn duration_question_keeps_its_goal_while_clarifying_city_and_group() {
+    let (openai, power) = clarification_servers(Arc::new(|name, args, _| {
+        assert_eq!(name, "get_schedule");
+        assert_eq!(args["source_id"], "dtek-dnipro");
+        assert_eq!(args["group"], "3.1");
+        sample_group_schedule_result("dtek-dnipro", "GPV3.1", "2026-12-12", &[8, 9])
+    }))
+    .await;
+    let opts = test_options(&openai, &power);
+    let client = clarification_client();
+    let clarification = client
+        .reply_with_address(&opts, question("Скільки годин без світла загалом"))
+        .await
+        .unwrap();
+    assert_eq!(clarification.text, ASK_DURATION_GROUP);
+    let reply = client
+        .reply_with_address(&opts, question("Дніпро 3.1 сьогодні"))
+        .await
+        .unwrap();
+    assert!(reply.text.contains("загалом 2 год"), "{}", reply.text);
+    assert!(reply.text.contains("07:00–09:00"));
+    assert!(openai.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn direct_city_requests_keep_all_requested_dates_and_calculate_totals() {
+    let (openai, power) = clarification_servers(Arc::new(|name, args, _| {
+        assert_eq!(name, "get_schedule");
+        assert_eq!(args["source_id"], "dtek-dnipro");
+        assert_eq!(args["group"], "3.1");
+        let mut result =
+            sample_group_schedule_result("dtek-dnipro", "GPV3.1", "2026-12-12", &[8, 9]);
+        let next = sample_group_schedule_result("dtek-dnipro", "GPV3.1", "2026-12-13", &[20]);
+        result["structuredContent"]["days"]
+            .as_array_mut()
+            .unwrap()
+            .push(next["structuredContent"]["days"][0].clone());
+        result
+    }))
+    .await;
+    let opts = test_options(&openai, &power);
+    let client = clarification_client();
+    for (request, expected, unexpected) in [
+        ("Дніпро 3.1 вчора", "11.12.2026", "07:00"),
+        ("А завтра?", "19:00–20:00", "07:00"),
+        ("А на 12 грудня?", "07:00–09:00", "19:00"),
+        ("Дніпро 3.1 на тиждень", "Уточніть", "07:00"),
+        ("Сьогодні і завтра", "19:00–20:00", "11.12.2026"),
+        ("Дніпро 3.1 сьогодні та завтра", "19:00–20:00", "11.12.2026"),
+        (
+            "Дніпро 3.1 скільки годин без світла?",
+            "загалом 2 год",
+            "19:00",
+        ),
+        (
+            "Скільки годин завтра без світла в Дніпро 3.1?",
+            "загалом 1 год",
+            "07:00",
+        ),
+    ] {
+        let reply = client
+            .reply_with_address(&opts, question(request))
+            .await
+            .unwrap();
+        assert!(reply.text.contains(expected), "{request} -> {}", reply.text);
+        assert!(
+            !reply.text.contains(unexpected),
+            "{request} -> {}",
+            reply.text
+        );
+        if request.contains("та завтра") {
+            assert!(reply.text.contains("07:00–09:00"), "{}", reply.text);
+        }
+    }
+    assert!(openai.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn direct_city_correction_does_not_restore_a_previous_region_or_address() {
+    let (openai, power) = clarification_servers(Arc::new(|name, args, _| {
+        assert_eq!(name, "get_schedule");
+        let source = args["source_id"].as_str().unwrap();
+        let number = args["group"].as_str().unwrap();
+        if source == "dtek-dnipro" && number == "3.2" {
+            return json!({"structuredContent": {"source_id":source, "availability":"not_found"}});
+        }
+        sample_group_schedule_result(source, &format!("GPV{number}"), "2026-12-12", &[9])
+    }))
+    .await;
+    let opts = test_options(&openai, &power);
+    let client = clarification_client();
+    let kyiv = client
+        .reply_with_address(&opts, question("Київ 8.1"))
+        .await
+        .unwrap();
+    assert_eq!(kyiv.group.unwrap().source_id, "dtek-kyiv");
+    let entry = client.inner.sessions.lock()[&123].clone();
+    {
+        let mut session = entry.gate.lock().await;
+        session.owned_subscription_id = Some(42);
+        session.address_origin = true;
+        session.pending_address_query = Some("Київ вул. Тестова".to_owned());
+        session.selected_group = None;
+    }
+    let missing = client
+        .reply_with_address(&opts, question("Дніпро 3.2"))
+        .await
+        .unwrap();
+    assert!(missing.group.is_none());
+    {
+        let session = entry.gate.lock().await;
+        assert!(session.owned_subscription_id.is_none());
+        assert!(session.pending_address_query.is_none());
+        assert!(!session.address_origin);
+    }
+    let corrected = client
+        .reply_with_address(&opts, question("3.1"))
+        .await
+        .unwrap();
+    assert_eq!(corrected.group.unwrap().source_id, "dtek-dnipro");
+    assert!(openai.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn failed_setup_does_not_override_a_new_group_or_address_schedule_question() {
+    let (openai, power) = clarification_servers(Arc::new(|name, _, _| match name {
+        "get_schedule" => sample_group_schedule_result("dtek-kyiv", "GPV8.1", "2026-12-12", &[8]),
+        "search_addresses" => {
+            let mut result = sample_address_preview_result(
+                "dtek-kyiv",
+                "",
+                "вул. Хрещатик",
+                "15",
+                "GPV4.1",
+                "2026-12-12",
+                &[15],
+            );
+            let data = &mut result["structuredContent"];
+            let mut candidate = json!({
+                "source_id": "dtek-kyiv", "settlement": "", "street": "вул. Хрещатик",
+                "building": "15"
+            });
+            data["state"]["address"] = candidate.clone();
+            candidate["match_kind"] = json!("exact_normalized");
+            candidate["preview"] = json!({"state":data["state"]});
+            json!({"structuredContent": {
+                "ambiguous":false, "has_more":false, "matches":[candidate]
+            }})
+        }
+        _ => panic!("unexpected tool {name}"),
+    }))
+    .await;
+    let oa = MockOpenAiResponder::new(Arc::new(|_, seq| match seq {
+        0 | 2 => openai_tool_call(
+            "missing",
+            "get_schedule",
+            json!({"source_id":"dtek-kyiv", "group":"999.9"}),
+        ),
+        4 => openai_tool_call(
+            "address",
+            "search_addresses",
+            json!({"query":"Київ вул. Хрещатик 15"}),
+        ),
+        _ => openai_text("Уточніть номер."),
+    }));
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(oa)
+        .mount(&openai)
+        .await;
+    let opts = test_options(&openai, &power);
+    for (request, expected) in [
+        ("Київ 8.1 покажи графік сьогодні", "07:00–08:00"),
+        (
+            "Покажи графік Київ вул. Хрещатик 15 сьогодні",
+            "14:00–15:00",
+        ),
+    ] {
+        let client = clarification_client();
+        let failed = client
+            .reply_with_address(&opts, question("Київ група 999.9 підключи"))
+            .await
+            .unwrap();
+        assert!(failed.group.is_none() && failed.text.contains("999.9"));
+        let reply = client
+            .reply_with_address(&opts, question(request))
+            .await
+            .unwrap();
+        assert!(reply.text.contains(expected), "{request} -> {}", reply.text);
+        assert!(!reply.text.contains(CHOOSE_CHAT));
+    }
+}
+
+#[test]
+fn building_suffix_matches_spacing_and_keyboard_layout_but_preserves_numeric_separators() {
+    for written in ["15а", "15 А", "15 А.", "15 / А", "15-А", "15A", "15 / A"] {
+        let query = format!("Київ Хрещатик {written} завтра графік");
+        assert!(
+            evidence_helpers::mentions_building(&query, "15/А"),
+            "{query}"
+        );
+        for other in ["15", "15б", "15/1", "5А"] {
+            assert!(
+                !evidence_helpers::mentions_building(&query, other),
+                "{query} / {other}"
+            );
+        }
+    }
+    assert!(!evidence_helpers::mentions_building("Хрещатик 15/1", "151"));
+    assert!(!evidence_helpers::mentions_building(
+        "Хрещатик 15 / 1",
+        "15"
+    ));
+    assert!(evidence_helpers::mentions_building(
+        "Хрещатик 27 корп. 2",
+        "27/к.2"
+    ));
+}
+
+#[test]
+fn address_context_does_not_promote_a_group_calendar_or_invented_house() {
+    let mut session = Conversation::new(Utc::now());
+    assert!(address_query::parse(&session, "15-А").is_none());
+    session.pending_address_query = Some("Київ, вул. Хрещатик".to_owned());
+    for unrelated in [
+        "3.2",
+        "група 8.1",
+        "Дніпро 3.2 завтра",
+        "13.12.2026",
+        "дякую",
+        "скільки годин без світла",
+    ] {
+        assert!(
+            address_query::parse(&session, unrelated).is_none(),
+            "{unrelated}"
+        );
+    }
+    assert_eq!(
+        address_query::remember_query("Київ, вул. Хрещатик 77", "Київ Хрещатик"),
+        "Київ, вул. Хрещатик"
+    );
+    assert_eq!(
+        address_query::remember_query("Київ, вул. Хрещатик 77А", "Київ Хрещатик 77 / A"),
+        "Київ, вул. Хрещатик 77А"
+    );
+    assert!(!should_retry_transient_read(
+        "search_addresses",
+        &json!({
+            "isError": true, "structuredContent":{"lookup_status":"unavailable", "reason":"read_limit"}
+        })
+    ));
+}
+
+#[tokio::test]
+async fn city_street_and_number_across_three_messages_keep_the_setup_intent() {
+    let (openai, power) = clarification_servers(Arc::new(|name, args, _| {
+        assert_eq!(name, "search_addresses");
+        let query = args["query"].as_str().unwrap().to_lowercase();
+        assert!(query.contains("хрещатик"), "{args}");
+        assert!(
+            query.contains("київ") || args["source_id"] == "dtek-kyiv",
+            "{args}"
+        );
+        assert!(query.contains("15"));
+        json!({"structuredContent": {
+            "ambiguous": false, "has_more": false,
+            "matches": [{"match_kind":"exact_normalized", "source_id":"dtek-kyiv", "settlement":"",
+                "street":"вул. Хрещатик", "building":"15-А"}]
+        }})
+    }))
+    .await;
+    let opts = test_options(&openai, &power);
+    let client = clarification_client();
+    for (input, detail) in [
+        ("Додай адресу: Київ", "вулицю"),
+        ("Хрещатик", "номер будинку"),
+    ] {
+        let reply = client
+            .reply_with_address(&opts, question(input))
+            .await
+            .unwrap();
+        assert!(
+            reply.address.is_none() && reply.text.contains(detail),
+            "{}",
+            reply.text
+        );
+    }
+    let reply = client
+        .reply_with_address(&opts, question("15 / А"))
+        .await
+        .unwrap();
+    assert!(reply.text.contains(CHOOSE_CHAT), "{}", reply.text);
+    assert_eq!(reply.address.unwrap().building, "15-А");
+    let reverse = clarification_client();
+    for partial in ["Додай адресу: Хрещатик", "Київ"] {
+        let reply = reverse
+            .reply_with_address(&opts, question(partial))
+            .await
+            .unwrap();
+        assert!(reply.address.is_none() && reply.text.contains("номер будинку"));
+    }
+    let reply = reverse
+        .reply_with_address(&opts, question("15A"))
+        .await
+        .unwrap();
+    assert_eq!(reply.address.unwrap().building, "15-А");
+    assert!(reply.text.contains(CHOOSE_CHAT));
+    assert!(openai.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn address_day_and_house_correction_are_scoped_to_the_verified_street() {
+    let (openai, power) = clarification_servers(Arc::new(|name, args, _| {
+        assert_eq!(name, "search_addresses");
+        let query = args["query"].as_str().unwrap();
+        assert!(query.contains("Хрещатик"), "{args}");
+        assert_eq!(args["source_id"], "dtek-kyiv");
+        assert!(!query.contains("завтра") && !query.contains("графік"), "{args}");
+        let (number,hour) = if query.ends_with("17") {
+            assert!(!query.contains("15"));
+            ("17", 8)
+        } else { ("15-А", 15) };
+        let mut preview = sample_address_preview_result("dtek-kyiv", "", "вул. Хрещатик", number,
+            "GPV4.1", "2026-12-13", &[hour]);
+        preview["structuredContent"]["state"]["address"] = json!({
+            "source_id":"dtek-kyiv", "settlement":"", "street":"вул. Хрещатик", "building":number
+        });
+        json!({"structuredContent":{
+            "ambiguous":false,"has_more":false,"matches":[{
+                "source_id":"dtek-kyiv", "settlement":"", "street":"вул. Хрещатик",
+                "building":number, "match_kind":"exact_normalized", "preview":{"state":preview["structuredContent"]["state"]}
+            }]
+        }})
+    })).await;
+    let opts = test_options(&openai, &power);
+    let client = clarification_client();
+    for (request, building, expected) in [
+        ("Київ Хрещатик 15 / А завтра графік", "15-А", "14:00–15:00"),
+        ("а 17?", "17", "07:00–08:00"),
+    ] {
+        let reply = client
+            .reply_with_address(&opts, question(request))
+            .await
+            .unwrap();
+        assert!(reply.text.contains(expected), "{request} -> {}", reply.text);
+        assert_eq!(reply.address.unwrap().building, building);
+    }
+    assert!(openai.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn merged_cached_house_and_uncached_street_are_both_options() {
+    let (openai,power) = clarification_servers(Arc::new(|name,_,_|{
+        assert_eq!(name,"search_addresses");
+        json!({"structuredContent":{
+            "lookup_status":"needs_selection","ambiguous":true,"has_more":false,
+            "matches":[{"source_id":"dtek-kyiv", "settlement":"", "street":"вул. Нова",
+                "building":"15", "match_kind":"exact_normalized"}],
+            "catalog_streets":[{"source_id":"dtek-kyiv-oblast", "settlement":"м. Бровари", "street":"вул. Нова",
+                "requested_building":"15", "match_kind":"exact_street"}]
+        }})
+    })).await;
+    let opts = test_options(&openai, &power);
+    let reply = clarification_client()
+        .reply_with_address(&opts, question("вул. Нова 15"))
+        .await
+        .unwrap();
+    assert!(reply.address.is_none());
+    let list = reply.choices.unwrap().options;
+    assert_eq!(list.len(), 2);
+    assert!(list[0].address.is_some() && list[1].address.is_none());
+    assert!(list[1].follow_up.as_deref().unwrap().contains("Бровари"));
+    assert!(openai.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn street_only_ambiguity_produces_choices_and_rechecks_the_chosen_street() {
+    let (openai, power) = clarification_servers(Arc::new(|name, args, _| {
+        assert_eq!(name, "search_addresses");
+        if args["query"].as_str().unwrap().contains("просп.") {
+            assert_eq!(args["source_id"], "dtek-kyiv");
+            return json!({"structuredContent": {
+                "ambiguous": false, "has_more": false,
+                "matches": [{"match_kind":"exact_normalized", "source_id":"dtek-kyiv", "settlement":"",
+                    "street":"просп. Соборний", "building":"15А"}]
+            }});
+        }
+        json!({"structuredContent": {
+            "lookup_status":"needs_selection", "reason":"select_street", "matches":[],
+            "has_more":false, "clarification_fields":["street_choice"], "catalog_streets":[
+                {"source_id":"dtek-kyiv", "settlement":"", "street":"вул. Соборна",
+                 "match_kind":"suggested_street", "requested_building":"15А"},
+                {"source_id":"dtek-kyiv", "settlement":"", "street":"просп. Соборний",
+                 "match_kind":"suggested_street", "requested_building":"15А"}
+            ]
+        }})
+    })).await;
+    let opts = test_options(&openai, &power);
+    let client = clarification_client();
+    let reply = client
+        .reply_with_address(&opts, question("Додай адресу: Київ Соборнна 15-А"))
+        .await
+        .unwrap();
+    assert!(reply.address.is_none());
+    let options = reply.choices.unwrap().options;
+    assert_eq!(options.len(), 2);
+    assert!(options
+        .iter()
+        .all(|o| o.address.is_none() && o.label.contains("15А")));
+    let chosen = client
+        .reply_with_address(&opts, question(options[1].follow_up.as_deref().unwrap()))
+        .await
+        .unwrap();
+    assert_eq!(chosen.address.unwrap().street, "просп. Соборний");
+    assert!(chosen.text.contains(CHOOSE_CHAT));
+    assert!(openai.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn private_location_is_a_hint_and_explicit_city_wins() {
+    let (openai,power)=clarification_servers(Arc::new(|name,args,seq|{
+        assert_eq!(name,"search_addresses");
+        let id=if seq==0 {"dtek-kyiv-oblast"} else {"dtek-kyiv"};
+        assert_eq!(args["source_id"],id);
+        if seq==0 { assert_eq!(args["settlement"],"м. Бровари"); }
+        let city=if seq==0 {"м. Бровари"} else {""};
+        assert!(args["query"].as_str().unwrap().contains("17"));
+        json!({"structuredContent":{"lookup_status":"found","ambiguous":false,"has_more":false,"matches":[{
+            "match_kind":"exact_normalized","source_id":id,"settlement":city,"street":"вул. Миру","building":"17"
+        }]}})
+    })).await;
+    let opts = test_options(&openai, &power);
+    let client = clarification_client();
+    let hint = AssistantAddressCandidate {
+        source_id: "dtek-kyiv-oblast".into(),
+        settlement: "м. Бровари".into(),
+        street: "вул. Миру".into(),
+        building: "99".into(),
+    };
+    for (query, city) in [
+        ("Додай адресу Миру 17", "м. Бровари"),
+        ("Додай адресу Київ Миру 17", ""),
+    ] {
+        let reply = client
+            .reply_with_address(
+                &opts,
+                question(query).with_address_hints(vec![hint.clone()]),
+            )
+            .await
+            .unwrap();
+        let verified = reply.address.unwrap();
+        assert_eq!(verified.settlement, city);
+        assert_eq!(verified.building, "17");
+    }
+    assert!(openai.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn same_street_in_two_saved_towns_requires_a_choice_before_searching() {
+    let (openai,power)=clarification_servers(Arc::new(|name,args,_|{
+        assert_eq!(name,"search_addresses");
+        assert_eq!(args["source_id"],"dtek-kyiv-oblast");
+        let query=args["query"].as_str().unwrap();
+        assert!(query.contains("Ірпінь") && query.contains("17А"));
+        json!({"structuredContent":{"lookup_status":"found","ambiguous":false,"has_more":false,"matches":[{
+            "match_kind":"exact_normalized","source_id":"dtek-kyiv-oblast","settlement":"м. Ірпінь","street":"вул. Миру","building":"17А"
+        }]}})
+    })).await;
+    let opts = test_options(&openai, &power);
+    let client = clarification_client();
+    let hints = ["м. Бровари", "м. Ірпінь"]
+        .into_iter()
+        .map(|town| AssistantAddressCandidate {
+            source_id: "dtek-kyiv-oblast".into(),
+            settlement: town.into(),
+            street: "вул. Миру".into(),
+            building: "99".into(),
+        })
+        .collect();
+    let reply = client
+        .reply_with_address(
+            &opts,
+            question("Додай адресу Миру 17А").with_address_hints(hints),
+        )
+        .await
+        .unwrap();
+    assert!(reply.address.is_none() && !reply.text.contains("99"));
+    let options = reply.choices.unwrap().options;
+    assert_eq!(options.len(), 2);
+    let chosen = client
+        .reply_with_address(&opts, question(options[1].follow_up.as_deref().unwrap()))
+        .await
+        .unwrap();
+    assert!(chosen.text.contains(CHOOSE_CHAT));
+    assert_eq!(chosen.address.unwrap().settlement, "м. Ірпінь");
+    assert!(openai.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn unscoped_read_limit_offers_regions_without_repeating_the_failed_query() {
+    let (openai,power)=clarification_servers(Arc::new(|name,args,seq|{
+        assert_eq!(name,"search_addresses");
+        assert_eq!(args["query"],"Миру 5");
+        if seq==0 {
+            assert!(args["source_id"].is_null());
+            return json!({"isError":true,"structuredContent":{"lookup_status":"unavailable","reason":"read_limit"}});
+        }
+        assert_eq!(args["source_id"],"dtek-kyiv");
+        json!({"structuredContent":{"lookup_status":"found","ambiguous":false,"has_more":false,"matches":[{
+            "match_kind":"exact_normalized","source_id":"dtek-kyiv","settlement":"","street":"вул. Миру","building":"5"
+        }]}})
+    })).await;
+    let opts = test_options(&openai, &power);
+    let client = clarification_client();
+    let reply = client
+        .reply_with_address(&opts, question("Додай адресу Миру 5"))
+        .await
+        .unwrap();
+    assert!(reply.address.is_none());
+    let options = reply.choices.unwrap().options;
+    let reply = client
+        .reply_with_address(&opts, question(options[0].follow_up.as_deref().unwrap()))
+        .await
+        .unwrap();
+    assert_eq!(reply.address.unwrap().building, "5");
+    assert!(reply.text.contains(CHOOSE_CHAT));
+    assert!(openai.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn locative_address_across_catalogues_checks_house_before_asking_city() {
+    struct Numbers(bool);
+    impl StreetWarmer for Numbers {
+        fn house_numbers<'a>(
+            &'a self,
+            addr: &'a AssistantAddressCandidate,
+            prefix: &'a str,
+            _: CancellationToken,
+        ) -> BoxFuture<'a, Result<Option<Vec<String>>, AssistantError>> {
+            assert_eq!(prefix, "13");
+            let second = self.0 && addr.settlement == "с. Вишеньки";
+            Box::pin(async move {
+                Ok(Some(if second {
+                    vec!["13-Б".into()]
+                } else {
+                    vec!["13".into(), "13/В".into()]
+                }))
+            })
+        }
+        fn warm_street<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+            _: &'a str,
+            _: CancellationToken,
+        ) -> BoxFuture<'a, Result<bool, AssistantError>> {
+            panic!("no watch for lookup")
+        }
+    }
+    let (openai,power)=clarification_servers(Arc::new(|name,args,_|{
+        if name=="address_preview"{
+            assert_eq!(args["building"],"13/Б");
+            return sample_address_preview_result("dtek-kyiv","","вул. Вишняківська","13/Б","GPV40.1","2026-12-12",&[15]);
+        }
+        assert_eq!(name,"search_addresses");
+        if args["query"] == "вишенькиївська 13-Б" {
+            let matches=if args["source_id"]=="dtek-kyiv" {
+                ["13/Б","13/В"].map(|b|json!({"source_id":"dtek-kyiv","settlement":"","street":"вул. Вишняківська","building":b,"match_kind":"suggestion"})).to_vec()
+            } else {vec![]};
+            return json!({"structuredContent":{"lookup_status":"needs_selection","matches":matches,"has_more":false}});
+        }
+        assert_eq!(args["query"],"вишняківська 13б");
+        let mut preview=sample_address_preview_result("dtek-kyiv","","вул. Вишняківська","13/Б","GPV4.1","2026-12-12",&[15]);
+        preview["structuredContent"]["state"]["address"]=json!({"source_id":"dtek-kyiv","settlement":"","street":"вул. Вишняківська","building":"13/Б"});
+        let data=match args["source_id"].as_str().unwrap(){
+            "dtek-kyiv"=>json!({"lookup_status":"found","matches":[{"source_id":"dtek-kyiv","street":"вул. Вишняківська","building":"13/Б","settlement":"","match_kind":"exact_normalized","preview":{"state":preview["structuredContent"]["state"]}}],"has_more":false,"ambiguous":false}),
+            "dtek-kyiv-oblast"=>json!({"lookup_status":"needs_selection","matches":[],"catalog_streets":(["с. Вишеньки","с. Мотовилівка"].map(|town|json!({"source_id":"dtek-kyiv-oblast","settlement":town,"street":"вул. Вишняківська","match_kind":"exact_street","requested_building":"13б"}))),"has_more":false}),
+            _=>json!({"lookup_status":"needs_selection","matches":[],"catalog_streets":[{"match_kind":"suggested_street","street":"Кишинівська"}],"has_more":true})
+        };
+        json!({"structuredContent":data})
+    })).await;
+    let mut opts = test_options(&openai, &power);
+    opts.open_ai_assistant_max_tool_calls = 12;
+    let input = super::voice::normalize("Через хіки вимкнуть слітло на вишень київській 13-Б.");
+    let request = question(&input).with_street_warmer(Some(Arc::new(Numbers(false))));
+    let client = clarification_client();
+    let reply = client.reply_with_address(&opts, request).await.unwrap();
+    assert!(
+        reply.address.is_none(),
+        "fuzzy street requires confirmation"
+    );
+    let options = reply.choices.unwrap().options;
+    assert_eq!(options.len(), 1);
+    assert_eq!(options[0].address.as_ref().unwrap().building, "13/Б");
+    let selected = client
+        .reply_with_address(
+            &opts,
+            question(&options[0].label).with_chosen_address(options[0].address.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(selected.address, options[0].address);
+    assert!(
+        selected.text.contains("40.1") && selected.text.contains("14:00"),
+        "{}",
+        selected.text
+    );
+    for ambiguous in [false, true] {
+        let client = clarification_client();
+        let request = question("коли включать світло на вишняківській 13б?")
+            .with_street_warmer(Some(Arc::new(Numbers(ambiguous))));
+        let reply = client.reply_with_address(&opts, request).await.unwrap();
+        if ambiguous {
+            assert_eq!(reply.choices.unwrap().options.len(), 2);
+        } else {
+            assert_eq!(reply.address.unwrap().building, "13/Б");
+            assert!(reply.choices.is_none());
+            assert!(reply.text.contains("14:00"), "{}", reply.text);
+        }
+    }
+    assert!(openai.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn spoken_kyiv_groups_require_published_hours_and_keep_setup_intent() {
+    let (openai, power) = clarification_servers(Arc::new(|name, args, _| {
+        assert_eq!(name, "get_schedule");
+        assert_eq!(args["source_id"], "dtek-kyiv");
+        let Some(group) = args["group"].as_str() else {
+            return json!({"structuredContent":{"source_id":"dtek-kyiv","available_groups":[
+                "GPV4.1","GPV41.1","GPV41.2","GPV22.1","GPV22.2","GPV3.1","GPV3.2"
+            ]}});
+        };
+        let mut result =
+            sample_group_schedule_result("dtek-kyiv", &format!("GPV{group}"), "2026-12-12", &[8]);
+        if matches!(group, "41.2" | "22.2") {
+            result["structuredContent"]["days"][0]["groups"] = json!({});
+        }
+        result
+    }))
+    .await;
+    let opts = test_options(&openai, &power);
+    let client = clarification_client();
+    let q = voice::normalize("А який графік сьогодні в групі 41 по Києву?");
+    let reply = client
+        .reply_with_address(&opts, question(&q))
+        .await
+        .unwrap();
+    assert_eq!(reply.group.unwrap().group, "GPV41.1");
+    assert!(
+        reply.text.contains("07:00") && !reply.text.contains(CHOOSE_CHAT),
+        "{}",
+        reply.text
+    );
+    let q = voice::normalize("А додай хрупу 22, поки його мені.");
+    let reply = client
+        .reply_with_address(&opts, question(&q))
+        .await
+        .unwrap();
+    assert_eq!(reply.group.unwrap().group, "GPV22.1");
+    assert!(reply.text.contains(CHOOSE_CHAT));
+    let reply = client
+        .reply_with_address(&opts, question("Додай групу 3 у Києві"))
+        .await
+        .unwrap();
+    assert!(reply.group.is_none());
+    let choices = reply.choices.unwrap().options;
+    assert_eq!(choices.len(), 2);
+    let chosen = client
+        .reply_with_address(&opts, question(choices[1].follow_up.as_deref().unwrap()))
+        .await
+        .unwrap();
+    assert_eq!(chosen.group.unwrap().group, "GPV3.2");
+    assert!(chosen.text.contains(CHOOSE_CHAT));
+    assert!(openai.received_requests().await.unwrap().is_empty());
+}
+
+#[test]
+fn voice_group_spelling_does_not_confuse_city_region_house_or_decimals() {
+    assert_eq!(
+        AssistantRequestedDay::city_group("група 41 у Київській області"),
+        Some(("dtek-kyiv-oblast", "41".into()))
+    );
+    assert_eq!(
+        AssistantRequestedDay::city_group("група 2 в Дніпрі"),
+        Some(("dtek-dnipro", "2".into()))
+    );
+    for q in [
+        "Київ вул. Миру 22",
+        "групи 41 і 22 по Києву",
+        "група 41 у Києві чи Одесі",
+    ] {
+        assert!(AssistantRequestedDay::city_group(q).is_none(), "{q}");
+    }
+    assert_eq!(
+        voice::normalize("А додай хрупу 22, поки його мені."),
+        "А додай групу 22 у Києві мені"
+    );
+    assert_eq!(
+        voice::normalize("додай групу 2,2 по Києву"),
+        "додай групу 2.2 у Києві"
+    );
+    assert_eq!(
+        voice::normalize("Поки його немає, не додавай."),
+        "Поки його немає, не додавай."
+    );
+}
+
+#[tokio::test]
+async fn spoken_requests_switch_cities_and_only_use_published_subgroups() {
+    let (openai, power) = clarification_servers(Arc::new(|name, args, _| {
+        assert_eq!(name, "get_schedule");
+        let source = args["source_id"].as_str().unwrap();
+        let Some(group) = args["group"].as_str() else {
+            return json!({"structuredContent":{"source_id":source,"available_groups":[
+                "GPV59.1","GPV59.2","GPV3.1","GPV3.2","GPV12.1","GPV12.2","GPV2.1","GPV2.2"
+            ]}});
+        };
+        let mut r =
+            sample_group_schedule_result(source, &format!("GPV{group}"), "2026-12-12", &[8]);
+        if group.ends_with(".2") && group != "2.2" {
+            r["structuredContent"]["days"][0]["groups"] = json!({});
+        }
+        r
+    }))
+    .await;
+    let opts = test_options(&openai, &power);
+    let client = clarification_client();
+    for (q, source, group) in [
+        (
+            "Знайди 59 групу по Києві, покажи, коли сьогодні буде відключення, якщо буде.",
+            "dtek-kyiv",
+            "GPV59.1",
+        ),
+        (
+            "Графік по Дніпру. Ммм, яка? Третя група.",
+            "dtek-dnipro",
+            "GPV3.1",
+        ),
+        (
+            "Слухай, покажи мені графік. 12 група, Дніпро.",
+            "dtek-dnipro",
+            "GPV12.1",
+        ),
+        (
+            "Кривий Рок, 2-я вулиця. Генерала Миру. Третя група.",
+            "dtek-dnipro",
+            "GPV3.1",
+        ),
+        (
+            "Покажи п’ятдесят дев’яту чергу в Києві",
+            "dtek-kyiv",
+            "GPV59.1",
+        ),
+        ("Дніпро, три крапка один група", "dtek-dnipro", "GPV3.1"),
+    ] {
+        let q = voice::normalize(q);
+        assert!(!AssistantReplyEvidence::is_unrelated_task(&q));
+        let r = client
+            .reply_with_address(&opts, question(&q))
+            .await
+            .unwrap();
+        let g = r.group.unwrap_or_else(|| panic!("{q}: {}", r.text));
+        assert_eq!(g.source_id, source, "{q}");
+        assert_eq!(g.group, group, "{q}");
+        assert!(
+            r.text.contains("07:00") && !r.text.contains(CHOOSE_CHAT),
+            "{q}: {}",
+            r.text
+        );
+    }
+    let r = client
+        .reply_with_address(&opts, question("а тепер дванадцята група"))
+        .await
+        .unwrap();
+    assert_eq!(r.group.unwrap().group, "GPV12.1");
+    let client = clarification_client();
+    let r = client
+        .reply_with_address(&opts, question("додай третю групу"))
+        .await
+        .unwrap();
+    let choice = r
+        .choices
+        .unwrap()
+        .options
+        .into_iter()
+        .find(|c| c.label.contains("Дніпро"))
+        .unwrap();
+    let r = client
+        .reply_with_address(&opts, question(choice.follow_up.as_deref().unwrap()))
+        .await
+        .unwrap();
+    assert_eq!(r.group.unwrap().group, "GPV3.1");
+    assert!(r.text.contains(CHOOSE_CHAT));
+    let r = client
+        .reply_with_address(&opts, question("група 2 в Дніпрі"))
+        .await
+        .unwrap();
+    let choices = r.choices.unwrap().options;
+    assert_eq!(choices.len(), 2);
+    assert!(choices[1].label.contains("Дніпро"));
+    let chosen = client
+        .reply_with_address(&opts, question(choices[1].follow_up.as_deref().unwrap()))
+        .await
+        .unwrap();
+    assert_eq!(chosen.group.unwrap().group, "GPV2.2");
+    assert!(openai.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn incomplete_voice_corrections_never_overwrite_the_catalogue_street() {
+    struct Empty;
+    impl StreetWarmer for Empty {
+        fn house_numbers<'a>(
+            &'a self,
+            _: &'a AssistantAddressCandidate,
+            _: &'a str,
+            _: CancellationToken,
+        ) -> BoxFuture<'a, Result<Option<Vec<String>>, AssistantError>> {
+            Box::pin(async { Ok(Some(vec!["111".into()])) })
+        }
+        fn warm_street<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+            _: &'a str,
+            _: CancellationToken,
+        ) -> BoxFuture<'a, Result<bool, AssistantError>> {
+            panic!("read only")
+        }
+    }
+    let (openai,power)=clarification_servers(Arc::new(|name,args,_|{
+        assert_eq!(name,"search_addresses");
+        let q=args["query"].as_str().unwrap();
+        assert!(q.contains("Миру"),"{q}");
+        let n=if q.ends_with("13"){"13"}else{assert!(q.ends_with(" 1"),"{q}");"1"};
+        json!({"structuredContent":{
+            "lookup_status":"not_found","reason":"house_not_in_subscribed_cache","matches":[],"has_more":false,
+            "ambiguous":false,"catalog_streets":[{"source_id":"dtek-kyiv","settlement":"","street":"вул. Миру",
+                "match_kind":"exact_street","requested_building":n,"houses_cached":false}]}})
+    })).await;
+    let opts = test_options(&openai, &power);
+    let client = clarification_client();
+    for (q, msg) in [
+        ("Київ, Миру вулиця, 13", "№ 13"),
+        ("Ну як це немає? Дом номер один.", "№ 1."),
+        ("Будинк.", "номер"),
+        ("Одін.", "№ 1."),
+    ] {
+        let r = client
+            .reply_with_address(&opts, question(q).with_street_warmer(Some(Arc::new(Empty))))
+            .await
+            .unwrap();
+        assert!(
+            r.text.contains("вул. Миру") && r.text.contains(msg),
+            "{q}: {}",
+            r.text
+        );
+        assert!(r.address.is_none());
+    }
+    assert!(openai.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn chosen_house_label_is_a_request_for_verified_hours_even_without_a_question() {
+    let (openai, power) = clarification_servers(Arc::new(|name, args, _| {
+        assert_eq!(name, "address_preview");
+        // Also simulate the operator returning a different house.
+        assert!(matches!(args["building"].as_str(), Some("13/Б" | "13/В")));
+        let mut res = sample_address_preview_result(
+            "dtek-kyiv",
+            "",
+            "вул. Вишняківська",
+            "13/Б",
+            "GPV40.1",
+            "2026-12-12",
+            &[22, 23, 24],
+        );
+        let d = &mut res["structuredContent"];
+        d["address_label"] = json!("вул. Вишняківська, буд. 13/Б");
+        d["state"]["address"] = args.clone();
+        d["state"]["lines"][0]["schedule"]["days"][0]["hours"]["21"] = json!("second");
+        res
+    }))
+    .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(MockOpenAiResponder::new(Arc::new(|_, _| {
+            openai_text("Зараз світло точно є!")
+        })))
+        .mount(&openai)
+        .await;
+    let opts = test_options(&openai, &power);
+    let chosen = AssistantAddressCandidate {
+        source_id: "dtek-kyiv".into(),
+        settlement: String::new(),
+        street: "вул. Вишняківська".into(),
+        building: "13/Б".into(),
+    };
+    for q in [
+        "вул. Вишняківська, буд. 13/Б",
+        "Коли вимкнуть світло?",
+        "Графік за цією адресою",
+        "Додай адресу",
+    ] {
+        let r = clarification_client()
+            .reply_with_address(&opts, question(q).with_chosen_address(Some(chosen.clone())))
+            .await
+            .unwrap();
+        assert_eq!(r.address.as_ref(), Some(&chosen));
+        if q == "Додай адресу" {
+            assert!(r.text.contains(CHOOSE_CHAT), "{}", r.text);
+        } else {
+            assert!(
+                r.text.contains("13/Б")
+                    && r.text.contains("40.1")
+                    && r.text.contains("20:30")
+                    && !r.text.contains(CHOOSE_CHAT),
+                "{q}: {}",
+                r.text
+            );
+        }
+    }
+    let mut wrong = chosen;
+    wrong.building = "13/В".into();
+    let r = clarification_client()
+        .reply_with_address(
+            &opts,
+            question("буд. 13/В").with_chosen_address(Some(wrong)),
+        )
+        .await
+        .unwrap();
+    assert!(r.address.is_none() && !r.text.contains("40.1") && !r.clear_previous_actions);
     assert!(openai.received_requests().await.unwrap().is_empty());
 }

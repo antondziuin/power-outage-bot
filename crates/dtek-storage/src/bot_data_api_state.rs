@@ -1173,7 +1173,7 @@ impl BotDataApiStateStore {
                  CREATE INDEX IF NOT EXISTS ix_bot_change_inbox_due
                      ON bot_change_inbox(scope, kind, ready_at, version);",
             )?;
-            Ok(())
+            crate::queue_alerts::init(&conn)
         })
         .await
     }
@@ -1318,8 +1318,8 @@ impl BotDataApiStateStore {
                 if kind_owned == "address" {
                     // Atomically hand the schedule to the graph renderer so restart cannot lose it.
                     tx.execute(
-                        "INSERT OR IGNORE INTO bot_change_inbox(scope,kind,target,version)
-                         SELECT scope,'address-graph',target,version FROM bot_change_inbox
+                        "INSERT OR IGNORE INTO bot_change_inbox(scope,kind,target,version,enqueued_at)
+                         SELECT scope,'address-graph',target,version,unixepoch()*1000 FROM bot_change_inbox
                          WHERE scope = ?1 AND kind = ?2 AND target = ?3 AND version = ?4 AND lease = ?5
                            AND NOT EXISTS (
                                SELECT 1 FROM bot_change_inbox graph
@@ -2271,8 +2271,8 @@ fn save_change_hints(
 ) -> StorageResult<()> {
     for hint in hints {
         tx.execute(
-            "INSERT OR IGNORE INTO bot_change_inbox(scope,kind,target,version)
-             VALUES(?1,?2,?3,?4);",
+            "INSERT OR IGNORE INTO bot_change_inbox(scope,kind,target,version,enqueued_at)
+             VALUES(?1,?2,?3,?4,unixepoch()*1000);",
             params![scope, kind, hint.target, hint.version],
         )?;
         if kind == "region" {

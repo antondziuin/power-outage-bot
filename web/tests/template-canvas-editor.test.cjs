@@ -196,12 +196,21 @@ function modelEditor(markup) {
   }
   let value = '<!doctype html><html><head></head><body>' + markup + '</body></html>', metadata = null, rejected = false;
   const errors = [], isolatedWindow = { DOMParser };
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../wwwroot/template-field-tags.js'), 'utf8'), { window: isolatedWindow });
   vm.runInNewContext(source, { window: isolatedWindow });
   const api = isolatedWindow.TemplateCanvasEditor.create({ getSource: () => value, getFrame: () => null,
     onChange(next, info) { metadata = info; if (rejected) return false; value = next; return true; }, onError: error => errors.push(error.message) });
   const flatten = nodes => nodes.flatMap(node => [node, ...flatten(node.children)]);
   return { api, library: isolatedWindow.TemplateCanvasEditor, errors, nodes: () => flatten(api.getStructure()), get source() { return value; }, set source(next) { value = next; }, get metadata() { return metadata; }, reject: () => { rejected = true; } };
 }
+
+test('Structure names dynamic labels without altering the tokens sent to the bot', () => {
+  const page = modelEditor('<main><p>{{region}} · {{date}}</p><p>{{address}} {{group}}</p><section>{{schedule}}</section></main>');
+  const [date, address] = page.api.getStructure()[0].children;
+  assert.equal(date.label, 'Область · Дата');
+  assert.equal(address.label, 'Адреса · Група');
+  assert.equal(address.target.text, '{{address}} {{group}}');
+});
 
 test('Structure protects the generated group and author identity survives duplicate, delete and same-parent reorder', () => {
   const page = modelEditor('<main><p>A</p><p>B</p><section>{{schedule}}</section><ul><li>C</li><li>D</li></ul></main>');

@@ -89,6 +89,8 @@ fn sample_state() -> BotPersistentState {
                 dtek_outage_emergency_only: Some(true),
                 reminder_minutes: 15,
                 delete_old_message_on_schedule_update: false,
+                show_address_line: Some(true),
+                custom_address_text: Some("Дім".to_owned()),
                 pending_private_setup_fingerprint: Some("fp".to_owned()),
             }),
             assistant_funnel_id: Some(funnel.clone()),
@@ -171,6 +173,155 @@ fn sample_state() -> BotPersistentState {
     );
 
     state
+}
+
+#[tokio::test]
+async fn quiet_periods_survive_legacy_migration_sqlite_and_webapp_reads() {
+    use dtek_core::models::QuietHoursRange;
+    use dtek_storage::{PostAppearanceSettingsDto, PostSettingsLoadResult, PostSettingsStore};
+    use serde_json::json;
+
+    let tmp = TempDir::new().unwrap();
+    let store = BotStateSqliteStore::new();
+    let db = tmp.path().join("state.db");
+    let legacy = tmp.path().join("state.json");
+    let input = json!({"Subscriptions": {"sub": {
+        "SubscriptionId": "sub",
+        "OwnerUserId": 123,
+        "ChannelChatId": "123",
+        "PostAppearanceSettings": {
+            "QuietHoursEnabled": true,
+            "QuietHoursRanges": [{"Start": 21, "End": 6}, {"Start": 13, "End": 14}]
+        }
+    }}});
+    std::fs::write(&legacy, input.to_string()).unwrap();
+    let state = store
+        .load_or_migrate_legacy_json(&db, &legacy)
+        .await
+        .unwrap()
+        .unwrap();
+    let settings = state.subscriptions["sub"]
+        .post_appearance_settings
+        .as_ref()
+        .unwrap();
+    assert_eq!(settings.quiet_hours_start, 21);
+    assert_eq!(settings.quiet_hours_end, 6);
+    assert_eq!(
+        settings.quiet_ranges().collect::<Vec<_>>(),
+        [(21, 6), (13, 14)]
+    );
+    let reloaded = store.try_load_state(&db).await.unwrap().unwrap();
+    assert_eq!(
+        reloaded.subscriptions["sub"]
+            .post_appearance_settings
+            .as_ref(),
+        Some(settings)
+    );
+    let PostSettingsLoadResult::Success(info) =
+        PostSettingsStore::new().load(&db, "sub").await.unwrap()
+    else {
+        panic!("missing subscription");
+    };
+    let wire = serde_json::to_value(&info.settings).unwrap();
+    assert_eq!(wire["quietHoursEnabled"], true);
+    assert_eq!(wire["quietHoursStart"], 21);
+    assert_eq!(wire["quietHoursEnd"], 6);
+    assert_eq!(
+        wire["quietHoursRanges"],
+        json!([{"start": 21, "end": 6}, {"start": 13, "end": 14}])
+    );
+
+    let dto: PostAppearanceSettingsDto = serde_json::from_value(json!({
+        "quietHoursStart": 10,
+        "quietHoursEnd": 11,
+        "quietHoursRanges": [{"start": 20, "end": 9}, {"start": 9, "end": 11}]
+    }))
+    .unwrap();
+    let mut settings = PostAppearanceSettings::from(dto);
+    assert_eq!(
+        (settings.quiet_hours_start, settings.quiet_hours_end),
+        (20, 9)
+    );
+    settings.quiet_hours_ranges[0] = QuietHoursRange { start: 18, end: 7 };
+    let dto = PostAppearanceSettingsDto::from(&settings);
+    assert_eq!((dto.quiet_hours_start, dto.quiet_hours_end), (18, 7));
+    assert_eq!(dto.quiet_hours_ranges, settings.quiet_hours_ranges);
+    let old: PostAppearanceSettingsDto = serde_json::from_value(json!({
+        "quietHoursStart": 23, "quietHoursEnd": 5
+    }))
+    .unwrap();
+    let legacy = PostAppearanceSettings::from(old);
+    assert_eq!(legacy.quiet_ranges().collect::<Vec<_>>(), [(23, 5)]);
+}
+
+#[tokio::test]
+async fn upgrade_preserves_existing_messages_preferences_and_pending_changes() {
+    let tmp = TempDir::new().unwrap();
+    let db = tmp.path().join("state.db");
+    BotStateSqliteStore::new()
+        .save_state(&db, &sample_state(), None)
+        .await
+        .unwrap();
+    BotDataApiStateStore::new()
+        .initialize_change_feed(&db)
+        .await
+        .unwrap();
+    // Recreate the pre-upgrade schema and a settings object from the old Mini App.
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch(
+            r#"ALTER TABLE setup_sessions DROP COLUMN setup_attempt_id;
+               ALTER TABLE subscriptions DROP COLUMN setup_attempt_id;
+               DROP TABLE setup_attempts;
+               DROP TABLE queue_alerts;
+               ALTER TABLE bot_change_inbox DROP COLUMN enqueued_at;
+               INSERT INTO bot_change_inbox(scope,kind,target,version) VALUES('test','regional','kyiv',7);
+               UPDATE subscriptions SET post_appearance_settings_json =
+                 '{"imageTemplateId":"dark","quietHoursEnabled":true,"quietHoursStart":23,"quietHoursEnd":5}';"#,
+        )
+        .unwrap();
+
+    for _ in 0..2 {
+        let store = BotStateSqliteStore::new();
+        let loaded = store.try_load_state(&db).await.unwrap().unwrap();
+        let sub = &loaded.subscriptions["sub-1"];
+        assert!(sub.delete_old_message_on_schedule_update);
+        let day = &sub.day_messages["1711238400"];
+        assert_eq!(day.message_id, 99);
+        assert_eq!(day.manual_reply_message_id, Some(100));
+        assert_eq!(
+            day.pending_publish_operation_key.as_deref(),
+            Some("pending-op")
+        );
+        let settings = sub.post_appearance_settings.as_ref().unwrap();
+        assert_eq!(settings.image_template_id, "dark");
+        assert_eq!(settings.quiet_ranges().collect::<Vec<_>>(), [(23, 5)]);
+        assert!(!settings.show_change_intervals);
+        assert_eq!(settings.emergency_delete_minutes, 0);
+        assert!(settings.selected_group_keys.is_empty());
+        BotDataApiStateStore::new()
+            .initialize_change_feed(&db)
+            .await
+            .unwrap();
+        ScheduleDeliveryMetricsStore::new()
+            .initialize(&db)
+            .await
+            .unwrap();
+        assert!(HouseOutageNotificationStore::new()
+            .due_expiries(&db, 101, Utc::now())
+            .await
+            .unwrap()
+            .is_empty());
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let version: i64 = conn
+            .query_row(
+                "SELECT version FROM bot_change_inbox WHERE target='kyiv'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(version, 7);
+    }
 }
 
 #[tokio::test]
@@ -278,6 +429,12 @@ async fn bot_state_full_incremental_funnel_receipts_and_legacy_migrations() {
             .reminder_minutes,
         15
     );
+    let prefs = loaded.setup_sessions["101:101"]
+        .web_app_preferences
+        .as_ref()
+        .unwrap();
+    assert_eq!(prefs.show_address_line, Some(true));
+    assert_eq!(prefs.custom_address_text.as_deref(), Some("Дім"));
     assert!(loaded.source_sync_regions["kyiv"].is_unavailable);
 
     // Failed Data API status transition validation rolls back entire state transaction!
@@ -1483,8 +1640,15 @@ async fn house_outage_reminders_metrics_and_assistant_context() {
         AssistantConversationContextStore::load(&ctx_db, 123, "SCOPE1", now + Duration::hours(1))
             .await
             .unwrap(),
-        Some(stored)
+        Some(stored.clone())
     );
+    // A reset does not reach historical backups. Rehearse restoring one on
+    // another path, without ever opening a real user database.
+    let backup = tmp.path().join("before-reset.sqlite");
+    rusqlite::Connection::open(&ctx_db)
+        .unwrap()
+        .execute("VACUUM INTO ?1", [backup.to_str().unwrap()])
+        .unwrap();
     // Wrong scope / expired / reset returns None
     assert!(
         AssistantConversationContextStore::load(&ctx_db, 123, "OTHER", now)
@@ -1506,6 +1670,24 @@ async fn house_outage_reminders_metrics_and_assistant_context() {
         .unwrap();
     assert!(
         AssistantConversationContextStore::load(&ctx_db, 123, "SCOPE1", now)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let restored = tmp.path().join("restored-context.sqlite");
+    std::fs::copy(&backup, &restored).unwrap();
+    assert_eq!(
+        AssistantConversationContextStore::load(&restored, 123, "SCOPE1", now)
+            .await
+            .unwrap(),
+        Some(stored)
+    );
+    // Reapply the reset on the isolated restore before using its contents.
+    AssistantConversationContextStore::delete(&restored, 123)
+        .await
+        .unwrap();
+    assert!(
+        AssistantConversationContextStore::load(&restored, 123, "SCOPE1", now)
             .await
             .unwrap()
             .is_none()

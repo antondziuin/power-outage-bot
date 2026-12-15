@@ -7,7 +7,7 @@ const source = fs.readFileSync(path.join(__dirname, '../wwwroot/template-editor-
 const token = 'A'.repeat(43);
 const html = '<!doctype html><html><body><main>{{schedule}}</main></body></html>';
 
-function client({ platform = 'android', version = true, https = true, request, presetId = 'custom' } = {}) {
+function client({ platform = 'android', version = true, https = true, request, presetId = 'custom', grant, preferBotTemplate } = {}) {
   const requests = [], statuses = [], opened = [], native = [];
   let template = { html, scope: 'address', filename: 'my-template.html', presetId };
   const tg = { platform, openLink(url, options) { opened.push({ url, options, native: true }); },
@@ -17,7 +17,7 @@ function client({ platform = 'android', version = true, https = true, request, p
   const context = vm.createContext({ window, URL, TextEncoder, AbortController });
   vm.runInContext(source, context);
   const transfer = window.TemplateEditorTransfer.create({
-    apiBase: '/api-stage', subscriptionId: 'owner/exact', getTemplate: () => template,
+    apiBase: '/api-stage', subscriptionId: 'owner/exact', getTemplate: () => template, grant, preferBotTemplate,
     request: async (url, options) => {
       requests.push({ url, options });
       return request ? request(url, options, requests.length)
@@ -53,6 +53,32 @@ test('The GPT capability is transferred separately in the editor fragment and ne
   assert.equal(url.searchParams.has('assistant'), false);
   assert.doesNotMatch(ready.downloadUrl, new RegExp(assistantToken));
   assert.equal(form.requests[0].options.body.includes(assistantToken), false);
+});
+
+test('Reopening the current bot design bypasses cached HTML without losing a deliberate draft transfer', async () => {
+  let current = true;
+  const grant = 'G'.repeat(43);
+  const form = client({ grant: () => grant, presetId: 'standard', preferBotTemplate: () => current });
+  const prepared = await form.transfer.prepare();
+  const direct = form.transfer.openEditor();
+  assert.equal(direct.editorUrl, 'https://bot.example.test/template-editor.html?scope=address#grant=' + grant);
+  assert.equal(form.statuses.at(-1).detail.editorUrl, direct.editorUrl);
+  current = false;
+  assert.equal(form.transfer.openEditor().editorUrl, prepared.editorUrl);
+  assert.match(prepared.editorUrl, /#draft=/);
+  assert.equal(form.requests.length, 1);
+});
+
+test('A slow preparation cannot replace the link for the current bot design', async () => {
+  let release;
+  const form = client({ grant: 'G'.repeat(43), preferBotTemplate: () => true,
+    request: () => new Promise(resolve => { release = resolve; }) });
+  const pending = form.transfer.prepare();
+  const opened = form.transfer.openEditor();
+  release(new Response(JSON.stringify({ token, expiresAt: new Date(Date.now() + 3600000).toISOString() })));
+  assert.equal((await pending).stale, true);
+  assert.equal(form.statuses.at(-1).detail.editorUrl, opened.editorUrl);
+  assert.equal(form.opened.length, 1);
 });
 
 test('Fresh preparation is reused only for the exact HTML, scope and file name', async () => {

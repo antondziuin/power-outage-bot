@@ -57,5 +57,6 @@
         refresh();
         return { refresh, destroy() { for (const remove of listeners) remove(); root.replaceChildren(); } };
     }
-    global.TemplateFieldTags = Object.freeze({ create });
+    const captions = new Map(TOKENS);
+    global.TemplateFieldTags = Object.freeze({ create, caption: token => captions.get(token) });
 })(window);

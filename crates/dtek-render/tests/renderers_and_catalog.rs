@@ -355,6 +355,110 @@ fn markup_layout_intervals_cards_changes_escaping_and_limits() {
 }
 
 #[test]
+fn change_ranges_across_presets_and_custom_markup() {
+    let schedule = |previous: bool| {
+        let mut states = vec!["yes"; 48];
+        if previous {
+            states[12..16].fill("no");
+            states[21..24].fill("maybe");
+        } else {
+            states[21..24].fill("no");
+            states[45..].fill("no");
+        }
+        build_schedule(
+            BTreeMap::from([("GPV1.1", states), ("GPV2.1", vec!["yes"; 48])]),
+            "Приклад області",
+            true,
+            None,
+        )
+    };
+    let now = schedule(false);
+    let changes =
+        CustomScheduleHtmlRenderer::changes_from_schedules(&schedule(true), &now, DAY_MONDAY)
+            .unwrap();
+    for template in ScheduleImageTemplatePresets::all()
+        .iter()
+        .map(|p| p.html.as_str())
+        .chain([BASE_TEMPLATE])
+    {
+        let render = |diff| {
+            CustomScheduleHtmlRenderer::render(template, &now, None, DAY_MONDAY, "", diff).unwrap()
+        };
+        let marked = render(Some(&changes));
+        assert!(marked.contains("class=\"schedule-change-legend\""));
+        assert!(!marked.contains("class=\"delta-time"));
+        assert!(!marked.contains("class=\"delta-row\""));
+        let html = CustomScheduleHtmlRenderer::render_with_intervals(
+            template,
+            &now,
+            None,
+            DAY_MONDAY,
+            "",
+            Some(&changes),
+            true,
+        )
+        .unwrap();
+        for range in ["− 06:00–08:00", "↔ 10:30–12:00", "+ 22:30–24:00"] {
+            assert_eq!(html.matches(range).count(), 1, "{range}");
+        }
+        let original = render(None);
+        assert!(!original.contains("class=\"delta-time"));
+        if template.contains("data-schedule-layout=\"clean\"") {
+            assert!(marked.contains("22:30–24:00"));
+            assert!(original.contains("Без відключень"));
+            assert!(original.contains("22:30–24:00"));
+            assert_eq!(original.matches("class=\"schedule-segment ").count(), 96);
+        }
+    }
+}
+
+#[test]
+fn bolt_keeps_change_details_below_the_personal_and_regional_grid() {
+    let tpl = ScheduleImageTemplatePresets::try_get_html(Some("bolt")).unwrap();
+    let schedule = |state| {
+        build_schedule(
+            BTreeMap::from([("GPV1.1", vec![state; 48]), ("GPV2.1", vec!["yes"; 48])]),
+            "Область",
+            true,
+            None,
+        )
+    };
+    let now = schedule("no");
+    let delta =
+        CustomScheduleHtmlRenderer::changes_from_schedules(&schedule("yes"), &now, DAY_MONDAY)
+            .unwrap();
+    for (group, grid) in [
+        (None, ".schedule-table"),
+        (Some("GPV1.1"), ".schedule-grid"),
+    ] {
+        let html = CustomScheduleHtmlRenderer::render_with_intervals(
+            tpl,
+            &now,
+            group,
+            DAY_MONDAY,
+            "",
+            Some(&delta),
+            true,
+        )
+        .unwrap();
+        let doc = Html::parse_document(&html);
+        let row = doc
+            .select(&Selector::parse(".day-row").unwrap())
+            .next()
+            .unwrap();
+        for selector in [grid, ".day-label", ".schedule-change-legend", ".delta-row"] {
+            assert_eq!(row.select(&Selector::parse(selector).unwrap()).count(), 1);
+        }
+        // Saved copies of the original flex layout need the fix in the shared CSS.
+        assert!(html.contains(".day-row:has(> .day-label){flex-wrap:wrap}"));
+        assert!(html.contains(".day-row>.delta-row{flex:0 0 100%"));
+        assert!(html.contains(".day-row>.schedule-grid~.day-label{display:flex"));
+        assert!(html.contains("--schedule-change-top:83px"));
+        assert!(html.contains("var(--schedule-change-frame,0)"));
+    }
+}
+
+#[test]
 fn concept_layouts_and_radial_svg_geometry() {
     let mut groups = BTreeMap::new();
     groups.insert("GPV1.1", vec!["yes"; 48]);

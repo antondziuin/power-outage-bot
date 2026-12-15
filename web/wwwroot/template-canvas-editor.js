@@ -513,8 +513,11 @@
                 const target = sourceTarget(pathOf(element, source.body), true) || sourceTarget(pathOf(element, source.body), true, 'block');
                 if (!target) return null;
                 target.parentId = parentId;
-                const title = (target.text || '').replace(/\{\{[^}]*\}\}/g, '…').replace(/\s+/g, ' ').trim().slice(0, 64);
-                const item = { id: target.id, label: target.label + (title ? ': ' + title : ''), kind: target.kind,
+                const title = (target.text || '').replace(/\}\}\s+\{\{/g, '}} · {{').replace(/\{\{[^}]*\}\}/g, token => global.TemplateFieldTags?.caption?.(token) || '…')
+                    .replace(/\s+/g, ' ').trim().slice(0, 64);
+                const label = title && target.kind === 'text' && target.text.startsWith('{{') && target.label === 'Напис'
+                    ? title : target.label + (title ? ': ' + title : '');
+                const item = { id: target.id, label, kind: target.kind,
                     parentId, canSelect: true, canReorder: target.canReorder, siblingIndex: [...element.parentElement.children].indexOf(element), target, children: [] };
                 // The runtime schedule is one protected semantic group, never its thousands of cells.
                 for (const child of element.childNodes) {

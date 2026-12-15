@@ -8,6 +8,7 @@ use dtek_core::comparers::{
 };
 use dtek_core::config::TelegramAddressWebAppOptions;
 use dtek_core::proxy::ProviderProxy;
+use dtek_core::schedule::active_group_keys;
 use http::{Method, StatusCode};
 use parking_lot::Mutex;
 use regex::Regex;
@@ -490,37 +491,7 @@ impl DataApiAddressClient {
             .await?;
         require_identity(&response, &source, None, None)?;
 
-        let mut groups: HashSet<String> = HashSet::new();
-        if let Some(names) = response
-            .get("preset")
-            .and_then(|v| v.as_object())
-            .and_then(|p| p.get("sch_names"))
-            .and_then(|v| v.as_object())
-        {
-            for key in names.keys() {
-                if is_valid_group(key) {
-                    groups.insert(key.clone());
-                }
-            }
-        }
-
-        if let Some(data) = response
-            .get("fact")
-            .and_then(|v| v.as_object())
-            .and_then(|f| f.get("data"))
-            .and_then(|v| v.as_object())
-        {
-            for day_val in data.values() {
-                if let Some(day_obj) = day_val.as_object() {
-                    for key in day_obj.keys() {
-                        if is_valid_group(key) {
-                            groups.insert(key.clone());
-                        }
-                    }
-                }
-            }
-        }
-
+        let groups = active_group_keys(&source, &response["fact"], &response["preset"]);
         if groups.is_empty() {
             return Err(DataApiAddressError::unavailable("schedule_pending"));
         }
@@ -1787,22 +1758,31 @@ mod tests {
         let server = MockServer::start().await;
 
         Mock::given(method("GET"))
-            .and(path("/api/integrations/v1/sources/dtek-kyiv/schedule"))
+            .and(path(
+                "/api/integrations/v1/sources/dtek-kyiv-oblast/schedule",
+            ))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "source_id": "dtek-kyiv",
+                "source_id": "dtek-kyiv-oblast",
                 "preset": {
                     "sch_names": {
                         "GPV10.1": "10.1",
-                        "GPV1.10": "1.10",
+                        "GPV9.2": "9.2",
                         "not-a-group": "x"
                     }
                 },
                 "fact": {
                     "data": {
                         "123": {
-                            "GPV2.1": {},
-                            "GPV1.2": {},
-                            "GPV10.1": {}
+                            "GPV2.1": {"1": "yes"},
+                            "GPV1.2": {"1": "no"},
+                            "GPV10.1": {"1": "yes"},
+                            "GPV9.2": {},
+                            "not-a-group": {"1": "no"}
+                        },
+                        "124": {
+                            "GPV1.10": {"1": "yes"},
+                            "GPV2.1": {"1": "no"},
+                            "GPV3.1": null
                         }
                     }
                 }
@@ -1819,13 +1799,98 @@ mod tests {
         let cancel = CancellationToken::new();
 
         let res = client
-            .fetch_group_candidates("kyiv", &opts, &cancel)
+            .fetch_group_candidates("kyiv_obl", &opts, &cancel)
             .await?;
         assert!(res.success);
         assert_eq!(
             res.group_keys,
             vec!["GPV1.2", "GPV1.10", "GPV2.1", "GPV10.1"]
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fetch_group_candidates_uses_published_kyiv_and_dnipro_groups() -> anyhow::Result<()> {
+        let server = MockServer::start().await;
+        let client = DataApiAddressClient::for_http_test(
+            no_redirect_http()?,
+            MAXIMUM_RESPONSE_BYTES,
+            SystemClock::shared(),
+        );
+        let opts = test_options(&server.uri());
+        let cancel = CancellationToken::new();
+        for (region, active, total) in [("kyiv", 60, 120), ("dnipro", 18, 48)] {
+            let source = format!("dtek-{region}");
+            let mut names = json!({});
+            for n in 1..=total / 2 {
+                for suffix in [1, 2] {
+                    names[format!("GPV{n}.{suffix}")] = json!(format!("{n}.{suffix}"));
+                }
+            }
+            let expected: Vec<_> = (1..=active).map(|n| format!("GPV{n}.1")).collect();
+            let mut day = json!({"GPV1.2": {}, "GPV1001.1": {}});
+            for key in &expected {
+                for hour in 1..=24 {
+                    day[key][hour.to_string()] = json!("yes");
+                }
+            }
+            Mock::given(method("GET"))
+                .and(path(format!(
+                    "/api/integrations/v1/sources/{source}/schedule"
+                )))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "source_id": source,
+                    "preset": {"sch_names": names},
+                    "fact": {"data": {"123": day}}
+                })))
+                .mount(&server)
+                .await;
+            let result = client
+                .fetch_group_candidates(region, &opts, &cancel)
+                .await?;
+            assert_eq!(result.group_keys, expected, "{region}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fetch_group_candidates_empty_days_use_only_reliable_presets() -> anyhow::Result<()> {
+        let server = MockServer::start().await;
+        let client = DataApiAddressClient::for_http_test(
+            no_redirect_http()?,
+            MAXIMUM_RESPONSE_BYTES,
+            SystemClock::shared(),
+        );
+        let opts = test_options(&server.uri());
+        let cancel = CancellationToken::new();
+        for (region, source, days) in [
+            ("k", "dtek-kyiv", json!({"123": {"GPV2.1": {}}})),
+            ("dnipro", "dtek-dnipro", json!({})),
+            (
+                "kyiv_obl",
+                "dtek-kyiv-oblast",
+                json!({"123": {"GPV2.1": {}}}),
+            ),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(format!(
+                    "/api/integrations/v1/sources/{source}/schedule"
+                )))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "source_id": source,
+                    "preset": {"sch_names": {"GPV1.2": "1.2", "bad": "x"}},
+                    "fact": {"data": days}
+                })))
+                .mount(&server)
+                .await;
+            let result = client.fetch_group_candidates(region, &opts, &cancel).await;
+            if region == "kyiv_obl" {
+                assert_eq!(result?.group_keys, ["GPV1.2"]);
+            } else {
+                assert!(matches!(result, Err(DataApiAddressError::Unavailable(err))
+                    if err.code == "schedule_pending"));
+            }
+        }
         Ok(())
     }
 

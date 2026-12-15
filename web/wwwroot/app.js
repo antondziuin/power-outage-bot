@@ -96,6 +96,7 @@ const wireCombobox = (input, dropdown, listLabel) => {
   }
 
   dropdown.comboboxInput = input;
+  dropdown.feedback = document.getElementById?.(input.id.replace(/Input$/, 'Result'));
   input.setAttribute('role', 'combobox');
   input.setAttribute('aria-autocomplete', 'list');
   input.setAttribute('aria-expanded', 'false');
@@ -104,6 +105,12 @@ const wireCombobox = (input, dropdown, listLabel) => {
   dropdown.setAttribute('aria-label', listLabel);
   // Picking an option must not take focus from the field: the list would close before the click lands.
   dropdown.addEventListener('pointerdown', (event) => event.preventDefault());
+  // Do not let Enter pick the previous match during the input debounce.
+  input.addEventListener('input', () => {
+    dropdown.dismissed = false;
+    hideDropdown(dropdown);
+  });
+  input.addEventListener('focus', () => { dropdown.dismissed = false; });
   // Leaving the field with Tab closes its list instead of leaving it over the next field.
   input.addEventListener('focusout', () => hideDropdown(dropdown));
 };
@@ -171,6 +178,7 @@ const canRun = !!(
   && statusText
 );
 
+let nativePrimaryBound = false;
 const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
 if (tg) {
   tg.ready();
@@ -332,7 +340,7 @@ const debounce = (fn, delay) => {
   };
 };
 
-const normalizeValue = (value) => (value || '').trim();
+const normalizeValue = (value) => typeof value === 'string' ? value.trim() : '';
 const normalizeSearchText = (value) => normalizeValue(value)
   .toUpperCase()
   .replaceAll('’', '')
@@ -434,12 +442,16 @@ const setStatus = (text, isError = false) => {
 
   statusText.textContent = text || '';
   statusText.classList.toggle('error', !!isError);
+  if (isError && text && document.activeElement !== statusText
+      && (!document.activeElement || document.activeElement === document.body || document.activeElement.disabled)) {
+    statusText.focus?.();
+  }
 };
 
 const extractGroupNumber = (value) => {
   const normalized = normalizeValue(value)
     .toUpperCase()
-    .replace(/^ГРУПА\s*/i, '')
+    .replace(/^(?:ГРУПА|ЧЕРГА)\s*/i, '')
     .replace(/^GPV\s*/i, '');
   const match = normalized.match(/^(\d+)\.(\d+)$/);
   if (!match) {
@@ -472,7 +484,7 @@ const normalizeManualGroupKey = (value) => {
 const extractGroupQuery = (value) => {
   return normalizeValue(value)
     .toUpperCase()
-    .replace(/^ГРУПА\s*/i, '')
+    .replace(/^(?:ГРУПА|ЧЕРГА)\s*/i, '')
     .replace(/^GPV\s*/i, '')
     .trim();
 };
@@ -535,7 +547,7 @@ const isAddressGroupManualStage = () => (
   && state.stage === 'confirmGroup'
   && state.addressGroupMode === 'manual'
 );
-const isGroupInputActive = () => isGroupMode() || isAddressGroupManualStage();
+const isGroupInputActive = () => (isGroupMode() && state.stage === 'form') || isAddressGroupManualStage();
 const canPickGroupNow = () => state.regionId && (!state.requiresCity || !!state.city);
 
 const setFieldVisible = (field, visible) => {
@@ -595,14 +607,7 @@ const renderAddressReview = () => {
     return;
   }
 
-  let text = `Перевірте адресу:\n${buildSelectedAddressLabel()}`;
-  if (state.lines && state.lines.length > 1 && state.selectedLineId) {
-    const active = state.lines.find((l) => l.id === state.selectedLineId) || state.lines[0];
-    const groupName = active.groupLabel || formatGroupDropdownLabel(active.groupKey);
-    text += `\nЛінія живлення: ${active.label} (${groupName})`;
-  }
-  text += '\n\nАдреса вірна?';
-
+  const text = buildSelectedAddressLabel();
   addressReviewText.textContent = text;
 };
 
@@ -611,7 +616,10 @@ const renderLinesSelector = () => {
     return;
   }
 
-  if (state.stage !== 'confirmGroup' || state.addressGroupMode !== 'auto' || !state.lines || state.lines.length <= 1) {
+  const showLines = state.stage === 'confirmGroup' && state.addressGroupMode === 'auto' && state.lines?.length > 1;
+  const lineHelp = document.getElementById?.('lineHelp');
+  if (lineHelp) lineHelp.hidden = !showLines;
+  if (!showLines) {
     groupReviewLinesWrap.hidden = true;
     groupReviewLinesWrap.innerHTML = '';
     return;
@@ -621,7 +629,7 @@ const renderLinesSelector = () => {
   groupReviewLinesWrap.innerHTML = '';
 
   state.lines.forEach((line) => {
-    const isSelected = state.selectedLineId ? state.selectedLineId === line.id : state.autoGroupKey === line.groupKey;
+    const isSelected = state.selectedLineId === line.id;
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = `line-option-btn${isSelected ? ' selected' : ''}`;
@@ -630,6 +638,7 @@ const renderLinesSelector = () => {
     const radioSpan = document.createElement('span');
     radioSpan.className = 'line-radio';
     radioSpan.textContent = isSelected ? '●' : '○';
+    radioSpan.setAttribute('aria-hidden', 'true');
 
     const labelSpan = document.createElement('span');
     labelSpan.className = 'line-label';
@@ -643,15 +652,48 @@ const renderLinesSelector = () => {
     btn.appendChild(labelSpan);
     btn.appendChild(groupSpan);
 
+    const preview = document.createElement('span');
+    preview.className = 'line-preview';
+    const slots = line.comparisonSlots;
+    if (typeof slots === 'string' && /^[012]{48}$/.test(slots)
+        && typeof line.comparisonDay === 'string' && /^(?:0[1-9]|[12]\d|3[01])\.(?:0[1-9]|1[0-2])$/.test(line.comparisonDay)) {
+      const scale = document.createElement('span');
+      scale.className = 'line-scale';
+      scale.setAttribute('aria-hidden', 'true');
+      for (const code of slots) {
+        const segment = document.createElement('span');
+        segment.className = ['available', 'planned', 'possible'][Number(code)];
+        scale.appendChild(segment);
+      }
+      const intervals = [];
+      const time = index => String(Math.floor(index / 2)).padStart(2, '0') + (index % 2 ? ':30' : ':00');
+      for (const [kind, name] of [['1', 'Планові'], ['2', 'Можливі']]) {
+        const periods = [];
+        for (let i = 0; i < slots.length;) {
+          if (slots[i] !== kind) { i++; continue; }
+          const start = i;
+          while (slots[i] === kind) i++;
+          periods.push(time(start) + '–' + time(i));
+        }
+        if (periods.length) intervals.push(name + ' ' + periods.join(', '));
+      }
+      preview.textContent = 'Допис на ' + line.comparisonDay + ' · '
+        + (intervals.join(' · ') || 'Планових вимкнень немає');
+      preview.appendChild(scale);
+    } else {
+      preview.textContent = 'Свіжого графіка для порівняння немає.';
+    }
+    btn.appendChild(preview);
+
     btn.addEventListener('click', () => {
       state.selectedLineId = line.id;
       state.selectedLineLabel = line.label;
       state.autoGroupKey = line.groupKey;
       state.autoGroupLabel = line.groupLabel || formatGroupDropdownLabel(line.groupKey);
       state.groupKey = line.groupKey;
-      renderLinesSelector();
       renderGroupReview();
       updateConfirmState();
+      groupReviewLinesWrap.querySelector?.('[aria-pressed="true"]')?.focus();
     });
 
     groupReviewLinesWrap.appendChild(btn);
@@ -660,42 +702,33 @@ const renderLinesSelector = () => {
 
 const renderGroupReview = () => {
   if (groupReviewAddressText) {
-    groupReviewAddressText.textContent = `Адреса: ${buildSelectedAddressLabel()}`;
+    groupReviewAddressText.textContent = buildSelectedAddressLabel();
   }
 
   if (!groupReviewDetectedText) {
     return;
   }
 
-  const lines = [];
-  if (state.autoGroupResolved) {
-    if (state.lines && state.lines.length > 1) {
-      lines.push(`Будинок підключено до ${state.lines.length} ліній живлення.`);
-      const activeLine = state.lines.find((l) => l.id === state.selectedLineId) || state.lines[0];
-      const activeGroupLabel = activeLine ? (activeLine.groupLabel || formatGroupDropdownLabel(activeLine.groupKey)) : '';
-      lines.push(`Обрано: ${activeLine.label} (${activeGroupLabel}).`);
-      lines.push('Оберіть лінію, якщо потрібна інша:');
-    } else {
-      const autoLabel = state.autoGroupLabel || formatGroupDropdownLabel(state.autoGroupKey);
-      lines.push(`Автовизначена група: ${autoLabel}.`);
-    }
-
-    if (state.addressGroupMode === 'manual') {
-      lines.push('Зараз увімкнено ручний вибір групи.');
-    }
+  if (state.addressGroupMode === 'manual') {
+    groupReviewDetectedText.textContent = state.autoGroupResolved ? '' : 'Групу для цього будинку не знайдено.';
+  } else if (state.lines?.length > 1) {
+    groupReviewDetectedText.textContent = state.selectedLineId ? '' : 'Оберіть свою лінію';
+    groupReviewDetectedText.className = 'sr-only';
   } else {
-    lines.push('Автовизначення групи не спрацювало.');
-    if (normalizeValue(state.autoGroupError)) {
-      lines.push(`Причина: ${normalizeValue(state.autoGroupError)}.`);
+    const label = state.autoGroupLabel || formatGroupDropdownLabel(state.autoGroupKey);
+    const parts = label.match(/^(\D*)(\d+\.\d+)([\s\S]*)$/);
+    if (parts && parts[2] === formatGroupUiValue(state.autoGroupKey)) {
+      // Preserve operator notes such as "потребує підтвердження" as plain text.
+      const number = document.createElement('strong');
+      number.textContent = parts[2];
+      groupReviewDetectedText.replaceChildren(parts[1], number, parts[3]);
+    } else {
+      groupReviewDetectedText.textContent = label;
     }
-    lines.push('Оберіть групу вручну.');
   }
-
-  if (state.addressGroupMode === 'manual' && state.groupKey) {
-    lines.push(`Обрана вручну: ${formatGroupDropdownLabel(state.groupKey)}.`);
+  if (state.addressGroupMode === 'manual' || !(state.lines?.length > 1)) {
+    groupReviewDetectedText.className = 'review-text';
   }
-
-  groupReviewDetectedText.textContent = lines.join('\n');
   renderLinesSelector();
 };
 
@@ -733,7 +766,9 @@ const applyModeVisibility = () => {
   setFieldVisible(groupReviewField, showGroupReview);
 
   if (confirmBtn) {
-    confirmBtn.textContent = groupMode ? 'Підтвердити групу' : 'Перевірити адресу';
+    const wizard = typeof onboardingEnabled !== 'undefined' && onboardingEnabled;
+    confirmBtn.textContent = groupMode ? (wizard ? 'Далі' : 'Підтвердити групу')
+      : (wizard ? 'Знайти групу' : 'Перевірити адресу');
   }
 
   if (groupReviewConfirmBtn) {
@@ -741,7 +776,7 @@ const applyModeVisibility = () => {
       ? 'Підтвердити групу та надіслати'
       : 'Підтвердити та надіслати';
     if (typeof onboardingEnabled !== 'undefined' && onboardingEnabled) {
-      groupReviewConfirmBtn.textContent = 'Далі — куди надсилати';
+      groupReviewConfirmBtn.textContent = 'Далі';
     }
   }
 
@@ -752,8 +787,8 @@ const applyModeVisibility = () => {
       && state.addressGroupMode !== 'manual'
     );
     groupUseManualBtn.textContent = state.lines && state.lines.length > 1
-      ? 'Вказати іншу групу вручну'
-      : 'Вказати групу вручну';
+      ? 'Знаю свою групу'
+      : 'Змінити групу';
   }
 
   if (groupUseAutoBtn) {
@@ -763,8 +798,8 @@ const applyModeVisibility = () => {
       && state.addressGroupMode === 'manual'
     );
     groupUseAutoBtn.textContent = state.lines && state.lines.length > 1
-      ? 'Повернутися до вибору лінії'
-      : 'Використати автовизначення';
+      ? 'Вибрати лінію'
+      : 'Повернути знайдену групу';
   }
 
   if ((inFormStep && groupMode) || showManualGroupField) {
@@ -793,9 +828,20 @@ const updateConfirmState = () => {
     return;
   }
 
+  if (state.stage === 'form') {
+    const needsCity = !state.regionId || (state.requiresCity && !state.city);
+    streetInput.disabled = needsCity;
+    houseInput.disabled = needsCity || !(state.street || state.streetSelected);
+    groupInput.disabled = needsCity;
+    setHint(streetHint, needsCity && isAddressMode());
+    setHint(houseHint, false);
+    setHint(groupHint, needsCity && isGroupMode());
+  } else if (isAddressGroupManualStage()) {
+    groupInput.disabled = false;
+  }
   if (confirmBtn) {
     const readyInForm = isGroupMode()
-      ? (state.regionId && state.groupKey && (!state.requiresCity || state.city))
+      ? (state.regionId && normalizeManualGroupKey(groupInput.value) && (!state.requiresCity || state.city))
       : (state.regionId
         && (state.street || state.streetSelected)
         && state.house
@@ -812,8 +858,8 @@ const updateConfirmState = () => {
     state.stage === 'confirmGroup'
     && isAddressMode()
     && (state.addressGroupMode === 'manual'
-      ? !!normalizeManualGroupKey(groupInput.value || state.groupKey)
-      : state.autoGroupResolved);
+      ? !!normalizeManualGroupKey(groupInput.value)
+      : state.autoGroupResolved && !!state.autoGroupKey && (!(state.lines?.length > 1) || !!state.selectedLineId));
 
   groupReviewConfirmBtn.disabled = !readyInGroupReview;
   if (typeof syncTelegramControls === 'function') syncTelegramControls();
@@ -829,6 +875,42 @@ function setupCapabilities() {
   };
 }
 
+function publicAddressPreferences(destination) {
+  if (destination !== 'chat' || !isAddressMode()) return {};
+  const addressDisplay = firstExisting('addressDisplay')?.value;
+  if (addressDisplay === 'custom') return { addressDisplay, customAddressText: firstExisting('setupAlias')?.value.trim() || '' };
+  return { addressDisplay: addressDisplay === 'full' ? 'full' : 'hidden' };
+}
+
+function aliasError(preferences) {
+  if (preferences.addressDisplay !== 'custom') return '';
+  const name = preferences.customAddressText;
+  if (!name) return 'Введіть назву.';
+  if ([...name].length > 120) return 'Скоротіть назву до 120 символів.';
+  if (/[\u0000-\u001f\u007f-\u009f]/.test(name)) return 'Приберіть із назви службові символи.';
+  return '';
+}
+
+function publicAddressPreview(preferences) {
+  if (preferences.addressDisplay === 'full') return buildSelectedAddressLabel();
+  if (preferences.addressDisplay === 'custom') return aliasError(preferences) || preferences.customAddressText;
+  return 'Без адреси';
+}
+
+function syncPublicAddressChoice() {
+  const preferences = collectSetupPreferences();
+  const active = Boolean(preferences.addressDisplay);
+  const custom = preferences.addressDisplay === 'custom';
+  firstExisting('addressDisplayField').hidden = !active;
+  firstExisting('setupAliasField').hidden = !custom;
+  firstExisting('addressDisplayPreview').textContent = active ? publicAddressPreview(preferences) : '';
+  const needsAlias = Boolean(aliasError(preferences));
+  firstExisting('destinationNextBtn').disabled = needsAlias || state.submitting || state.submissionLocked;
+  firstExisting('setupAlias').required = custom;
+  firstExisting('setupAlias')?.setAttribute?.('aria-invalid', String(needsAlias));
+  syncTelegramControls();
+}
+
 function collectSetupPreferences() {
   const capabilities = setupCapabilities();
   const selectedDestination = document.querySelector('input[name="destination"]:checked')?.value;
@@ -836,9 +918,10 @@ function collectSetupPreferences() {
   // DTEK house reports: every kind, emergency only (no stabilization or planned outages), or none.
   const outageChoice = firstExisting('setupOutageMode')?.value;
   const outageMode = !capabilities.houseOutageNotifications ? 'off'
-    : outageChoice === 'emergency' || outageChoice === 'off' ? outageChoice : 'all';
+    : outageChoice === 'all' || outageChoice === 'off' ? outageChoice : 'emergency';
   return {
     destination: selectedDestination === 'chat' ? 'chat' : 'private',
+    ...publicAddressPreferences(selectedDestination),
     notifyOnScheduleChanges: firstExisting('setupScheduleChanges')?.checked === true,
     notifyOnOutageInfoChanges: outageMode !== 'off',
     dtekOutageEmergencyOnly: outageMode === 'emergency',
@@ -849,47 +932,75 @@ function collectSetupPreferences() {
 
 function showSetupStage(stage) {
   if (state.submitting || state.submissionLocked) return;
+  if (stage === 'notifications' && state.stage === 'destination' && aliasError(collectSetupPreferences())) {
+    syncPublicAddressChoice();
+    firstExisting('setupAlias')?.focus();
+    return;
+  }
   state.stage = stage;
   hideAllDropdowns();
   applyModeVisibility();
   updateConfirmState();
   setStatus('');
+  focusSetupHeading();
+}
+
+function focusSetupHeading() {
   firstExisting('wizardTitle')?.focus({ preventScroll: true });
   window.scrollTo?.({ top: 0, behavior: 'instant' });
 }
 
 function beginSetupPreferences(payload) {
+  const previous = state.pendingSelection;
+  // Consent to print one address or alias never carries over to a different house.
+  if (!previous || ['type', 'regionId', 'city', 'street', 'house'].some(key => previous[key] !== payload[key])) {
+    firstExisting('addressDisplay').value = 'hidden';
+    firstExisting('setupAlias').value = '';
+  }
   state.pendingSelection = payload;
   showSetupStage('destination');
   enableUnsavedConfirmation();
 }
 
 function renderSetupWizard() {
-  if (!onboardingEnabled) return;
   const isDestination = state.stage === 'destination';
   const isNotifications = state.stage === 'notifications';
   const isSummary = state.stage === 'summary';
+  const inReview = state.stage === 'confirmGroup';
+  const fetching = state.stage === 'confirmAddress' && onboardingEnabled;
+  const title = firstExisting('wizardTitle');
+  const description = firstExisting('wizardDescription');
+  const steps = firstExisting('wizardSteps');
+  const step = isDestination ? 2 : isNotifications ? 3 : isSummary ? 4 : 1;
+  const titleByStage = {
+    form: addressOnlySetup ? 'Змінити адресу' : 'Знайти графік',
+    confirmAddress: fetching ? 'Шукаємо групу…' : 'Перевірте адресу',
+    confirmGroup: state.addressGroupMode === 'manual' ? 'Вкажіть групу'
+      : state.lines?.length > 1 ? 'Оберіть лінію живлення' : 'Перевірте групу',
+    destination: 'Куди надсилати графік?',
+    notifications: 'Сповіщення',
+    summary: 'Перевірте налаштування'
+  };
+  if (title) title.textContent = titleByStage[state.stage] || titleByStage.form;
+  if (description) {
+    description.hidden = state.stage !== 'form' || !state.regionId || supportsAddressSelection();
+    description.textContent = description.hidden ? '' : 'Для цього регіону доступний пошук за групою.';
+  }
+  if (steps) steps.hidden = !onboardingEnabled;
+  const modeInput = firstExisting(isGroupMode() ? 'groupMode' : 'addressMode');
+  if (modeInput) modeInput.checked = true;
+  if (addressReviewNextBtn) addressReviewNextBtn.hidden = fetching;
+  if (inReview && groupReviewBackBtn) groupReviewBackBtn.textContent = onboardingEnabled ? 'Змінити адресу' : 'Назад';
+  if (!onboardingEnabled) return;
   setFieldVisible(destinationStep, isDestination);
   setFieldVisible(notificationsStep, isNotifications);
   setFieldVisible(summaryStep, isSummary);
-  const step = isDestination ? 2 : isNotifications ? 3 : isSummary ? 4 : 1;
-  const titles = ['Знайдемо ваш графік', 'Оберіть місце отримання', 'Налаштуйте сповіщення', 'Перевірте та підключіть'];
-  const descriptions = ['Вкажіть адресу. Групу відключень знайдемо автоматично.', 'Особисто для вас або для спільного чату.', 'Оберіть, які повідомлення вам потрібні.', 'Налаштування можна буде змінити в будь-який момент.'];
-  if (isGroupMode()) descriptions[0] = 'Оберіть місцевість і відому вам групу відключень.';
-  firstExisting('wizardEyebrow').textContent = `Крок ${step} із 4`;
-  firstExisting('wizardTitle').textContent = titles[step - 1];
-  firstExisting('wizardDescription').textContent = descriptions[step - 1];
-  const progress = firstExisting('wizardProgress');
-  progress.hidden = false;
-  progress.querySelectorAll('[data-step]').forEach(item => {
-    const active = Number(item.dataset.step) === step;
-    item.classList.toggle('active', active);
-    if (active) item.setAttribute('aria-current', 'step');
-    else item.removeAttribute('aria-current');
-  });
+  firstExisting('wizardEyebrow').textContent = 'Крок ' + step + ' із 4';
+  firstExisting('wizardProgress').value = step;
   const capabilities = setupCapabilities();
   setFieldVisible(firstExisting('setupOutageRow'), capabilities.houseOutageNotifications);
   setFieldVisible(firstExisting('setupReminderRow'), capabilities.scheduleReminders);
+  if (isDestination) syncPublicAddressChoice();
   if (isSummary) renderSetupSummary();
   syncTelegramControls();
 }
@@ -898,31 +1009,44 @@ function renderSetupSummary() {
   const preferences = collectSetupPreferences();
   const summary = firstExisting('setupSummary');
   summary.replaceChildren();
-  const add = (label, value) => {
+  const add = (label, value, editStage, isPublic = false) => {
     const term = document.createElement('dt');
     const detail = document.createElement('dd');
-    term.textContent = label;
+    if (editStage) {
+      const edit = document.createElement('button');
+      edit.type = 'button';
+      edit.textContent = label;
+      edit.setAttribute('aria-label', 'Змінити — ' + label);
+      edit.addEventListener('click', () => showSetupStage(editStage));
+      term.className = 'editable';
+      term.append(edit);
+    } else {
+      term.textContent = label;
+    }
     detail.textContent = value;
+    if (isPublic) detail.className = 'public';
     summary.append(term, detail);
   };
-  add(isGroupMode() ? 'Місцевість' : 'Адреса', buildSelectedAddressLabel());
-  add('Група', formatGroupDropdownLabel(state.pendingSelection?.groupKey || state.groupKey));
-  if (isAddressMode() && state.selectedLineLabel) add('Лінія живлення', state.selectedLineLabel);
-  add('Куди надсилати', preferences.destination === 'chat' ? 'У групу або канал — підключимо в боті' : 'В особистий чат із ботом');
-  add('Зміни графіка', preferences.notifyOnScheduleChanges ? 'Сповіщати' : 'Без окремих сповіщень');
-  if (setupCapabilities().houseOutageNotifications) add('Повідомлення ДТЕК', !preferences.notifyOnOutageInfoChanges ? 'Не надсилати'
-    : preferences.dtekOutageEmergencyOnly ? 'Лише аварійні' : 'Усі: аварійні, стабілізаційні та планові');
-  if (setupCapabilities().scheduleReminders) add('Нагадування', preferences.reminderMinutes ? `За ${preferences.reminderMinutes} хвилин` : 'Вимкнено');
-  add('Попередні графіки', preferences.deleteOldMessageOnScheduleUpdate ? 'Видаляти після оновлення' : 'Залишати в чаті');
+  add(isGroupMode() ? 'Регіон' : 'Адреса', buildSelectedAddressLabel(), 'form');
+  add('Група', formatGroupUiValue(state.pendingSelection?.groupKey || state.groupKey),
+    isAddressMode() ? 'confirmGroup' : undefined);
+  if (isAddressMode() && state.addressGroupMode !== 'manual' && state.selectedLineLabel) add('Лінія', state.selectedLineLabel);
+  add('Куди', preferences.destination === 'chat' ? 'Група або канал' : 'Мені в боті', 'destination');
+  if (preferences.addressDisplay) add('У дописі', publicAddressPreview(preferences), null, true);
+  add('Зміни графіка', preferences.notifyOnScheduleChanges ? 'Сповіщати окремо' : 'Без окремих сповіщень', 'notifications');
+  if (setupCapabilities().houseOutageNotifications) add('ДТЕК', !preferences.notifyOnOutageInfoChanges ? 'Не надсилати'
+    : preferences.dtekOutageEmergencyOnly ? 'Лише аварійні' : 'Усі вимкнення');
+  if (setupCapabilities().scheduleReminders) add('Нагадування', preferences.reminderMinutes ? 'За ' + preferences.reminderMinutes + ' хв' : 'Вимкнено');
+  add('Попередня версія за день', preferences.deleteOldMessageOnScheduleUpdate ? 'Видаляти' : 'Залишати');
   firstExisting('setupFinishHint').textContent = preferences.destination === 'chat'
-    ? 'Після збереження поверніться до бота. Він допоможе додати себе в потрібний чат і перевірить права на надсилання.'
-    : 'Бот збереже адресу та надсилатиме графіки сюди, щойно вони будуть доступні.';
-  setupSaveBtn.textContent = preferences.destination === 'chat' ? 'Зберегти й підключити чат' : 'Підключити графіки';
+    ? 'Після збереження поверніться до бота, щоб підключити чат.'
+    : '';
+  setupSaveBtn.textContent = preferences.destination === 'chat' ? 'Зберегти' : 'Підключити';
 }
 
 function goBackInSetup() {
   if (state.submitting || state.submissionLocked) return;
-  const previous = { confirmAddress: 'form', confirmGroup: 'confirmAddress',
+  const previous = { confirmAddress: 'form', confirmGroup: onboardingEnabled ? 'form' : 'confirmAddress',
     destination: isGroupMode() ? 'form' : 'confirmGroup', notifications: 'destination', summary: 'notifications' };
   if (previous[state.stage]) {
     state.addressReviewToken += 1;
@@ -943,6 +1067,11 @@ function setupPrimaryButton() {
 function syncTelegramControls() {
   if (!tg) return;
   try {
+    if (window.TelegramWebAppRequest.authenticationRequired) {
+      tg.MainButton?.hide?.();
+      tg.BackButton?.hide?.();
+      return;
+    }
     if (!tg.isVersionAtLeast || tg.isVersionAtLeast('6.1')) {
       if (state.stage !== 'form' && !state.submitting && !state.submissionLocked) tg.BackButton?.show();
       else tg.BackButton?.hide();
@@ -951,9 +1080,15 @@ function syncTelegramControls() {
     if (!button || !tg.MainButton?.setParams) return;
     if (!state.submitting) tg.MainButton.hideProgress?.();
     tg.MainButton.setParams({ text: button.textContent, is_visible: true, is_active: !button.disabled && !state.submitting });
+    // Telegram draws its own primary action below the mobile WebView. Keep the
+    // page button on desktop, in previews and when the bridge could not show it.
+    const nativeMobile = nativePrimaryBound && ['android', 'android_x', 'ios'].includes(tg.platform)
+      && tg.MainButton.isVisible === true && (!tg.isVersionAtLeast || tg.isVersionAtLeast('6.1'));
+    document.body?.classList?.toggle('native-actions', nativeMobile);
     if (state.submitting) tg.MainButton.showProgress?.(false);
   } catch {
-    // All navigation remains available in the page on older Telegram clients.
+    // Restore the in-page actions even if the native button worked on a previous step.
+    document.body?.classList?.remove?.('native-actions');
   }
 }
 
@@ -964,11 +1099,15 @@ function enableUnsavedConfirmation() {
 }
 
 async function saveSetupWizard() {
-  if (!state.pendingSelection || state.submitting) return;
-  await sendPayloadToTelegram(state.submissionPayload || {
-    ...state.pendingSelection,
-    setupPreferences: collectSetupPreferences()
-  });
+  if (state.stage !== 'summary' || !state.pendingSelection || state.submitting) return;
+  if (state.submissionPayload) return sendPayloadToTelegram(state.submissionPayload);
+  const setupPreferences = collectSetupPreferences();
+  if (aliasError(setupPreferences)) {
+    showSetupStage('destination');
+    firstExisting('setupAlias')?.focus();
+    return;
+  }
+  await sendPayloadToTelegram({ ...state.pendingSelection, setupPreferences });
 }
 
 // A background request does not cover the form with the loading overlay.
@@ -1042,6 +1181,7 @@ const hideDropdown = (dropdown) => {
   }
 
   dropdown.hidden = true;
+  if (dropdown.feedback) dropdown.feedback.textContent = '';
   dropdown.comboboxInput?.setAttribute('aria-expanded', 'false');
   dropdown.comboboxInput?.removeAttribute('aria-activedescendant');
 };
@@ -1091,9 +1231,21 @@ const renderDropdown = (dropdown, items, onSelect, getLabel = (value) => value) 
     return;
   }
 
+  const input = dropdown.comboboxInput;
+  // A delayed search must not reopen the list after Tab, a mode change or Back.
+  if (dropdown.dismissed || (input && document.activeElement && document.activeElement !== input)) {
+    hideDropdown(dropdown);
+    return;
+  }
   dropdown.innerHTML = '';
+  if (dropdown.feedback) dropdown.feedback.textContent = '';
   if (!items.length) {
     hideDropdown(dropdown);
+    if (dropdown.feedback && input?.value.trim()) {
+      dropdown.feedback.textContent = input.id === 'groupInput'
+        ? 'Такої групи у списку немає. Перевірте номер.'
+        : 'Нічого не знайдено. Спробуйте інший запис.';
+    }
     return;
   }
 
@@ -1193,19 +1345,22 @@ const loadRegions = async () => {
   setStatus('Завантажую регіони...');
   const regions = await fetchJson(`${apiBase}/regions`);
   state.regions = Array.isArray(regions)
-    ? regions.filter(region => !addressOnlySetup || region.capabilities?.addressSelection !== false)
+    ? regions.filter(region => typeof region?.id === 'string' && region.id.trim()
+      && (!addressOnlySetup || region.capabilities?.addressSelection !== false))
     : [];
 
   regionSelect.innerHTML = '';
   state.regions.forEach((region) => {
     const option = document.createElement('option');
     option.value = region.id;
-    option.textContent = region.name;
+    option.textContent = typeof region.name === 'string' && region.name.trim() ? region.name : region.id;
     regionSelect.appendChild(option);
   });
 
   setStatus('');
-  if (state.regions.length > 0) {
+  if (state.regions.length === 0) {
+    setStatus('Немає доступних регіонів. Спробуйте відкрити форму пізніше.', true);
+  } else {
     // Most subscribers are in Kyiv; the list itself stays alphabetical, so preselect it explicitly.
     const initial = state.regions.find((region) => region.id === DefaultRegionId) ?? state.regions[0];
     regionSelect.value = initial.id;
@@ -1238,6 +1393,7 @@ const applyRegionSelection = (regionId) => {
 };
 
 const setMode = (modeValue) => {
+  const previousMode = state.mode;
   state.mode = !supportsAddressSelection() || (!addressOnlySetup && modeValue === 'group') ? 'group' : 'address';
   modeSelect.value = state.mode;
   resetAddressReviewFlow();
@@ -1245,9 +1401,10 @@ const setMode = (modeValue) => {
   hideAllDropdowns();
 
   if (isGroupMode()) {
+    if (previousMode !== state.mode) clearGroupSelection();
     clearStreetSelection();
     clearHouseSelection();
-    setHint(groupHint, true);
+    setHint(groupHint, state.requiresCity && !state.city);
   } else {
     clearGroupSelection();
     setHint(streetHint, state.requiresCity);
@@ -1344,7 +1501,7 @@ const scheduleHouseRetry = (error, sourceKey, token) => {
     houseRetryBtn.textContent = pending ? 'Очікуємо на дані будинків…' : 'Завантаження тимчасово недоступне';
   }
   if (pending) {
-    setStatus('Завантажуємо будинки цієї вулиці. Список оновиться автоматично — адресу повторно обирати не потрібно.');
+    setStatus('Список будинків оновиться автоматично.');
   }
   if (houseRetry.timer !== null) clearTimeout(houseRetry.timer);
   houseRetry.timer = setTimeout(() => {
@@ -1429,7 +1586,7 @@ const loadHouseCatalog = async () => {
     hideDropdown(houseDropdown);
     scheduleHouseRetry(error, sourceKey, token);
   } finally {
-    if (state.houseCatalogLoadingKey === sourceKey) {
+    if (token === state.houseReqToken && state.houseCatalogLoadingKey === sourceKey) {
       state.houseCatalogLoading = false;
     }
   }
@@ -1540,16 +1697,16 @@ const loadGroups = async () => {
       city: state.requiresCity ? state.city : ''
     });
     const list = await fetchJson(`${apiBase}/groups?${qs}`);
-    if (token !== state.groupReqToken || sourceKey !== buildGroupSourceKey()) {
+    if (token !== state.groupReqToken || sourceKey !== buildGroupSourceKey() || !isGroupInputActive()) {
       return;
     }
 
     state.groupCatalog = Array.isArray(list) ? list : [];
     state.groupCatalogSourceKey = sourceKey;
     state.groupCatalogLoaded = true;
-    applyGroupFilter(query);
+    applyGroupFilter(groupInput.value);
   } catch (error) {
-    if (token !== state.groupReqToken) {
+    if (token !== state.groupReqToken || !isGroupInputActive()) {
       return;
     }
 
@@ -1561,7 +1718,7 @@ const loadGroups = async () => {
     state.groupActive = -1;
     hideDropdown(groupDropdown);
   } finally {
-    if (state.groupCatalogLoadingKey === sourceKey) {
+    if (token === state.groupReqToken && state.groupCatalogLoadingKey === sourceKey) {
       state.groupCatalogLoading = false;
     }
   }
@@ -1604,7 +1761,7 @@ const loadStreetCatalog = () => {
   });
   const loading = fetchJson(`${apiBase}/streets?${qs}`, RequestRetryCount, { background: true })
     .then((list) => {
-      if (sourceKey !== buildStreetSourceKey()) {
+      if (state.streetCatalogLoading !== loading || sourceKey !== buildStreetSourceKey()) {
         return;
       }
 
@@ -1657,7 +1814,7 @@ const loadCities = async () => {
       return;
     }
 
-    state.cityOptions = Array.isArray(list) ? list.slice(0, 18) : [];
+    state.cityOptions = Array.isArray(list) ? list.filter(value => normalizeValue(value)).slice(0, 18) : [];
     state.cityActive = -1;
     renderDropdown(cityDropdown, state.cityOptions, selectCity);
   } catch (error) {
@@ -1734,7 +1891,7 @@ const loadStreets = async () => {
       return;
     }
 
-    state.streetOptions = Array.isArray(list) ? list.slice(0, 20) : [];
+    state.streetOptions = Array.isArray(list) ? list.filter(value => normalizeValue(value) || (value === '' && city)).slice(0, 20) : [];
     state.streetActive = -1;
     renderDropdown(streetDropdown, state.streetOptions, selectStreet, value => value || 'Без назви вулиці');
   } catch (error) {
@@ -1762,6 +1919,14 @@ const applyHouseFilterDebounced = debounce(
   LocalFilterDebounceMs);
 
 const handleArrowNavigation = (event, options, activeIndex, setActive, dropdown, onSelect) => {
+  if (dropdown && event.key === 'Escape' && !event.isComposing) {
+    // An in-flight request or debounce must not reopen a dismissed list.
+    dropdown.dismissed = true;
+    if (dropdown.hidden) return false;
+    event.preventDefault();
+    hideDropdown(dropdown);
+    return true;
+  }
   if (!dropdown || dropdown.hidden || options.length === 0) {
     return false;
   }
@@ -1791,12 +1956,6 @@ const handleArrowNavigation = (event, options, activeIndex, setActive, dropdown,
   if (event.key === 'Enter' && activeIndex >= 0) {
     event.preventDefault();
     onSelect(activeIndex);
-    return true;
-  }
-
-  if (event.key === 'Escape') {
-    event.preventDefault();
-    hideDropdown(dropdown);
     return true;
   }
 
@@ -1903,7 +2062,7 @@ const submitGroupModeSelection = async () => {
     return;
   }
 
-  const normalizedGroupKey = normalizeManualGroupKey(groupInput.value || state.groupKey);
+  const normalizedGroupKey = normalizeManualGroupKey(groupInput.value);
   if (!state.regionId || !normalizedGroupKey || (state.requiresCity && !state.city)) {
     setStatus(
       state.requiresCity && !state.city
@@ -1960,18 +2119,28 @@ const resolveAddressGroupForCurrentAddress = async () => {
       house: state.house
     });
     const result = await fetchJson(`${apiBase}/address-group?${qs}`);
-    const rawLines = Array.isArray(result?.lines) ? result.lines : [];
+    const unresolved = { resolved: false, key: '', label: '', lines: [], error: 'Не вдалося визначити групу за адресою.' };
+    if (result?.resolved === false || (result?.lines != null && !Array.isArray(result.lines))) return unresolved;
+    const rawLines = result?.lines || [];
     const lines = rawLines.map((l, index) => {
       const gKey = normalizeManualGroupKey(l?.groupKey || '');
       return {
-        id: String(l?.id || (index + 1)),
+        id: typeof l?.id === 'string' || Number.isSafeInteger(l?.id) ? String(l.id).trim() : '',
         label: normalizeValue(l?.label) || `Лінія ${index + 1}`,
+        ...(result?.comparison?.slots?.[gKey] ? {
+          comparisonSlots: result.comparison.slots[gKey],
+          comparisonDay: result.comparison.day
+        } : {}),
         groupKey: gKey,
         groupLabel: normalizeValue(l?.groupLabel) || (gKey ? formatGroupDropdownLabel(gKey) : '')
       };
-    }).filter((l) => !!l.groupKey);
+    });
+    // Partial line data must not turn an ambiguous house into a single automatic selection.
+    if (lines.some(line => !line.id || !line.groupKey) || new Set(lines.map(line => line.id)).size !== lines.length)
+      return unresolved;
 
     const normalizedGroupKey = normalizeManualGroupKey(result?.groupKey || '') || (lines.length > 0 ? lines[0].groupKey : '');
+    if (lines.length === 1 && lines[0].groupKey !== normalizedGroupKey) return unresolved;
     const groupLabel = normalizeValue(result?.groupLabel) || (lines.length > 0 ? lines[0].groupLabel : '') || (normalizedGroupKey ? formatGroupDropdownLabel(normalizedGroupKey) : '');
 
     if (normalizedGroupKey || lines.length > 0) {
@@ -2023,15 +2192,18 @@ const openGroupConfirmationStep = async () => {
   state.autoGroupKey = result.key;
   state.autoGroupLabel = result.label;
   state.autoGroupError = result.error;
+  // Only a previous choice among multiple lines represents the user's selection.
+  const chosenLineId = state.lines?.length > 1 ? state.selectedLineId : '';
   state.lines = result.lines || [];
 
   if (state.lines.length > 0) {
-    const selectedLine = state.lines.find((line) => line.id === state.selectedLineId) || state.lines[0];
-    state.selectedLineId = selectedLine.id;
-    state.selectedLineLabel = selectedLine.label;
-    state.autoGroupKey = selectedLine.groupKey;
-    state.autoGroupLabel = selectedLine.groupLabel;
-    state.groupKey = selectedLine.groupKey;
+    const selectedLine = state.lines.find(line => line.id === chosenLineId)
+      || (state.lines.length === 1 ? state.lines[0] : null);
+    state.selectedLineId = selectedLine?.id || '';
+    state.selectedLineLabel = selectedLine?.label || '';
+    state.autoGroupKey = selectedLine?.groupKey || '';
+    state.autoGroupLabel = selectedLine?.groupLabel || '';
+    state.groupKey = state.autoGroupKey;
   } else {
     state.selectedLineId = '';
     state.selectedLineLabel = '';
@@ -2044,8 +2216,8 @@ const openGroupConfirmationStep = async () => {
   } else {
     state.addressGroupMode = 'manual';
     clearGroupSelection();
-    setStatus('Автовизначення не спрацювало. Оберіть групу вручну.');
-    await loadGroups();
+    setStatus('');
+    void loadGroups();
   }
 
   applyModeVisibility();
@@ -2054,15 +2226,25 @@ const openGroupConfirmationStep = async () => {
     addressReviewNextBtn.disabled = false;
   }
   if (typeof syncTelegramControls === 'function') syncTelegramControls();
+  return true;
 };
 
 const enableAddressManualGroupMode = async () => {
   state.addressGroupMode = 'manual';
+  if (state.lines?.length > 1) {
+    // A manual override supersedes the old line, including when navigating back.
+    state.selectedLineId = '';
+    state.selectedLineLabel = '';
+    state.autoGroupKey = '';
+    state.autoGroupLabel = '';
+  }
+  groupInput.value = '';
+  state.groupKey = '';
   if (groupReviewLinesWrap) {
     groupReviewLinesWrap.hidden = true;
   }
   if (!state.groupCatalogLoaded || state.groupCatalogSourceKey !== buildGroupSourceKey()) {
-    await loadGroups();
+    void loadGroups();
   } else {
     applyGroupFilter(groupInput.value);
   }
@@ -2077,14 +2259,8 @@ const enableAddressAutoGroupMode = () => {
   }
 
   state.addressGroupMode = 'auto';
-  if (state.lines && state.lines.length > 0) {
-    const currentLine = state.lines.find((l) => l.id === state.selectedLineId) || state.lines[0];
-    state.selectedLineId = currentLine.id;
-    state.selectedLineLabel = currentLine.label;
-    state.autoGroupKey = currentLine.groupKey;
-    state.autoGroupLabel = currentLine.groupLabel;
-    state.groupKey = currentLine.groupKey;
-  }
+  state.groupKey = state.autoGroupKey;
+  groupInput.value = '';
   hideDropdown(groupDropdown);
   applyModeVisibility();
   updateConfirmState();
@@ -2100,7 +2276,7 @@ const submitAddressAfterGroupConfirmation = async () => {
   let selectedGroupKey = '';
 
   if (selectedGroupMode === 'manual') {
-    const normalizedGroupKey = normalizeManualGroupKey(groupInput.value || state.groupKey);
+    const normalizedGroupKey = normalizeManualGroupKey(groupInput.value);
     if (!normalizedGroupKey) {
       setStatus('Оберіть групу зі списку або введіть у форматі 3.2.', true);
       return;
@@ -2110,6 +2286,10 @@ const submitAddressAfterGroupConfirmation = async () => {
     groupInput.value = formatGroupUiValue(normalizedGroupKey);
     selectedGroupKey = normalizedGroupKey;
   } else {
+    if (state.lines?.length > 1 && !state.lines.some(line => line.id === state.selectedLineId && line.groupKey === state.autoGroupKey)) {
+      setStatus('Спочатку оберіть свою лінію живлення.', true);
+      return;
+    }
     if (!state.autoGroupResolved || !state.autoGroupKey) {
       setStatus('Автовизначення недоступне. Перейдіть на ручний вибір групи.', true);
       return;
@@ -2133,10 +2313,10 @@ const submitAddressAfterGroupConfirmation = async () => {
     ts: Date.now()
   };
 
-  if (state.selectedLineId) {
+  if (selectedGroupMode === 'auto' && state.selectedLineId) {
     payload.lineId = state.selectedLineId;
   }
-  if (state.selectedLineLabel) {
+  if (selectedGroupMode === 'auto' && state.selectedLineLabel) {
     payload.lineLabel = state.selectedLineLabel;
   }
 
@@ -2154,9 +2334,15 @@ const handleConfirmButtonClick = async () => {
   }
 
   openAddressConfirmationStep();
+  if (state.stage !== 'confirmAddress') return;
+  if (!onboardingEnabled || await openGroupConfirmationStep()) focusSetupHeading();
 };
 
 window.addEventListener('telegram-webapp-auth-required', (event) => {
+  state.submissionLocked = true;
+  state.addressReviewToken++;
+  resetHouseRetry();
+  hideAllDropdowns();
   document.querySelectorAll('input, select, button').forEach((element) => { element.disabled = true; });
   setStatus(event.detail.message, true);
   syncTelegramControls();
@@ -2196,6 +2382,17 @@ if (!canRun) {
 
   console.error('Address WebApp init blocked. Missing elements:', missing.join(', '));
 } else {
+  const scheme = window.matchMedia?.('(prefers-color-scheme: dark)');
+  const updateTheme = () => {
+    const dark = tg?.themeParams?.bg_color ? tg.colorScheme === 'dark' : scheme?.matches;
+    document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+  };
+  updateTheme();
+  scheme?.addEventListener?.('change', updateTheme);
+  tg?.onEvent?.('themeChanged', updateTheme);
+
+  firstExisting('destinationStep')?.addEventListener('change', syncPublicAddressChoice);
+  firstExisting('setupAlias')?.addEventListener('input', syncPublicAddressChoice);
   firstExisting('destinationBackBtn')?.addEventListener('click', goBackInSetup);
   firstExisting('destinationNextBtn')?.addEventListener('click', () => showSetupStage('notifications'));
   firstExisting('notificationsBackBtn')?.addEventListener('click', goBackInSetup);
@@ -2206,11 +2403,22 @@ if (!canRun) {
   document.addEventListener('change', enableUnsavedConfirmation);
   try {
     if (tg && (!tg.isVersionAtLeast || tg.isVersionAtLeast('6.1'))) tg.BackButton?.onClick(goBackInSetup);
-    tg?.MainButton?.onClick(() => {
-      const button = setupPrimaryButton();
-      if (button && !button.disabled) button.click();
-    });
+    if (tg?.MainButton?.onClick) {
+      tg.MainButton.onClick(() => {
+        const button = setupPrimaryButton();
+        if (button && !button.disabled && !state.submitting && !window.TelegramWebAppRequest.authenticationRequired)
+          button.click();
+      });
+      nativePrimaryBound = true;
+    }
   } catch { /* In-page controls work on clients without native buttons. */ }
+  document.querySelectorAll('input[name="searchMode"]').forEach(input => {
+    input.addEventListener('change', () => {
+      if (!input.checked) return;
+      modeSelect.value = input.value;
+      modeSelect.dispatchEvent(new Event('change'));
+    });
+  });
   modeSelect.addEventListener('change', (event) => {
     setStatus('');
     setMode(event.target.value);
@@ -2399,28 +2607,14 @@ if (!canRun) {
   });
 
   confirmBtn.addEventListener('click', handleConfirmButtonClick);
-  addressReviewBackBtn.addEventListener('click', () => {
-    state.addressReviewToken += 1;
-    state.stage = 'form';
-    hideAllDropdowns();
-    applyModeVisibility();
-    updateConfirmState();
-    setStatus('');
-  });
+  addressReviewBackBtn.addEventListener('click', goBackInSetup);
   addressReviewNextBtn.addEventListener('click', async () => {
-    await openGroupConfirmationStep();
+    if (await openGroupConfirmationStep()) focusSetupHeading();
   });
-  groupReviewBackBtn.addEventListener('click', () => {
-    state.stage = 'confirmAddress';
-    hideAllDropdowns();
-    applyModeVisibility();
-    updateConfirmState();
-    setStatus('');
-  });
+  groupReviewBackBtn.addEventListener('click', goBackInSetup);
   groupUseManualBtn.addEventListener('click', async () => {
     await enableAddressManualGroupMode();
-    setStatus('Оберіть групу зі списку або введіть у форматі 3.2.');
-    groupInput.focus();
+    if (isAddressGroupManualStage()) groupInput.focus();
   });
   groupUseAutoBtn.addEventListener('click', () => {
     enableAddressAutoGroupMode();

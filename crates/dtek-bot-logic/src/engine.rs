@@ -756,6 +756,117 @@ impl BotEngine {
             });
         }
 
+        // Keep expiry independent of the change feed, including after restart.
+        if self.config.bot.enabled
+            && bot_id > 0
+            && self.ports.ops_store.notice_expiry_store().is_some()
+        {
+            let ports = self.ports.clone();
+            let config = self.config.clone();
+            let token = cancel.clone();
+            tasks.spawn(async move {
+                loop {
+                    tokio::select! {
+                        () = token.cancelled() => break,
+                        result = publication::house_outages::expire_notices(&ports, &config, bot_id, Utc::now()) => {
+                            if let Err(err) = result {
+                                warn!(error_type = err.kind_name(), "Emergency notice expiry tick failed");
+                            }
+                        }
+                    }
+                    tokio::select! {
+                        () = token.cancelled() => break,
+                        () = tokio::time::sleep(std::time::Duration::from_secs(10)) => {}
+                    }
+                }
+            });
+        }
+
+        // The live feed and durable retry loop must share the same target lock.
+        let house_coordinator = Arc::new(HouseOutageCoordinator::new());
+        if self.config.data_api_configured()
+            && self.config.data_api.change_feed_enabled
+            && bot_id > 0
+        {
+            let ports = self.ports.clone();
+            let state = self.state_handle.clone();
+            let config = self.config.clone();
+            let cooldowns = Arc::clone(&shared_cooldowns);
+            let house = Arc::clone(&house_coordinator);
+            let token = cancel.clone();
+            tasks.spawn(async move {
+                let mut cursor = 0;
+                while !token.is_cancelled() {
+                    let ctx = publication::PublishContext::new(
+                        &ports, &state, &config, &cooldowns, crate::ports::SendLane::Background, Utc::now()
+                    );
+                    let result = tokio::select! {
+                        () = token.cancelled() => break,
+                        result = publication::house_outages::retry_due_house_outages(&house, &ctx, &mut cursor) => result,
+                    };
+                    let delay = match result {
+                        Ok(()) => 15,
+                        Err(crate::error::BotLogicError::Cancelled) => break,
+                        Err(crate::error::BotLogicError::DataApi { status_code: Some(429), retry_after_secs, .. }) =>
+                            retry_after_secs.unwrap_or(60).max(30),
+                        Err(err) => {
+                            warn!(error_type = err.kind_name(), "House outage retry tick failed");
+                            60
+                        }
+                    };
+                    tokio::select! {
+                        () = token.cancelled() => break,
+                        () = tokio::time::sleep(std::time::Duration::from_secs(delay)) => {}
+                    }
+                }
+            });
+        }
+
+        // Keep health checks independent of both polling and the event dispatcher.
+        if self.config.bot.enabled
+            && self.config.data_api_configured()
+            && self.config.data_api.change_feed_enabled
+            && bot_id > 0
+            && self.config.bot.admin_user_ids.iter().any(|id| *id > 0)
+        {
+            let ports = self.ports.clone();
+            let state = self.state_handle.clone();
+            let config = self.config.clone();
+            let cooldowns = Arc::clone(&shared_cooldowns);
+            let token = cancel.clone();
+            tasks.spawn(async move {
+                let scope = ChangeFeedRunner::new(
+                    config.state_db_path(),
+                    bot_id,
+                    &config.data_api.base_url,
+                    &config.data_api.service_token,
+                )
+                .scope;
+                loop {
+                    tokio::select! {
+                        ()=token.cancelled()=>break,
+                        ()=tokio::time::sleep(std::time::Duration::from_secs(60))=>{}
+                    }
+                    let ctx = publication::PublishContext::new(
+                        &ports,
+                        &state,
+                        &config,
+                        &cooldowns,
+                        crate::ports::SendLane::Background,
+                        Utc::now(),
+                    );
+                    tokio::select! {
+                        ()=token.cancelled()=>break,
+                        result=publication::health::check_backlog(&ctx,&scope)=> {
+                            if let Err(err)=result {
+                                warn!(error_type=err.kind_name(), "Could not check change backlog");
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
         // 7. DataApiChangeFeed loop
         {
             let ports = self.ports.clone();
@@ -780,7 +891,6 @@ impl BotEngine {
                     &config.data_api.base_url,
                     &config.data_api.service_token,
                 );
-                let house_coordinator = Arc::new(HouseOutageCoordinator::new());
 
                 let handlers = Arc::new(ChangeFeedHandlers::new(
                     {
@@ -794,16 +904,24 @@ impl BotEngine {
                             let state = state.clone();
                             let config = config.clone();
                             async move {
+                                if snapshot_id <= 0 || source_id.trim().is_empty() {
+                                    return Ok(false);
+                                }
                                 if let Some(api) = ports.data_api.as_deref() {
                                     api.invalidate_region_cache(&source_id);
                                 }
-                                state.bump_region_change_epoch(&source_id);
+                                let epoch = (
+                                    state.schedule_change_epoch(),
+                                    state.bump_region_change_epoch(&source_id),
+                                    0,
+                                );
                                 let now_utc = Utc::now();
                                 let prep = regional.lock().await.prepare_regional_change_hint(
                                     &state,
                                     &config,
                                     &source_id,
                                     snapshot_id,
+                                    epoch,
                                     now_utc,
                                 );
                                 if let Some(done) = prep {
@@ -822,6 +940,7 @@ impl BotEngine {
                                         &config,
                                         &source_id,
                                         snapshot_id,
+                                        epoch,
                                         &region,
                                         Utc::now(),
                                     )
@@ -1136,6 +1255,7 @@ impl BotEngine {
 
             match poll_result {
                 Ok(outcome) if outcome.success => {
+                    crate::publication::health::record_poll(Utc::now());
                     let _ = backoff.next_delay(true, None);
                     if !outcome.updates.is_empty() {
                         self.process_update_batch(outcome.updates, bot_id).await;
@@ -1501,7 +1621,9 @@ impl BotEngine {
     ) -> bool {
         let update_id = update.update_id;
         let now = Instant::now();
-        match self.process_single_update(&update, bot_id).await {
+        // Keep the large asynchronous handlers off the stack of every batch/lane.
+        // The handler still runs on this LocalSet and is awaited in order.
+        match Box::pin(self.process_single_update(&update, bot_id)).await {
             Ok(()) => {
                 let mut rt = self.runtime_state.borrow_mut();
                 rt.failure_tracker.reset_if_matching(update_id);
@@ -1621,7 +1743,7 @@ impl BotEngine {
 
         // 3. Inline keyboard callback queries.
         if let Some(callback) = &update.callback_query {
-            return self.handle_callback_query(callback, bot_id).await;
+            return Box::pin(self.handle_callback_query(callback, bot_id)).await;
         }
 
         // 4. Channel posts / edited channel posts (`/link <code>`).
@@ -1630,15 +1752,19 @@ impl BotEngine {
             .as_ref()
             .or(update.edited_channel_post.as_ref())
         {
-            let _ =
-                fsm::handle_channel_link_code(&self.runtime_state, &self.ports, &self.config, post)
-                    .await?;
+            let _ = Box::pin(fsm::handle_channel_link_code(
+                &self.runtime_state,
+                &self.ports,
+                &self.config,
+                post,
+            ))
+            .await?;
             return Ok(());
         }
 
         // 5. Messages (private chat or group/supergroup `/link <code>`).
         if let Some(message) = &update.message {
-            return self.handle_message(message, bot_id).await;
+            return Box::pin(self.handle_message(message, bot_id)).await;
         }
 
         Ok(())
@@ -1981,6 +2107,19 @@ impl BotEngine {
             return Ok(());
         }
 
+        if let Some(voice) = message.voice.as_ref() {
+            if user_id == chat_id && user_id > 0 && message.from.as_ref().is_some_and(|u| !u.is_bot)
+            {
+                let ctx = AssistantContext {
+                    state: &self.runtime_state,
+                    assistant: &self.assistant_runtime,
+                    ports: &self.ports,
+                    config: &self.config,
+                };
+                assistant::mode::handle_voice(ctx, user_id, voice).await?;
+            }
+            return Ok(());
+        }
         let raw_text = message.text.as_deref().unwrap_or("");
         let trimmed = raw_text.trim();
 

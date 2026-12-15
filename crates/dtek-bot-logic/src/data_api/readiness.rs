@@ -351,6 +351,8 @@ pub fn evaluate_publication_readiness(
         };
     }
 
+    // Day availability is regional, but the delivered signature covers only visible groups.
+    let filtered = crate::publication::publish::regional_selection(local, &schedule);
     let group_str = group.as_deref().unwrap_or("");
     for epoch in days {
         let existing = local
@@ -359,12 +361,12 @@ pub fn evaluate_publication_readiness(
             .find(|day| day.day_epoch == epoch);
         let caption = if local.is_all_groups_subscription {
             ScheduleCaptionBuilder::build_all_groups(
-                &schedule,
+                filtered.as_ref().map_or(&schedule, |(root, _)| root),
                 epoch,
                 None,
                 &local.address_label,
                 zone,
-                None,
+                local.post_appearance_settings.as_ref(),
             )
         } else {
             ScheduleCaptionBuilder::build(
@@ -396,7 +398,7 @@ pub fn evaluate_publication_readiness(
             && matches
             && config.bot.skip_publish_when_no_outages
             && !local.is_all_groups_subscription
-            && !caption.has_scheduled_outages
+            && caption.confirms_no_outages()
             && day_label == Some("На завтра")
             && ScheduleCaptionBuilder::any_group_has_outages_for_day(&schedule, epoch)
             && (existing.is_none()
@@ -1229,7 +1231,7 @@ fn is_intentionally_unpublished_day_ready(ctx: &UnpublishedDayCheck<'_>) -> bool
     } = *ctx;
     if !config.bot.skip_publish_when_no_outages
         || local.is_all_groups_subscription
-        || caption.has_scheduled_outages
+        || !caption.confirms_no_outages()
     {
         return false;
     }
@@ -1269,9 +1271,7 @@ fn is_intentionally_unpublished_day_ready(ctx: &UnpublishedDayCheck<'_>) -> bool
         zone,
         local.post_appearance_settings.as_ref(),
     );
-    if !observed.has_schedule_data
-        || observed.has_scheduled_outages
-        || observed.schedule_signature != caption.schedule_signature
+    if !observed.confirms_no_outages() || observed.schedule_signature != caption.schedule_signature
     {
         return false;
     }

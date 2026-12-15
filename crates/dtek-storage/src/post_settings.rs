@@ -1,3 +1,4 @@
+use dtek_core::models::{ChannelSubscriptionState, QuietHoursRange};
 use rusqlite::{params, types::ValueRef};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -33,12 +34,25 @@ pub struct PostAppearanceSettingsDto {
     pub custom_image_template_html: Option<String>,
     #[serde(default)]
     pub show_schedule_changes: bool,
+    #[serde(default, alias = "ShowChangeIntervals")]
+    pub show_change_intervals: bool,
+    /// None respects the template. True frames cells, false underlines them.
     #[serde(default)]
+    pub change_frame: Option<bool>,
+    #[serde(default, alias = "QuietHoursEnabled")]
     pub quiet_hours_enabled: bool,
-    #[serde(default = "default_quiet_start")]
+    #[serde(default = "default_true")]
+    pub emergency_sound_enabled: bool,
+    #[serde(default)]
+    pub emergency_delete_minutes: u16,
+    #[serde(default)]
+    pub selected_group_keys: Vec<String>,
+    #[serde(default = "default_quiet_start", alias = "QuietHoursStart")]
     pub quiet_hours_start: i32,
-    #[serde(default = "default_quiet_end")]
+    #[serde(default = "default_quiet_end", alias = "QuietHoursEnd")]
     pub quiet_hours_end: i32,
+    #[serde(default, alias = "QuietHoursRanges")]
+    pub quiet_hours_ranges: Vec<QuietHoursRange>,
     #[serde(default = "default_true")]
     pub show_date_line: bool,
     #[serde(default = "default_true")]
@@ -89,15 +103,30 @@ pub struct PostAppearanceSettingsDto {
     pub footer_text: Option<String>,
 }
 
+impl PostAppearanceSettingsDto {
+    pub(crate) fn sync_quiet_hours_legacy(&mut self) {
+        if let Some(range) = self.quiet_hours_ranges.first() {
+            self.quiet_hours_start = range.start;
+            self.quiet_hours_end = range.end;
+        }
+    }
+}
+
 impl Default for PostAppearanceSettingsDto {
     fn default() -> Self {
         Self {
             image_template_id: default_image_template_id(),
             custom_image_template_html: None,
             show_schedule_changes: false,
+            show_change_intervals: false,
+            change_frame: None,
+            emergency_sound_enabled: true,
+            emergency_delete_minutes: 0,
+            selected_group_keys: Vec::new(),
             quiet_hours_enabled: false,
             quiet_hours_start: default_quiet_start(),
             quiet_hours_end: default_quiet_end(),
+            quiet_hours_ranges: Vec::new(),
             show_date_line: true,
             show_address_line: true,
             show_group_line: true,
@@ -154,6 +183,8 @@ pub struct SubscriptionPostSettingsInfo {
     pub group_label: Option<String>,
     pub region_id: String,
     pub is_all_groups_subscription: bool,
+    #[serde(default)]
+    pub is_group_only_subscription: bool,
     pub settings: PostAppearanceSettingsDto,
     pub preferences: SubscriptionPreferencesDto,
     pub capabilities: SubscriptionCapabilitiesDto,
@@ -265,13 +296,14 @@ impl PostSettingsStore {
             };
 
             let settings_json = text("post_appearance_settings_json");
-            let settings = if settings_json.trim().is_empty() {
+            let mut settings = if settings_json.trim().is_empty() {
                 PostAppearanceSettingsDto::default()
             } else {
                 serde_json::from_str::<PostAppearanceSettingsDto>(&settings_json)
                     .unwrap_or_default()
             };
 
+            settings.sync_quiet_hours_legacy();
             let region_id = text("region_id");
             let is_all_groups = flag("is_all_groups_subscription", false);
             let house = text("house");
@@ -291,6 +323,12 @@ impl PostSettingsStore {
                 group_label: Some(text("group_label")),
                 region_id: region_id.clone(),
                 is_all_groups_subscription: is_all_groups,
+                is_group_only_subscription: ChannelSubscriptionState::is_group_only_location(
+                    is_all_groups,
+                    &street,
+                    &house,
+                    Some(&text("manual_group_key")),
+                ),
                 settings,
                 preferences: SubscriptionPreferencesDto {
                     enabled: flag("enabled", true),

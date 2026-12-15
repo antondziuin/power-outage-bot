@@ -543,7 +543,10 @@ impl DtekDataApiScheduleAdapter {
                 .as_ref()
                 .is_some_and(|c| c.version == 1 && c.verified)
         {
-            return failed_lookup("Додаткові дані цієї адреси ще перевіряються.");
+            return waiting_lookup(
+                subscription,
+                DtekAddressLookupResult::PENDING_ADDRESS_DETAILS,
+            );
         }
         if sub_type.is_none() {
             if let Some(compat) = subscription
@@ -1075,6 +1078,16 @@ mod tests {
             assert_eq!(merged.snapshot_id, 0);
             assert!(merged.observed_at.is_empty());
         }
+    }
+
+    #[test]
+    fn unverified_building_details_are_deferred_without_a_regional_error() {
+        let mut state = sample_state(&["GPV1.1"]);
+        state["outage"] = json!({});
+        let sub = sample_subscription(state);
+        let lookup = DtekDataApiScheduleAdapter::to_legacy_lookup(&sub, Default::default());
+        assert!(!lookup.success && lookup.is_deferred());
+        assert!(lookup.outage_info.is_none());
     }
 
     #[test]

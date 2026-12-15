@@ -3,13 +3,13 @@
 
     const MAX_CAPTION = 1024;
     const MAX_IMAGE_TEMPLATE_BYTES = 256 * 1024;
-    const IMAGE_TEMPLATE_CONCEPT_IDS = ['timeline', 'agenda', 'radial', 'mosaic'];
+    const IMAGE_TEMPLATE_CONCEPT_IDS = ['clean', 'timeline', 'agenda', 'radial', 'mosaic'];
     const IMAGE_TEMPLATE_PRESET_IDS = ['minimal', 'dark', 'contrast', 'compact', 'bolt', 'intervals', ...IMAGE_TEMPLATE_CONCEPT_IDS];
     const IMAGE_TEMPLATE_IDS = ['standard', 'numeric', ...IMAGE_TEMPLATE_PRESET_IDS, 'custom'];
     const imageTemplateLabel = id => ({ standard: 'Kyiv Digital (стандартний)', numeric: 'Kyiv Digital: групи колонками',
         intervals: 'Kyiv Digital: інтервали відключень',
         minimal: 'Світлий мінімалізм', dark: 'Темний', contrast: 'Високий контраст', compact: 'Компактна таблиця',
-        bolt: 'Стиль ДТЕК', timeline: 'Часові смуги', agenda: 'Список інтервалів', radial: 'Радіальний графік', mosaic: 'Мозаїка годин',
+        bolt: 'Стиль ДТЕК', clean: 'Шкала доби з інтервалами', timeline: 'Часові смуги', agenda: 'Список інтервалів', radial: 'Радіальний графік', mosaic: 'Мозаїка годин',
         custom: 'Власний HTML-шаблон' })[id] || 'Kyiv Digital (стандартний)';
 
     const DEFAULT_PREFIXES = {
@@ -54,25 +54,25 @@
 
     const PRESETS = {
         std: {
-            showDateLine: true, showAddressLine: true, showGroupLine: true,
+            showDateLine: true, showGroupLine: true,
             showOutageTimesLines: true, showOutageInfoLine: true, showUpdateTimeLine: true,
             showWeekday: true, showOutageDuration: false, showTotalOutageHours: false,
             multilineIntervals: false, blankLineBetweenSections: false
         },
         list: {
-            showDateLine: true, showAddressLine: true, showGroupLine: true,
+            showDateLine: true, showGroupLine: true,
             showOutageTimesLines: true, showOutageInfoLine: true, showUpdateTimeLine: true,
             showWeekday: true, showOutageDuration: true, showTotalOutageHours: true,
             multilineIntervals: true, blankLineBetweenSections: true
         },
         channel: {
-            showDateLine: true, showAddressLine: true, showGroupLine: true,
+            showDateLine: true, showGroupLine: true,
             showOutageTimesLines: true, showOutageInfoLine: true, showUpdateTimeLine: false,
             showWeekday: true, showOutageDuration: true, showTotalOutageHours: true,
             multilineIntervals: true, blankLineBetweenSections: true
         },
         compact: {
-            showDateLine: true, showAddressLine: false, showGroupLine: true,
+            showDateLine: true, showGroupLine: true,
             showOutageTimesLines: true, showOutageInfoLine: false, showUpdateTimeLine: false,
             showWeekday: false, showOutageDuration: true, showTotalOutageHours: false,
             multilineIntervals: false, blankLineBetweenSections: false
@@ -83,6 +83,7 @@
     let apiBase = '/api';
     let submitting = false;
     let submissionPayload = null;
+    let submissionDisabledStates = null;
     let previewMode = 'outages'; // 'outages' | 'clear' | 'nodata'
     let step = 0;
     let saved = false;
@@ -100,24 +101,208 @@
     let imageTemplateIdKnown = false;
     // Like imageTemplateId: an older API can omit the option, and a save must then not switch it off.
     let scheduleChangesKnown = false;
-    // Like scheduleChangesKnown: the three quiet-hours fields are sent only by a form that received them.
+    // Preserve settings omitted by an older API until the user changes them.
     let quietHoursKnown = false;
-    const hourLabel = hour => String(hour).padStart(2, '0') + ':00';
-    // The hour lists exist before any saved value is applied to them, whatever runs first.
-    // The form may be an older page without the quiet-hours block: then nothing here runs and nothing is sent.
-    const hasQuietHours = () => Boolean($('quietHoursEnabled') && $('quietHoursStart') && $('quietHoursEnd') && $('quietHoursRange'));
-    function ensureQuietHourOptions() {
-        if (!hasQuietHours()) return;
-        for (const id of ['quietHoursStart', 'quietHoursEnd'])
-            if (typeof $(id).add === 'function' && typeof Option === 'function' && !$(id).options?.length)
-                for (let hour = 0; hour < 24; hour++) $(id).add(new Option(hourLabel(hour), String(hour)));
+    let emergencySoundKnown = false;
+    let expiryKnown = false;
+    let intervalsKnown = false;
+    let shapeKnown = false;
+    let changeFrame = null;
+    function syncChangeShape() {
+        if ($('changeIntervalsOption')) $('changeIntervalsOption').hidden = !intervalsKnown || !$('showScheduleChanges').checked;
+        if (!$('changeShapeOption')) return;
+        const id = $('imageTemplateId').value;
+        const custom = id === 'custom';
+        const radial = id === 'radial' || (custom && window.ScheduleTemplateCore.layoutOf(customImageTemplateHtml || '') === 'radial');
+        $('changeShapeOption').hidden = !shapeKnown || !$('showScheduleChanges').checked || radial;
+        $('changeShapeDefault').hidden = !custom;
+        $('changeShape').value = changeFrame === null && custom ? 'template' : changeFrame ? 'frame' : 'line';
     }
+    function changeShapeCss() {
+        if (changeFrame === null) return '';
+        return 'html body{--schedule-change-frame:' + (changeFrame ? '1' : '0') + '!important}';
+    }
+    let groupChoices = [];
+    let columnTemplates = [];
+    function selectedKeys() {
+        return groupChoices.filter(({ button }) => button.getAttribute('aria-pressed') === 'true').map(({ key }) => key);
+    }
+    function syncGroups(refresh = true) {
+        const keys = selectedKeys();
+        const total = groupChoices.length;
+        subscriptionMeta.groupKeys = keys;
+        subscriptionMeta.selectedGroupsOnly = keys.length < total;
+        $('selectedCount').textContent = keys.length + ' з ' + total;
+        $('groupSelectionError').hidden = keys.length > 0;
+        const tooMany = keys.length > 12 && columnTemplates.length > 0;
+        for (const option of $('imageTemplateId').options || []) {
+            if (!columnTemplates.includes(option.value) || option.value === 'numeric') continue;
+            option.hidden = option.disabled = tooMany;
+        }
+        const hint = $('imageTemplateGroupsHint');
+        if (hint) {
+            hint.hidden = !tooMany;
+            hint.textContent = tooMany ? 'Для шаблонів з колонками виберіть до 12 груп.' : '';
+        }
+        if (tooMany && columnTemplates.includes($('imageTemplateId').value)) {
+            $('imageTemplateId').value = 'standard';
+            $('imageTemplateId').dispatchEvent(new Event('change', { bubbles: true }));
+        }
+        if (refresh) { submissionPayload = null; updatePreview(); updateClosingConfirmation(); }
+    }
+    function initGroups(data) {
+        const picker = $('regionalPicker');
+        if (!picker || !data.isAllGroupsSubscription || !Array.isArray(data.settings?.selectedGroupKeys)
+            || !Array.isArray(data.groupKeys)) return;
+        const keys = [...new Set(data.groupKeys.filter(k => typeof k === 'string' && k.length))];
+        if (!keys.length) return;
+        const savedKeys = new Set(data.settings.selectedGroupKeys);
+        columnTemplates = data.unsuitableImageTemplates || [];
+        const grid = $('regionalGroups');
+        groupChoices = keys.map(key => {
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.textContent = key.replace(/^GPV/i, '');
+            button.setAttribute('aria-pressed', String(!savedKeys.size || savedKeys.has(key)));
+            button.addEventListener('click', () => {
+                button.setAttribute('aria-pressed', String(button.getAttribute('aria-pressed') !== 'true'));
+                syncGroups();
+            });
+            grid.appendChild(button);
+            return { key, button };
+        });
+        for (const [id, checked] of [['pickAll', true], ['pickNone', false]]) {
+            $(id).addEventListener('click', () => {
+                for (const { button } of groupChoices) button.setAttribute('aria-pressed', String(checked));
+                syncGroups();
+            });
+        }
+        picker.hidden = false;
+        picker.open = savedKeys.size > 0 && !selectedKeys().length;
+        syncGroups(false);
+    }
+    const MAX_QUIET_RANGES = 12;
+    let quietRows = [];
+    const hourLabel = hour => String(hour).padStart(2, '0') + ':00';
+    const hasQuietHours = () => Boolean($('quietHoursEnabled') && $('quietHoursStart') && $('quietHoursEnd') && $('quietHoursRange'));
+    const validHour = hour => Number.isInteger(hour) && hour >= 0 && hour < 24;
+    const validRange = range => validHour(range?.start) && validHour(range?.end) && range.start !== range.end;
+    const readQuietRange = row => row.start ? {
+        start: row.start.value === '' ? NaN : Number(row.start.value),
+        end: row.end.value === '' ? NaN : Number(row.end.value)
+    } : row.lastGood;
+
+    function renderQuietRows(ranges, previous = []) {
+        const first = $('quietHoursRow');
+        if (first) $('quietHoursRows')?.replaceChildren?.(first);
+        quietRows = ranges.map((range, index) => {
+            const lastGood = previous[index]?.lastGood || range;
+            // A cached single-row page must not erase additional saved ranges.
+            if (index && !first?.cloneNode) return { lastGood };
+            const row = index ? first.cloneNode(true) : first;
+            const [start, end] = index ? row.querySelectorAll('select') : [$('quietHoursStart'), $('quietHoursEnd')];
+            const remove = index ? row.querySelector('button') : $('quietHoursRemove');
+            const n = index + 1;
+            if (index) {
+                row.id = 'quietHoursRow' + n;
+                start.id = 'quietHoursStart' + n;
+                end.id = 'quietHoursEnd' + n;
+                remove.id = 'quietHoursRemove' + n;
+                start.addEventListener('change', changeQuietHours);
+                end.addEventListener('change', changeQuietHours);
+                remove.addEventListener('click', () => removeQuietRange(index));
+                $('quietHoursRows').append(row);
+            }
+            for (const select of [start, end]) {
+                if (typeof select.add === 'function' && !select.options?.length)
+                    for (let h = 0; h < 24; h++) select.add(new Option(hourLabel(h), String(h)));
+            }
+            start.value = String(range.start);
+            end.value = String(range.end);
+            start.setAttribute?.('aria-label', 'Початок тихих годин, діапазон ' + n);
+            end.setAttribute?.('aria-label', 'Кінець тихих годин, діапазон ' + n);
+            remove?.setAttribute?.('aria-label', 'Видалити діапазон ' + n);
+            return { start, end, remove, lastGood };
+        });
+    }
+
+    function loadQuietHours(settings) {
+        const ranges = Array.isArray(settings.quietHoursRanges)
+            ? settings.quietHoursRanges.filter(validRange).slice(0, MAX_QUIET_RANGES) : [];
+        const pair = { start: settings.quietHoursStart, end: settings.quietHoursEnd };
+        $('quietHoursEnabled').checked = settings.quietHoursEnabled === true;
+        renderQuietRows(ranges.length ? ranges : [validRange(pair) ? pair : { start: 22, end: 7 }]);
+        syncQuietHours();
+    }
+
+    function changeQuietHours() {
+        if (locked) return;
+        quietHoursKnown = true;
+        submissionPayload = null;
+        syncQuietHours();
+        updateClosingConfirmation();
+    }
+
+    function addQuietRange() {
+        if (locked || !$('quietHoursEnabled').checked || quietRows.length >= MAX_QUIET_RANGES || !validateQuietHours(true)) return;
+        const ranges = quietRows.map(readQuietRange);
+        // Suggest a free daytime window. Existing ranges may span midnight.
+        const busy = hour => ranges.some(({ start, end }) => start < end
+            ? hour >= start && hour < end : hour >= start || hour < end);
+        const hours = Array.from({ length: 24 }, (_, i) => (i + 13) % 24);
+        const start = hours.find(h => !busy(h) && !busy((h + 1) % 24))
+            ?? hours.find(h => !busy(h)) ?? 13;
+        const end = (start + (busy((start + 1) % 24) ? 1 : 2)) % 24;
+        renderQuietRows([...ranges, { start, end }]);
+        changeQuietHours();
+        quietRows[quietRows.length - 1].start?.focus?.();
+    }
+
+    function removeQuietRange(index) {
+        if (locked || !$('quietHoursEnabled').checked || quietRows.length < 2) return;
+        const keep = quietRows.filter((_, i) => i !== index);
+        renderQuietRows(keep.map(readQuietRange), keep);
+        changeQuietHours();
+        quietRows[Math.min(index, quietRows.length - 1)].start.focus?.();
+    }
+
     function syncQuietHours() {
         if (!hasQuietHours()) return;
-        ensureQuietHourOptions();
         const enabled = Boolean($('quietHoursEnabled').checked);
-        $('quietHoursStart').disabled = $('quietHoursEnd').disabled = !enabled;
-        $('quietHoursRange').classList.toggle('is-off', !enabled);
+        $('quietHoursRange').hidden = !enabled;
+        for (const row of quietRows) {
+            if (!row.start) continue;
+            const range = readQuietRange(row);
+            if (validRange(range)) row.lastGood = range;
+            else if (!enabled) {
+                row.start.value = String(row.lastGood.start);
+                row.end.value = String(row.lastGood.end);
+            }
+            row.start.disabled = row.end.disabled = !enabled;
+            if (row.remove) row.remove.hidden = quietRows.length < 2;
+        }
+        if ($('quietHoursAdd')) $('quietHoursAdd').hidden = quietRows.length >= MAX_QUIET_RANGES;
+        if ($('quietHoursLimit')) $('quietHoursLimit').hidden = quietRows.length < MAX_QUIET_RANGES;
+        validateQuietHours(false);
+    }
+    function validateQuietHours(focus) {
+        if (!hasQuietHours() || !quietHoursKnown) return true;
+        let invalid;
+        for (const row of quietRows) {
+            if (!row.start) continue;
+            const range = readQuietRange(row);
+            const bad = $('quietHoursEnabled').checked && !validRange(range);
+            row.start.setAttribute?.('aria-invalid', String(bad && !validHour(range.start)));
+            row.end.setAttribute?.('aria-invalid', String(bad && validHour(range.start)));
+            if (bad && !invalid) invalid = validHour(range.start) ? row.end : row.start;
+        }
+        const error = $('quietHoursError');
+        if (error) {
+            error.hidden = !invalid;
+            error.textContent = invalid ? 'Час початку й завершення має відрізнятися.' : '';
+        }
+        if (invalid && focus) invalid.focus?.();
+        return !invalid;
     }
     let imageTemplateHtmlKnown = false;
     let imageTemplateSelectionChanged = false;
@@ -127,10 +312,50 @@
     let templateBuilderBaseId = null;
     let templateBuilderImportPending = false;
     let templateBuilderRevision = 0;
+    let syncBuilderPalettes = null;
+    const builderPast = [], builderFuture = [];
+    // Numeric edits do not reach the HTML until they are valid. Keep the
+    // error through a resize or another visual edit of the same document.
+    const invalidBuilderNumbers = new Set();
+    let previousEdit = null;
+    function syncBuilderActions() {
+        const busy = locked || templateBuilderImportPending;
+        $('builderUndo').disabled = busy || !builderPast.length;
+        $('builderRedo').disabled = busy || !builderFuture.length;
+        syncBuilderPalettes?.(busy || $('applyTemplateBuilder').disabled);
+    }
+    function trackBuilderEdit(html, base, next, field = '') {
+        if (html === null) {
+            builderPast.length = builderFuture.length = 0;
+            previousEdit = null;
+        } else if (next !== html) {
+            const now = Date.now();
+            if (!field || previousEdit?.field !== field || now - previousEdit.at > 700) {
+                builderPast.push({ html, base });
+                if (builderPast.length > 20) builderPast.shift();
+            }
+            previousEdit = { field, at: now };
+            builderFuture.length = 0;
+        }
+        syncBuilderActions();
+    }
+    function travelBuilderHistory(redo) {
+        const from = redo ? builderFuture : builderPast;
+        if (!templateBuilderOpen || locked || templateBuilderImportPending || !from.length) return;
+        const entry = from.pop();
+        (redo ? builderPast : builderFuture).push({ html: templateBuilderDraft, base: templateBuilderBaseId });
+        previousEdit = null;
+        setTemplateBuilderDraft(entry.html, entry.base, false);
+        if ($('applyTemplateBuilder').disabled) setTemplateBuilderTab(true);
+    }
     let templateBuilderTimer = null;
     let templateBuilderWizard = null;
     let templateBuilderTags = null;
     let browserTemplateTransfer = null;
+    let transferRequested = false;
+    // An external editor can commit its own template while this form is still open.
+    let editorSelection = ''; // '' | 'bot' | 'form' | 'ask'
+
     const tg = window.Telegram && window.Telegram.WebApp;
     const preferenceIds = ['enabled', 'notifyOnScheduleChanges', 'notifyOnRestorationTimeChanges',
         'deleteOldMessageOnScheduleUpdate'];
@@ -166,6 +391,11 @@
 
     const $ = id => document.getElementById(id);
 
+    function syncTheme() {
+        const dark = tg?.colorScheme ? tg.colorScheme === 'dark' : window.matchMedia?.('(prefers-color-scheme: dark)').matches;
+        document.documentElement?.setAttribute?.('data-theme', dark ? 'dark' : 'light');
+    }
+
     async function resolveApiPrefix() {
         try {
             const resp = await window.TelegramWebAppRequest.fetch('/api-prefix');
@@ -197,6 +427,7 @@
             }
 
             const data = await resp.json();
+            if (locked || window.TelegramWebAppRequest.authenticationRequired) return;
             imageTemplateDefaultCss = typeof data.imageTemplateDefaultCss === 'string' ? data.imageTemplateDefaultCss : '';
             imageTemplateCatalog = new Map((Array.isArray(data.imageTemplates) ? data.imageTemplates : [])
                 .filter(preset => preset && IMAGE_TEMPLATE_IDS.includes(preset.id) && preset.id !== 'custom' && typeof preset.html === 'string')
@@ -204,6 +435,10 @@
             subscriptionMeta = {
                 addressLabel: data.addressLabel || '',
                 groupKey: data.groupKey || '',
+                isGroupOnlySubscription: data.isGroupOnlySubscription === true,
+                // Older responses can omit groupKey for an unconfirmed personal group.
+                regionalCaption: data.isAllGroupsSubscription === true || (data.isAllGroupsSubscription == null
+                    && Array.isArray(data.groupKeys) && data.groupKeys.length > 1),
                 groupLabel: data.groupLabel || '',
                 isAllGroupsSubscription: typeof data.isAllGroupsSubscription === 'boolean'
                     ? data.isAllGroupsSubscription : !data.groupKey,
@@ -219,12 +454,13 @@
             if (groupsHint) {
                 groupsHint.hidden = unsuitable.length === 0;
                 groupsHint.textContent = unsuitable.length === 0 ? '' : 'У цьому регіоні ' + (subscriptionMeta.groupKeys?.length || 'багато')
-                    + ' груп, тому дизайни з групами в колонках приховано: вони розраховані щонайбільше на 12.';
+                    + ' груп. Шаблони з колонками підтримують до 12.';
             }
 
             $('addressInfo').textContent = data.addressLabel || '';
-            $('destinationInfo').textContent = 'Надсилатимемо: ' + subscriptionMeta.destinationLabel;
+            $('destinationInfo').textContent = subscriptionMeta.destinationLabel;
             loadedPreferences = data.preferences || null;
+            $('progressNotifications').hidden = !loadedPreferences;
             capabilities = data.capabilities || {};
             if (loadedPreferences) {
                 preferenceIds.forEach(id => { $(id).checked = Boolean(loadedPreferences[id]); });
@@ -232,11 +468,14 @@
                 $('reminderMinutes').value = String(loadedPreferences.reminderMinutes || 0);
             }
             populateForm(data.settings || {});
+            initGroups(data);
             $('loadingState').style.display = 'none';
             $('settingsForm').style.display = '';
             updatePreview();
             initialValue = currentValue();
-            showStep(loadedPreferences ? 0 : 1, false);
+            const startInBuilder = params.get('builder') === '1';
+            showStep(startInBuilder || !loadedPreferences ? 1 : 0, false);
+            if (startInBuilder) await openTemplateBuilder();
         } catch (e) {
             showError(e?.status === 401 ? e.message : 'Не вдалося з’єднатися з ботом. Відкрийте форму ще раз.');
         }
@@ -273,39 +512,79 @@
         return JSON.stringify({ settings: collectSettings(), preferences: collectPreferences() });
     }
 
+    function hasBuilderChanges() {
+        return templateBuilderDraft !== null && templateBuilderDraft !== templateBuilderInitialDraft;
+    }
+
+    function syncDraftNotice() {
+        const dirty = hasBuilderChanges();
+        $('draftNotice').hidden = !dirty;
+        $('openTemplateBuilder').textContent = dirty ? 'Продовжити редагування' : 'Відкрити конструктор';
+    }
+
+    function discardDraft() {
+        if (locked || templateBuilderOpen) return;
+        templateBuilderDraft = templateBuilderInitialDraft = templateBuilderBaseId = null;
+        syncDraftNotice();
+        updateClosingConfirmation();
+        $('openTemplateBuilder').focus?.();
+    }
+
     function updateClosingConfirmation() {
         if (!initialValue || saved) return;
-        if (currentValue() !== initialValue || (templateBuilderDraft !== null && templateBuilderDraft !== templateBuilderInitialDraft)) tg?.enableClosingConfirmation?.();
+        if (currentValue() !== initialValue || hasBuilderChanges()) tg?.enableClosingConfirmation?.();
         else tg?.disableClosingConfirmation?.();
     }
 
     function syncPreferences() {
+        $('pauseHint').hidden = $('enabled').checked;
         $('houseOutagesOption').hidden = !capabilities.houseOutageNotifications;
         $('reminderOption').hidden = !capabilities.scheduleReminders;
-        $('restorationOption').hidden = !capabilities.houseOutageNotifications || selectedOutageMode() === 'off';
+        const hideOutageOptions = !capabilities.houseOutageNotifications || selectedOutageMode() === 'off';
+        $('restorationOption').hidden = hideOutageOptions;
+        if ($('emergencyExpiry')) $('emergencyExpiry').hidden = hideOutageOptions || !expiryKnown;
+        if ($('emergencySoundOption')) $('emergencySoundOption').hidden = hideOutageOptions || !emergencySoundKnown;
     }
 
     function renderSummary() {
         const p = collectPreferences();
-        const rows = [['Адреса', subscriptionMeta.addressLabel], ['Куди', subscriptionMeta.destinationLabel]];
-        if (p) {
-            rows.push(['Підключення', p.enabled ? 'Активне' : 'На паузі'],
-                ['Зміни графіка', p.notifyOnScheduleChanges ? 'Сповіщати' : 'Без сповіщень']);
-            if (capabilities.houseOutageNotifications) {
-                rows.push(['Повідомлення ДТЕК', !p.notifyOnOutageInfoChanges ? 'Не надсилати'
-                    : p.dtekOutageEmergencyOnly ? 'Лише аварійні' : 'Усі: аварійні, стабілізаційні та планові']);
-                if (p.notifyOnOutageInfoChanges) rows.push(['Зміни часу відновлення', p.notifyOnRestorationTimeChanges ? 'Сповіщати' : 'Без сповіщень']);
-            }
-            if (capabilities.scheduleReminders) rows.push(['Нагадування', p.reminderMinutes ? 'За ' + p.reminderMinutes + ' хвилин' : 'Вимкнено']);
-            rows.push(['Попередній графік', p.deleteOldMessageOnScheduleUpdate ? 'Видаляти після оновлення' : 'Залишати в чаті']);
-        }
+        const rows = [];
         const appearance = collectSettings();
-        rows.push(['Шаблон зображення', imageTemplateLabel(appearance.imageTemplateId)]);
+        const yesNo = yes => yes ? 'Так' : 'Ні';
+        if (p) {
+            rows.push(['Підключення', p.enabled ? 'Активне' : 'На паузі']);
+            if (p.enabled) {
+                rows.push(['Окремі сповіщення про зміни', yesNo(p.notifyOnScheduleChanges)]);
+                if (capabilities.scheduleReminders)
+                    rows.push(['Нагадування', p.reminderMinutes ? 'За ' + p.reminderMinutes + ' хв' : 'Вимкнено']);
+                if (capabilities.houseOutageNotifications) {
+                    rows.push(['Вимкнення ДТЕК', !p.notifyOnOutageInfoChanges ? 'Вимкнено'
+                        : p.dtekOutageEmergencyOnly ? 'Лише аварійні' : 'Усі типи']);
+                    if (p.notifyOnOutageInfoChanges) {
+                        rows.push(['Зміни часу відновлення', yesNo(p.notifyOnRestorationTimeChanges)]);
+                        if (expiryKnown) rows.push(['Повідомлення про аварії', $('emergencyDeleteMinutes').selectedOptions?.[0]?.textContent || 'Залишати в чаті']);
+                        if (emergencySoundKnown) rows.push(['Звук при аваріях',
+                            appearance.emergencySoundEnabled ? 'Поза тихими годинами' : 'Без звуку']);
+                    }
+                }
+                if (quietHoursKnown) rows.push(['Тихі години', appearance.quietHoursEnabled
+                    ? appearance.quietHoursRanges.map(({ start, end }) => hourLabel(start) + '–' + hourLabel(end)).join(', ') + ' · весь чат'
+                    : 'Вимкнено']);
+                rows.push(['Попередня версія за день', p.deleteOldMessageOnScheduleUpdate ? 'Видаляти' : 'Залишати']);
+            }
+        }
+        if (groupChoices.length) rows.push(['Групи на графіку', $('selectedCount').textContent]);
+        rows.push(['Шаблон', preserveBotTemplate() ? 'Актуальний у боті' : imageTemplateLabel(appearance.imageTemplateId)]);
+        if (shapeKnown && !$('changeShapeOption').hidden)
+            rows.push(['Позначки змін', $('changeShape').selectedOptions?.[0]?.textContent || 'Як у шаблоні']);
+        else if (scheduleChangesKnown) rows.push(['Виділяти зміни', yesNo(appearance.showScheduleChanges)]);
+        if (intervalsKnown && appearance.showScheduleChanges) rows.push(['Список змін під графіком', yesNo(appearance.showChangeIntervals)]);
         const preset = Object.entries(PRESETS).find(([, values]) =>
             Object.entries(values).every(([key, value]) => appearance[key] === value))?.[0];
-        rows.push(['Вигляд повідомлень', ({ std: 'Стандартний', list: 'Наочний списком',
-            channel: 'Для каналу / ОСББ', compact: 'Компактний' })[preset] || 'Власні налаштування']);
-        if (appearance.customAddressText) rows.push(['Назва адреси', appearance.customAddressText]);
+        rows.push(['Підпис', ({ std: 'Стандартний', list: 'Списком',
+            channel: 'Для каналу', compact: 'Короткий' })[preset] || 'Власний']);
+        rows.push(['Адреса в чаті', appearance.showAddressLine === false ? 'Приховано'
+            : appearance.customAddressText || subscriptionMeta.addressLabel]);
         const summary = $('settingsSummary');
         summary.replaceChildren();
         rows.forEach(([label, value]) => {
@@ -322,6 +601,9 @@
         const button = step === 2 ? $('saveBtn') : $('stepNextBtn');
         tg?.MainButton?.setText?.(button.textContent);
         tg?.MainButton?.show?.();
+        const nativeActions = tg?.platform && tg.platform !== 'unknown' && tg?.MainButton?.isVisible
+            && tg.MainButton.onClick && (step === (loadedPreferences ? 0 : 1) || tg?.BackButton?.onClick);
+        $('settingsForm').classList.toggle('native-actions', Boolean(nativeActions));
         if (button.disabled || submitting) tg?.MainButton?.disable?.();
         else tg?.MainButton?.enable?.();
         if (submitting) tg?.MainButton?.showProgress?.();
@@ -341,7 +623,7 @@
         $('stepBackBtn').hidden = step === (loadedPreferences ? 0 : 1);
         $('stepNextBtn').hidden = step === 2;
         $('saveBtn').hidden = step !== 2;
-        $('stepNextBtn').textContent = step === 0 ? 'Далі: вигляд' : 'Далі: перевірити';
+        $('stepNextBtn').textContent = step === 0 ? 'Далі' : 'Перевірити';
         syncPreferences();
         if (step === 2) renderSummary();
         if (focus) {
@@ -352,23 +634,50 @@
         if (step === 1) updateImagePreview();
     }
 
-    function nextStep() {
-        if (!locked && step < 2 && (step !== 1 || validateImageTemplateSelection())) showStep(step + 1);
+    function validateStep(target) {
+        if (target > 0 && loadedPreferences && !validateQuietHours(false)) {
+            showStep(0);
+            validateQuietHours(true);
+            return false;
+        }
+        if (target < 2) return true;
+        if (groupChoices.length && !selectedKeys().length) {
+            showStep(1);
+            $('regionalPicker').open = true;
+            $('pickAll').focus();
+            return false;
+        }
+        const unresolved = hasBuilderChanges() ? 'draftHint' : editorSelection === 'ask' ? 'editorHint'
+            : !validateImageTemplateSelection() ? 'customImageTemplateStatus' : null;
+        if (!unresolved) return true;
+        showStep(1);
+        $(unresolved).focus?.();
+        $(unresolved).scrollIntoView?.({ block: 'center' });
+        return false;
     }
+
+    function navigate(target) {
+        if (locked || templateBuilderOpen || target === step || (!loadedPreferences && target === 0)) return;
+        if (validateStep(target)) showStep(target);
+    }
+
+    function nextStep() { if (step < 2) navigate(step + 1); }
     function previousStep() { if (!locked && step > (loadedPreferences ? 0 : 1)) showStep(step - 1); }
 
     function populateForm(s) {
         cancelImageTemplateRead();
         imageTemplateIdKnown = Object.prototype.hasOwnProperty.call(s, 'imageTemplateId');
+        shapeKnown = Boolean($('changeShape')) && Object.prototype.hasOwnProperty.call(s, 'changeFrame');
+        changeFrame = typeof s.changeFrame === 'boolean' ? s.changeFrame : null;
+        intervalsKnown = Boolean($('showChangeIntervals')) && typeof s.showChangeIntervals === 'boolean';
+        if (intervalsKnown) $('showChangeIntervals').checked = s.showChangeIntervals;
         scheduleChangesKnown = Object.prototype.hasOwnProperty.call(s, 'showScheduleChanges');
+        emergencySoundKnown = Boolean($('emergencySoundEnabled')) && typeof s.emergencySoundEnabled === 'boolean';
+        expiryKnown = Boolean($('emergencyDeleteMinutes')) && Number.isInteger(s.emergencyDeleteMinutes);
+        if (expiryKnown) $('emergencyDeleteMinutes').value = String(s.emergencyDeleteMinutes);
+        if (emergencySoundKnown) $('emergencySoundEnabled').checked = s.emergencySoundEnabled;
         quietHoursKnown = hasQuietHours() && Object.prototype.hasOwnProperty.call(s, 'quietHoursEnabled');
-        if (hasQuietHours()) {
-            ensureQuietHourOptions();
-            $('quietHoursEnabled').checked = s.quietHoursEnabled === true;
-            $('quietHoursStart').value = String(Number.isInteger(s.quietHoursStart) ? s.quietHoursStart : 22);
-            $('quietHoursEnd').value = String(Number.isInteger(s.quietHoursEnd) ? s.quietHoursEnd : 7);
-            syncQuietHours();
-        }
+        if (hasQuietHours()) loadQuietHours(s);
         $('showScheduleChanges').checked = s.showScheduleChanges === true;
         imageTemplateHtmlKnown = Object.prototype.hasOwnProperty.call(s, 'customImageTemplateHtml');
         imageTemplateSelectionChanged = false;
@@ -430,20 +739,39 @@
             $(prefixId).disabled = !$(toggleId).checked;
         });
 
+        // A regional table contains independent schedules. The caption has no common intervals.
+        for (const id of ['showGroupLine', 'showOutageTimesLines', 'showOutageInfoLine', 'possiblePrefix',
+            'totalOutagePrefix', 'showTotalOutageHours', 'showOutageDuration', 'multilineIntervals']) {
+            const row = $(id).closest?.('.option-row, .line-row');
+            if (row) row.hidden = Boolean(subscriptionMeta?.regionalCaption);
+        }
         const timesEnabled = $('showOutageTimesLines').checked;
         $('possiblePrefix').disabled = !timesEnabled;
         $('totalOutagePrefix').disabled = !timesEnabled || !$('showTotalOutageHours').checked;
+        document.querySelectorAll('.emoji-chips').forEach(group => {
+            if (!group.dataset?.target) return;
+            group.querySelectorAll('button').forEach(chip => { chip.disabled = $(group.dataset.target).disabled; });
+        });
     }
 
     function collectSettings() {
         const s = {};
         // An older API can omit these fields; a caption edit must preserve the server's current design.
         if (imageTemplateIdKnown) s.imageTemplateId = $('imageTemplateId').value || 'standard';
+        if (shapeKnown) s.changeFrame = changeFrame;
+        if (intervalsKnown) s.showChangeIntervals = $('showChangeIntervals').checked;
         if (scheduleChangesKnown) s.showScheduleChanges = Boolean($('showScheduleChanges').checked);
+        if (expiryKnown) s.emergencyDeleteMinutes = Number($('emergencyDeleteMinutes').value);
+        if (groupChoices.length) {
+            const keys = selectedKeys();
+            s.selectedGroupKeys = keys.length === groupChoices.length ? [] : keys;
+        }
+        if (emergencySoundKnown) s.emergencySoundEnabled = Boolean($('emergencySoundEnabled').checked);
         if (quietHoursKnown) {
             s.quietHoursEnabled = Boolean($('quietHoursEnabled').checked);
-            s.quietHoursStart = Number($('quietHoursStart').value);
-            s.quietHoursEnd = Number($('quietHoursEnd').value);
+            s.quietHoursRanges = quietRows.map(readQuietRange);
+            s.quietHoursStart = s.quietHoursRanges[0].start;
+            s.quietHoursEnd = s.quietHoursRanges[0].end;
         }
         if (imageTemplateHtmlKnown) s.customImageTemplateHtml = $('imageTemplateId').value !== 'custom'
             && customImageTemplateHtml === rejectedImageTemplateHtml ? null : customImageTemplateHtml;
@@ -460,22 +788,71 @@
         return s;
     }
 
+    function setEditorSelection(choice) {
+        if (locked) return;
+        if (choice === 'bot' && imageTemplateReadPending) cancelImageTemplateRead();
+        editorSelection = choice;
+        submissionPayload = null;
+        $('editorNotice').hidden = false;
+        $('editorHint').textContent = choice === 'ask'
+            ? 'Ви редагували дизайн тут і відкрили сайт. Який шаблон залишити?'
+            : choice === 'bot' ? 'Залишимо актуальний шаблон бота. Тут показано попередній приклад.'
+            : 'Шаблон із цієї форми замінить дизайн у боті.';
+        $('keepBotTemplate').hidden = choice === 'bot';
+        $('keepFormTemplate').hidden = choice === 'form';
+        updateClosingConfirmation();
+    }
+
+    function onExternalEditorOpened() {
+        setEditorSelection(imageTemplateSelectionChanged && editorSelection !== 'bot' ? 'ask' : 'bot');
+    }
+
+    function chooseFormTemplate() {
+        imageTemplateSelectionChanged = true;
+        if (editorSelection) setEditorSelection('form');
+    }
+
+    function preserveBotTemplate() {
+        return editorSelection === 'bot' || Boolean(editorGrant && !editorSelection && !imageTemplateSelectionChanged);
+    }
+
+    function submissionSettings() {
+        const settings = collectSettings();
+        // Omitted keys preserve the bot's latest design at apply time, including saves still in flight.
+        if (preserveBotTemplate()) {
+            delete settings.imageTemplateId;
+            delete settings.customImageTemplateHtml;
+        } else if ((editorGrant || editorSelection) && settings.imageTemplateId !== 'custom') {
+            // A newly selected preset must not overwrite a concurrently edited custom backup.
+            delete settings.customImageTemplateHtml;
+        }
+        return settings;
+    }
+
     function normalizeImageTemplate(text) {
         return window.ScheduleTemplateCore.normalize(text);
     }
 
     function syncImageTemplateControls() {
+        if (imageTemplateReadPending || (!$('browserTools').open && !templateBuilderOpen)) {
+            // A previously prepared URL must not point to a design the user no longer selected.
+            browserTemplateTransfer?.invalidate?.();
+            transferRequested = false;
+            $('templateBrowserLinkWrap').hidden = true;
+            $('templateDownloadStatus').textContent = '';
+        }
         const custom = $('imageTemplateId').value === 'custom';
         $('customImageTemplateControls').hidden = !custom;
-        $('exportImageTemplate').disabled = !customImageTemplateHtml;
-        $('downloadSelectedImageTemplate').disabled = locked || (custom ? !customImageTemplateHtml : !imageTemplateCatalog.has($('imageTemplateId').value));
+        $('openBrowserTemplateEditor').disabled = locked || imageTemplateReadPending;
+        $('exportImageTemplate').disabled = locked || imageTemplateReadPending || !customImageTemplateHtml;
+        $('downloadSelectedImageTemplate').disabled = locked || imageTemplateReadPending || (custom ? !customImageTemplateHtml : !imageTemplateCatalog.has($('imageTemplateId').value));
         const status = $('customImageTemplateStatus');
         status.textContent = imageTemplateReadPending ? 'Завантажую HTML-файл. Зачекайте...'
             : customImageTemplateError || (customImageTemplateHtml
-            ? 'Власний шаблон готовий. Натисніть «Зберегти», щоб застосувати його.'
-            : 'Створіть шаблон у конструкторі або імпортуйте свій HTML-файл.');
+            ? 'Власний шаблон готовий.'
+            : 'Створіть шаблон або імпортуйте HTML.');
         status.className = 'save-status' + (imageTemplateReadPending ? '' : customImageTemplateError ? ' error' : customImageTemplateHtml ? ' ok' : '');
-        if (!locked && !imageTemplateReadPending) {
+        if (!locked && !imageTemplateReadPending && $('browserTools').open) {
             const transfer = getBrowserTemplateTransfer();
             if (browserTemplateData().html) transfer?.prepare();
             else transfer?.invalidate?.();
@@ -484,6 +861,7 @@
 
     function validateImageTemplateSelection() {
         if (imageTemplateReadPending) { syncImageTemplateControls(); return false; }
+        if (preserveBotTemplate()) return true;
         if ($('imageTemplateId').value !== 'custom') return true;
         if (!imageTemplateHtmlKnown && !imageTemplateSelectionChanged) return true;
         if (!customImageTemplateHtml || customImageTemplateError) {
@@ -496,7 +874,9 @@
 
     function cancelImageTemplateRead() {
         imageTemplateReadRevision++;
+        const wasPending = imageTemplateReadPending;
         imageTemplateReadPending = false;
+        if (wasPending) syncImageTemplateControls();
     }
 
     function chooseCustomImageTemplateFile() {
@@ -530,7 +910,7 @@
         setTemplateBuilderTab(true);
         $('templateBuilderSource').focus?.();
         $('templateBuilderSource').select?.();
-        $('templateBuilderStatus').textContent = 'Вставте повний HTML-код замість виділеного через Ctrl+V. Потім натисніть «Використати цей шаблон» і збережіть налаштування.';
+        $('templateBuilderStatus').textContent = 'Вставте повний HTML замість виділеного коду.';
     }
 
     function dragCustomImageTemplate(event) {
@@ -559,9 +939,13 @@
         if (locked) return;
         const file = event.target.files?.[0];
         if (!file) return;
+        if (hasBuilderChanges()) {
+            event.target.value = '';
+            validateStep(2);
+            return;
+        }
         const revision = ++imageTemplateReadRevision;
         imageTemplateReadPending = true;
-        customImageTemplateError = '';
         syncImageTemplateControls();
         try {
             if (file.size > MAX_IMAGE_TEMPLATE_BYTES) throw new Error('Файл шаблону перевищує 256 КіБ.');
@@ -575,7 +959,8 @@
             rejectedImageTemplateHtml = null;
             customImageTemplateError = '';
             $('imageTemplateId').value = 'custom';
-            imageTemplateIdKnown = imageTemplateHtmlKnown = imageTemplateSelectionChanged = true;
+            imageTemplateIdKnown = imageTemplateHtmlKnown = true;
+            chooseFormTemplate();
             submissionPayload = null;
             syncImageTemplateControls();
             $('customImageTemplateStatus').textContent = 'Завантажено: ' + file.name + '. Натисніть «Зберегти», щоб застосувати.';
@@ -583,8 +968,14 @@
         } catch (error) {
             if (locked || revision !== imageTemplateReadRevision) return;
             imageTemplateReadPending = false;
-            customImageTemplateError = error.message || 'Не вдалося завантажити шаблон.';
+            const message = error.message || 'Не вдалося завантажити шаблон.';
+            const retained = customImageTemplateHtml && customImageTemplateHtml !== rejectedImageTemplateHtml;
+            customImageTemplateError = retained ? '' : message;
             syncImageTemplateControls();
+            if (retained) {
+                $('customImageTemplateStatus').textContent = message + ' Залишено попередній шаблон.';
+                $('customImageTemplateStatus').className = 'save-status error';
+            }
         } finally {
             if (revision === imageTemplateReadRevision) {
                 imageTemplateReadPending = false;
@@ -624,14 +1015,9 @@
         if (!subscriptionMeta) return '';
 
         const s = collectSettings();
-        const now = new Date();
-        const dayNames = ['неділя', 'понеділок', 'вівторок', 'середа', 'четвер', "п'ятниця", 'субота'];
-        const dd = String(now.getDate()).padStart(2, '0');
-        const mm = String(now.getMonth() + 1).padStart(2, '0');
-        const yyyy = now.getFullYear();
-        const dateStr = s.showWeekday
-            ? (dd + '.' + mm + '.' + yyyy + ' (' + dayNames[now.getDay()] + ')')
-            : (dd + '.' + mm + '.' + yyyy);
+        const regional = subscriptionMeta.regionalCaption;
+        const { shortDate, weekday, time } = window.ScheduleTemplateCore.sampleDay;
+        const dateStr = s.showWeekday ? shortDate + ' (' + weekday.toLowerCase() + ')' : shortDate;
 
         const headerSection = [];
         const metaSection = [];
@@ -644,25 +1030,26 @@
         }
 
         if (s.showDateLine !== false) {
-            metaSection.push(getPrefix('datePrefix') + ' На сьогодні: ' + dateStr);
+            metaSection.push(getPrefix('datePrefix') + ' ' + dateStr);
         }
 
         if (s.showAddressLine !== false) {
-            const addr = s.customAddressText || subscriptionMeta.addressLabel || 'вул. Прикладна, 1';
-            metaSection.push(getPrefix('addressPrefix') + ' ' + addr);
+            const addr = publicAddressLabel(s.showGroupLine !== false) || (regional ? '' : 'вул. Прикладна, 1');
+            const icon = regional ? $('addressPrefix').value.trim() || '📊' : getPrefix('addressPrefix');
+            if (addr) metaSection.push(icon + ' ' + addr);
         }
 
-        if (s.showGroupLine !== false) {
-            const label = subscriptionMeta.isAllGroupsSubscription ? 'Усі групи'
-                : subscriptionMeta.groupLabel || subscriptionMeta.groupKey || 'Група 1.1';
+        if (!regional && s.showGroupLine !== false) {
+            const label = previewGroupLabel() || 'Група 1.1';
             metaSection.push(getPrefix('groupPrefix') + ' ' + label);
         }
 
         if (previewMode === 'nodata') {
             scheduleSection.push(getPrefix('noDataPrefix') + ' Дані графіка для цієї доби недоступні');
         } else if (previewMode === 'clear') {
-            scheduleSection.push(getPrefix('noOutagePrefix') + ' Відключень за графіком не очікується');
-        } else if (s.showOutageTimesLines !== false) {
+            scheduleSection.push(getPrefix('noOutagePrefix') + (regional
+                ? ' В опублікованих групах відключень не очікується' : ' Відключень за графіком не очікується'));
+        } else if (!regional && s.showOutageTimesLines !== false) {
             const mandatorySlots = [
                 { range: '00:00-04:00', duration: '4 год' },
                 { range: '10:00-14:00', duration: '4 год' },
@@ -680,14 +1067,12 @@
             }
         }
 
-        if (previewMode === 'outages' && s.showOutageInfoLine !== false) {
+        if (!regional && previewMode === 'outages' && s.showOutageInfoLine !== false) {
             detailsSection.push(getPrefix('infoPrefix') + ' Планові роботи до 14:00');
         }
 
         if (s.showUpdateTimeLine !== false) {
-            const hh = String(now.getHours()).padStart(2, '0');
-            const mi = String(now.getMinutes()).padStart(2, '0');
-            detailsSection.push(getPrefix('updateTimePrefix') + ' Оновлено: ' + dd + '.' + mm + '.' + yyyy + ' ' + hh + ':' + mi);
+            detailsSection.push(getPrefix('updateTimePrefix') + ' Оновлено: ' + shortDate + ' ' + time);
         }
 
         if (s.footerText) {
@@ -714,6 +1099,7 @@
             const def = map[btnId];
             const matches = Object.keys(def).every(key => Boolean(s[key]) === Boolean(def[key]));
             $(btnId).classList.toggle('active', matches);
+            $(btnId).setAttribute?.('aria-pressed', String(matches));
         });
     }
 
@@ -730,10 +1116,27 @@
     }
 
     function resetAllToDefaults() {
-        populateForm({});
+        // A style reset must not disclose a hidden address or undo the chat's quiet hours.
+        const current = collectSettings();
+        const retained = { showAddressLine: current.showAddressLine, customAddressText: current.customAddressText };
+        if (shapeKnown) {
+            retained.changeFrame = current.changeFrame;
+            retained.showScheduleChanges = current.showScheduleChanges;
+        }
+        if (intervalsKnown) retained.showChangeIntervals = current.showChangeIntervals;
+        if (expiryKnown) retained.emergencyDeleteMinutes = current.emergencyDeleteMinutes;
+        if (emergencySoundKnown) retained.emergencySoundEnabled = current.emergencySoundEnabled;
+        if (quietHoursKnown) {
+            retained.quietHoursEnabled = current.quietHoursEnabled;
+            retained.quietHoursStart = current.quietHoursStart;
+            retained.quietHoursEnd = current.quietHoursEnd;
+            retained.quietHoursRanges = current.quietHoursRanges;
+        }
+        populateForm(retained);
         templateBuilderDraft = templateBuilderInitialDraft = templateBuilderBaseId = null;
         $('openTemplateBuilder').textContent = 'Відкрити конструктор';
-        imageTemplateIdKnown = imageTemplateHtmlKnown = imageTemplateSelectionChanged = true;
+        imageTemplateIdKnown = imageTemplateHtmlKnown = true;
+        chooseFormTemplate();
         scheduleChangesKnown = true;
         submissionPayload = null;
         updatePreview();
@@ -758,7 +1161,10 @@
     }
 
     function updatePreview() {
+        syncChangeShape();
         updateImagePreview();
+        $('addressVisibility').textContent = publicAddressLabel();
+        syncDraftNotice();
         const text = buildPreview();
         $('previewBubble').textContent = text;
         const len = text.length;
@@ -769,7 +1175,25 @@
         updateClosingConfirmation();
     }
 
+    function previewGroupLabel() {
+        const label = subscriptionMeta?.groupLabel || subscriptionMeta?.groupKey || '';
+        return label.trim().replace(/^(?:(?:GPV|Група|Черга)\s*)?(\d+\.\d+)$/i, 'Група $1');
+    }
+
+    function publicAddressLabel(groupShownSeparately = false) {
+        if (!$('showAddressLine').checked) return '';
+        const alias = $('customAddressText').value.trim();
+        const label = subscriptionMeta?.addressLabel || '';
+        if (alias || !groupShownSeparately || !subscriptionMeta?.isGroupOnlySubscription) return alias || label;
+        // Only the generated suffix, never an address, alias or a different group.
+        const suffix = ', ' + previewGroupLabel();
+        return label.endsWith(suffix) && label.length > suffix.length ? label.slice(0, -suffix.length) : label;
+    }
+
     function updateImagePreview() {
+        // The sample image represents scheduled outages only.
+        $('sampleImage').hidden = previewMode !== 'outages' || Boolean(groupChoices.length && !subscriptionMeta.groupKeys.length);
+        if ($('sampleImage').hidden) return;
         const preview = $('imageTemplatePreview');
         if (!preview?.replaceChildren || !document.createElement) return;
         const id = $('imageTemplateId').value || 'standard';
@@ -784,6 +1208,7 @@
         const description = $('imageTemplateDescription');
         const singleGroup = subscriptionMeta?.isAllGroupsSubscription === false;
         const conceptDescriptions = {
+            clean: 'Шкала доби й точні години під кожною чергою.',
             timeline: singleGroup ? 'Доба на часовій смузі: кожен сегмент — 30 хвилин. Нижче — години з переходами стану.'
                 : 'Окрема часова смуга для кожної групи. Один сегмент дорівнює 30 хвилинам.',
             agenda: singleGroup ? 'Послідовні інтервали зі станом і тривалістю. Сусідні півгодини з однаковим станом об’єднані.'
@@ -802,6 +1227,7 @@
         if (useFrame) {
             const availableWidth = Math.max(1, viewport.clientWidth || (viewport.parentElement?.clientWidth || 344) - 24);
             const conceptHeight = {
+                clean: singleGroup ? 460 : 1960,
                 timeline: singleGroup ? 900 : 1500,
                 agenda: singleGroup ? 1250 : 2100,
                 radial: singleGroup ? 1400 : 2300,
@@ -814,6 +1240,8 @@
             const html = preset?.previewHtml ? protectTemplatePreview(preset.previewHtml)
                 : templateHtml ? buildCustomTemplatePreview(templateHtml, true) : '';
             window.ScheduleTemplateCore.updatePreview(frame, html, { width: previewWidth, availableWidth,
+                crop: preset?.previewHtml ? 'native' : 'custom',
+                nativeGroupKeys: !singleGroup && preset?.previewHtml ? subscriptionMeta?.groupKeys : undefined,
                 height: preset?.previewHtml ? previewHeight : groupPreviewHeight(previewHeight, templateHtml) });
             $('imageTemplatePreviewLabel').textContent = '📊 Приклад: ' + imageTemplateLabel(id);
             return;
@@ -835,15 +1263,24 @@
     }
 
     function buildCustomTemplatePreview(html) {
-        return window.ScheduleTemplateCore.preview(html, { subscriptionMeta, defaultCss: imageTemplateDefaultCss,
-            sampleChanges: Boolean($('showScheduleChanges')?.checked) });
+        const addressLabel = publicAddressLabel(html.replace(/<!--[\s\S]*?-->/g, '').includes('{{group}}'));
+        const groupLabel = previewGroupLabel();
+        return window.ScheduleTemplateCore.preview(html, { subscriptionMeta: { ...subscriptionMeta, addressLabel, groupLabel }, defaultCss: imageTemplateDefaultCss + changeShapeCss(),
+            sampleChanges: Boolean($('showScheduleChanges')?.checked),
+            showChangeIntervals: intervalsKnown && $('showChangeIntervals').checked });
     }
 
     function protectTemplatePreview(html) {
+        // Native previews arrive with a server-rendered text node instead of {{address}}.
+        const address = publicAddressLabel(/\sid=["']dayGroup["']/i.test(html)).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+        html = html.replace(/(<[a-z][^>]*\sid=["']dayAddress["'][^>]*>)[^<]*/i, (_, start) => start + address);
         if ($('showScheduleChanges').checked) {
             html = html.replace(/\bschedule-preview-change-(added|removed|changed)\b/g, 'schedule-change-$1')
-                .replace(/<template id="schedule-preview-change-legend">([\s\S]*?)<\/template>/, '$1');
+                .replace(/<template id="schedule-preview-change-legend">([\s\S]*?)<\/template>/, '$1')
+                .replace(/<template id="schedule-preview-change-intervals">([\s\S]*?)<\/template>/,
+                    intervalsKnown && $('showChangeIntervals').checked ? '$1' : '');
         }
+        if (changeFrame !== null) html = html.replace(/<head\b[^>]*>/i, tag => tag + '<style>' + changeShapeCss() + '</style>');
         return window.ScheduleTemplateCore.protect(html);
     }
 
@@ -870,6 +1307,13 @@
     }
 
     function templateTransferStatus(message, details = {}) {
+        if (details.kind === 'ready' && !templateBuilderOpen) {
+            $('templateBrowserLinkWrap').hidden = true;
+            $('templateDownloadStatus').textContent = transferRequested ? 'Готово. Натисніть потрібну кнопку ще раз.' : '';
+            transferRequested = false;
+            return;
+        }
+        if (details.kind !== 'pending') transferRequested = false;
         $('templateDownloadStatus').textContent = message;
         $('templateDownloadStatus').className = 'option-hint' + (details.kind === 'error' ? ' error' : '');
         if (templateBuilderOpen) {
@@ -891,7 +1335,7 @@
         if (!browserTemplateTransfer && window.TemplateEditorTransfer) {
             browserTemplateTransfer = window.TemplateEditorTransfer.create({
                 request: (input, options) => window.TelegramWebAppRequest.fetch(input, options),
-                apiBase: () => apiBase, subscriptionId, grant: () => editorGrant,
+                apiBase: () => apiBase, subscriptionId, grant: () => editorGrant, preferBotTemplate: preserveBotTemplate,
                 getTemplate: () => browserTemplateData(), onStatus: templateTransferStatus
             });
         }
@@ -899,17 +1343,20 @@
     }
 
     function openBrowserTemplateEditor() {
-        if (locked) return;
+        if (locked || imageTemplateReadPending) return;
         const transfer = getBrowserTemplateTransfer();
-        if (transfer) transfer.openEditor();
-        else templateTransferStatus('Редактор ще завантажується. Відкрийте налаштування ще раз.', { kind: 'error' });
+        if (!transfer) return templateTransferStatus('Редактор ще завантажується. Відкрийте налаштування ще раз.', { kind: 'error' });
+        transferRequested = true;
+        if (transfer.openEditor()?.opened) onExternalEditorOpened();
     }
 
     function downloadTemplateHtml(html, filename) {
-        if (!html || locked) return;
+        if (!html || locked || imageTemplateReadPending) return;
         const transfer = getBrowserTemplateTransfer();
-        if (transfer) transfer.download(browserTemplateData(html, filename));
-        else templateTransferStatus('Не вдалося відкрити завантаження. Відкрийте редактор на сайті.', { kind: 'error' });
+        if (!transfer) return templateTransferStatus('Не вдалося відкрити завантаження. Відкрийте редактор на сайті.', { kind: 'error' });
+        transferRequested = true;
+        if (!templateBuilderOpen) $('browserTools').open = true;
+        if (transfer.download(browserTemplateData(html, filename))?.opened) onExternalEditorOpened();
     }
 
     function downloadSelectedImageTemplate() {
@@ -930,6 +1377,7 @@
         for (const [id, active] of [['templateBuilderCodeTab', code], ['templateBuilderDesignTab', !code]]) {
             $(id).className = 'preview-tab' + (active ? ' active' : '');
             $(id).setAttribute?.('aria-selected', String(active));
+            $(id).tabIndex = active ? 0 : -1;
         }
     }
 
@@ -1023,7 +1471,11 @@
         $('loadTemplateBuilderBase').disabled = locked || !selectedTemplateHtml(bases.value);
     }
 
-    function setTemplateBuilderDraft(html, baseId = templateBuilderBaseId) {
+    function setTemplateBuilderDraft(html, baseId = templateBuilderBaseId, record = true) {
+        clearTimeout(templateBuilderTimer);
+        invalidBuilderNumbers.clear();
+        html = html.replace(/\r\n?/g, '\n');
+        if (record) trackBuilderEdit(templateBuilderDraft, templateBuilderBaseId, html);
         templateBuilderRevision++;
         templateBuilderImportPending = false;
         templateBuilderBaseId = baseId;
@@ -1042,10 +1494,11 @@
         if (templateBuilderDraft === null) {
             const html = selectedTemplateHtml() || selectedTemplateHtml('standard');
             if (!html) {
+                $('browserTools').open = true;
                 $('templateDownloadStatus').textContent = 'Завантажте приклад HTML нижче та імпортуйте його, щоб відкрити редактор.';
                 return;
             }
-            templateBuilderInitialDraft = html;
+            templateBuilderInitialDraft = html.replace(/\r\n?/g, '\n');
             setTemplateBuilderDraft(html, selectedTemplateHtml() ? $('imageTemplateId').value : 'standard');
         }
         templateBuilderOpen = true;
@@ -1079,6 +1532,7 @@
                         throw new Error($('templateBuilderStatus').textContent);
                 }
                 if (!renderTemplateBuilderPreview()) throw new Error($('templateBuilderStatus').textContent);
+                trackBuilderEdit(original, templateBuilderBaseId, templateBuilderDraft);
             } catch (error) {
                 $('templateBuilderSource').value = templateBuilderDraft = original;
                 for (const [name, previous] of Object.entries(previousValues)) $('templateBuilder' + name).value = previous;
@@ -1086,8 +1540,23 @@
                 throw error;
             }
         };
+        syncBuilderPalettes = window.ScheduleTemplateWizard.mountPalettes?.({
+            document, root: $('builderPalettes'), read: value,
+            apply: values => {
+                if (locked || templateBuilderImportPending || $('applyTemplateBuilder').disabled) return;
+                try {
+                    applyValues(values);
+                    $('templateBuilderViewport').scrollIntoView?.({ block: 'nearest' });
+                } catch (error) {
+                    $('templateBuilderStatus').textContent = error.message;
+                    $('templateBuilderStatus').className = 'save-status error';
+                }
+            }
+        });
+        syncBuilderActions();
         templateBuilderWizard = window.ScheduleTemplateWizard.create({
             document, prefix: 'builderGuide', fixedScope: true, finishLabel: 'Використати шаблон',
+            hasPreset: id => Boolean(selectedTemplateHtml(id)),
             getState: () => ({ scope: subscriptionMeta?.isAllGroupsSubscription === false ? 'address' : 'region',
                 presetId: templateBuilderBaseId,
                 colors: Object.fromEntries(['Text', 'Panel', 'On', 'Off', 'Maybe'].map(name => [name, value(name)])),
@@ -1114,10 +1583,18 @@
         if ($('templateBuilderDialog').open) $('templateBuilderDialog').close?.();
         $('templateBuilderDialog').hidden = true;
         document.body?.classList?.remove('template-studio-open');
-        $('openTemplateBuilder').textContent = templateBuilderDraft === null ? 'Відкрити конструктор' : 'Продовжити редагування';
+        if (!hasBuilderChanges()) templateBuilderDraft = templateBuilderInitialDraft = templateBuilderBaseId = null;
+        syncDraftNotice();
         syncNativeButtons();
         updateClosingConfirmation();
         $('openTemplateBuilder').focus?.();
+    }
+
+    // An exported native design is editable HTML, but it isn't the same renderer.
+    // Only actual edits or imports should replace a preset and the saved custom HTML.
+    function unchangedBuilderPreset(html) {
+        const preset = imageTemplateCatalog.get(templateBuilderBaseId);
+        return preset?.html?.replace(/\r\n?/g, '\n').trim() === html ? preset : null;
     }
 
     function renderTemplateBuilderPreview() {
@@ -1125,20 +1602,26 @@
         templateBuilderDraft = source;
         const status = $('templateBuilderStatus');
         try {
+            if (invalidBuilderNumbers.size) throw new Error('Розмір часу має бути від 12 до 36, заокруглення від 0 до 24.');
             const html = normalizeImageTemplate(source);
             const frame = $('builderTemplatePreview');
-            const rendered = buildCustomTemplatePreview(html, true);
+            const preset = unchangedBuilderPreset(html);
+            const rendered = preset?.previewHtml ? protectTemplatePreview(preset.previewHtml) : buildCustomTemplatePreview(html);
             const layout = window.ScheduleTemplateCore.layoutOf(html);
-            const width = 1120;
+            const width = preset?.previewWidth || 1120;
             const regional = subscriptionMeta?.isAllGroupsSubscription !== false;
             const height = regional ? ({ standard: 950, numeric: 1300, minimal: 1450, timeline: 1100, agenda: 1500, radial: 2050, mosaic: 1450 })[layout] || 1450
                 : ({ timeline: 850, agenda: 1050, radial: 1300, mosaic: 950 })[layout] || 950;
             const available = $('templateBuilderViewport').clientWidth || 600;
-            window.ScheduleTemplateCore.updatePreview(frame, rendered, { width, height: groupPreviewHeight(height, html), availableWidth: available,
+            window.ScheduleTemplateCore.updatePreview(frame, rendered, {
+                width, height: preset?.previewHeight || groupPreviewHeight(height, html), availableWidth: available,
+                crop: preset?.previewHtml ? 'native' : 'custom',
+                nativeGroupKeys: regional && preset?.previewHtml ? subscriptionMeta?.groupKeys : undefined,
                 scale: $('templateBuilderZoom').value === '1' ? 1 : 'fit' });
-            status.textContent = 'Чернетка · ' + Math.ceil(new TextEncoder().encode(html).length / 1024) + ' КіБ. Застосуйте її, а потім збережіть налаштування поста.';
+            status.textContent = hasBuilderChanges() ? 'Чернетка. Збережіть налаштування після застосування.' : '';
             status.className = 'save-status';
             $('applyTemplateBuilder').disabled = locked || templateBuilderImportPending;
+            syncBuilderActions();
             templateBuilderWizard?.refresh();
             return html;
         } catch (error) {
@@ -1146,6 +1629,7 @@
             status.textContent = error.message + ' Попередній коректний приклад залишається на екрані.';
             status.className = 'save-status error';
             $('applyTemplateBuilder').disabled = true;
+            syncBuilderActions();
             templateBuilderWizard?.refresh();
             return null;
         }
@@ -1153,9 +1637,11 @@
 
     function updateTemplateBuilderSource() {
         if (locked) return;
+        invalidBuilderNumbers.clear();
         window.ScheduleTemplateCore.cancelPreview($('builderTemplatePreview'));
         templateBuilderRevision++;
         templateBuilderImportPending = false;
+        trackBuilderEdit(templateBuilderDraft, templateBuilderBaseId, $('templateBuilderSource').value, 'source');
         templateBuilderDraft = $('templateBuilderSource').value;
         clearTimeout(templateBuilderTimer);
         templateBuilderTimer = setTimeout(renderTemplateBuilderPreview, 250);
@@ -1187,8 +1673,15 @@
                     ? html.replace(/<p\b[^>]*id=["']schedule-builder-footer["'][^>]*>[\s\S]*?<\/p>/i, () => footer)
                     : /<\/main>/i.test(html) ? html.replace(/<\/main>/i, () => footer + '</main>') : html.replace(/<\/body>/i, () => footer + '</body>');
             } else {
-                if (['Size', 'Radius'].includes(name) && (!Number.isInteger(Number(value)) || Number(value) < (name === 'Size' ? 12 : 0) || Number(value) > (name === 'Size' ? 36 : 24)))
-                    throw new Error('Розмір часу: 12–36. Заокруглення: 0–24.');
+                if (['Size', 'Radius'].includes(name)) {
+                    const invalid = value === '' || !Number.isInteger(Number(value))
+                        || Number(value) < (name === 'Size' ? 12 : 0) || Number(value) > (name === 'Size' ? 36 : 24);
+                    if (render) {
+                        if (invalid) invalidBuilderNumbers.add(name);
+                        else invalidBuilderNumbers.delete(name);
+                    }
+                    if (invalid) throw new Error('Розмір часу має бути від 12 до 36, заокруглення від 0 до 24.');
+                }
                 if (['Background', 'Panel', 'Text', 'Border', 'On', 'Off', 'Maybe'].includes(name) && !/^#[a-f0-9]{6}$/i.test(value))
                     throw new Error('Перевірте колір.');
                 const declarations = {
@@ -1234,6 +1727,7 @@
                 html = previous.test(html) ? html.replace(previous, () => rule) : html.replace(/<\/head>/i, () => rule + '</head>');
                 if (!/<head\b/i.test(html)) html = html.replace(/(<html\b[^>]*>)/i, '$1<head>' + rule + '</head>');
             }
+            if (render) trackBuilderEdit(templateBuilderDraft, templateBuilderBaseId, html, name);
             templateBuilderDraft = html;
             $('templateBuilderSource').value = html;
             if (render) renderTemplateBuilderPreview();
@@ -1244,20 +1738,31 @@
             $('templateBuilderStatus').textContent = error.message;
             $('templateBuilderStatus').className = 'save-status error';
             $('applyTemplateBuilder').disabled = true;
+            syncBuilderActions();
             templateBuilderWizard?.refresh();
             return false;
         }
     }
 
     function applyTemplateBuilder() {
-        if (locked || templateBuilderImportPending) return;
+        if (!templateBuilderOpen || locked || templateBuilderImportPending || templateBuilderWizard?.validate?.() === false) return;
         cancelImageTemplateRead();
         const html = renderTemplateBuilderPreview();
         if (!html) return;
-        customImageTemplateHtml = html;
-        customImageTemplateError = ''; rejectedImageTemplateHtml = null;
-        $('imageTemplateId').value = 'custom';
-        imageTemplateIdKnown = imageTemplateHtmlKnown = imageTemplateSelectionChanged = true;
+        const preset = unchangedBuilderPreset(html);
+        if (preset && $('imageTemplateId').value === preset.id) {
+            templateBuilderDraft = null;
+            closeTemplateBuilder();
+            return;
+        }
+        if (!preset) {
+            customImageTemplateHtml = html;
+            customImageTemplateError = ''; rejectedImageTemplateHtml = null;
+            imageTemplateHtmlKnown = true;
+        }
+        $('imageTemplateId').value = preset?.id || 'custom';
+        imageTemplateIdKnown = true;
+        chooseFormTemplate();
         submissionPayload = null;
         templateBuilderDraft = null;
         templateBuilderBaseId = null;
@@ -1271,6 +1776,7 @@
         if (!file) return;
         const revision = ++templateBuilderRevision;
         templateBuilderImportPending = true;
+        syncBuilderActions();
         clearTimeout(templateBuilderTimer);
         $('applyTemplateBuilder').disabled = true;
         $('templateBuilderStatus').textContent = 'Завантажую HTML-файл...';
@@ -1282,11 +1788,13 @@
             setTemplateBuilderDraft(html, 'imported');
         } catch (error) {
             if (locked || !templateBuilderOpen || revision !== templateBuilderRevision) return;
-            $('templateBuilderStatus').textContent = error.message;
+            templateBuilderImportPending = false;
+            const retained = renderTemplateBuilderPreview();
+            $('templateBuilderStatus').textContent = error.message + (retained ? ' Залишено попередню чернетку.' : '');
             $('templateBuilderStatus').className = 'save-status error';
-            $('applyTemplateBuilder').disabled = true;
         } finally {
             if (revision === templateBuilderRevision) templateBuilderImportPending = false;
+            syncBuilderActions();
             event.target.value = '';
             templateBuilderWizard?.refresh();
         }
@@ -1334,7 +1842,8 @@
             customImageTemplateHtml = normalizeImageTemplate(html);
             rejectedImageTemplateHtml = null;
             customImageTemplateError = ''; $('imageTemplateId').value = 'custom'; submissionPayload = null;
-            imageTemplateIdKnown = imageTemplateHtmlKnown = imageTemplateSelectionChanged = true;
+            imageTemplateIdKnown = imageTemplateHtmlKnown = true;
+            chooseFormTemplate();
             syncImageTemplateControls(); updatePreview();
         } catch (error) {
             if (templateBuilderOpen) {
@@ -1352,8 +1861,8 @@
     }
 
     async function save() {
-        if (submitting || saved) return;
-        if (!validateImageTemplateSelection()) { showStep(1); return; }
+        if (submitting || saved || templateBuilderOpen) return;
+        if (!validateStep(2)) return;
         if (window.TelegramWebAppRequest.authenticationRequired) {
             $('saveStatus').textContent = window.TelegramWebAppRequest.authorizationMessage;
             $('saveStatus').className = 'save-status error';
@@ -1377,29 +1886,35 @@
         submissionPayload ||= {
             type: loadedPreferences ? 'subscriptionSettings' : 'postAppearanceSettings',
             subscriptionId: subscriptionId,
-            settings: collectSettings(),
+            settings: submissionSettings(),
             ...(loadedPreferences ? { preferences: collectPreferences() } : {}),
             ...context
         };
-        if (!window.TelegramWebAppRequest.usesServerSubmission && customImageTemplateHtml
-            && new TextEncoder().encode(JSON.stringify(submissionPayload)).length > 4096) {
+        const telegramData = window.TelegramWebAppRequest.usesServerSubmission ? null : JSON.stringify(submissionPayload);
+        // Count UTF-8 bytes, including on older WebViews without TextEncoder.
+        const telegramBytes = !telegramData ? 0 : typeof TextEncoder === 'function'
+            ? new TextEncoder().encode(telegramData).length : encodeURIComponent(telegramData).replace(/%[0-9A-F]{2}/g, '.').length;
+        if (telegramBytes > 4096) {
             submissionPayload = null;
-            $('saveStatus').textContent = 'Цей HTML-шаблон завеликий для старої форми Telegram. Відкрийте поточні налаштування з меню бота.';
+            $('saveStatus').textContent = 'Налаштування перевищують ліміт Telegram у 4 КБ. Відкрийте форму з меню бота.';
             $('saveStatus').className = 'save-status error';
             return;
         }
         cancelImageTemplateRead();
-        const controlDisabledStates = new Map([...document.querySelectorAll('input, textarea, select, button')]
+        // A status retry starts with an already locked form. Only the first
+        // attempt captures which controls were originally editable.
+        submissionDisabledStates ??= new Map([...document.querySelectorAll('input, textarea, select, button')]
             .map(element => [element, element.disabled]));
         submitting = true;
         locked = true;
         $('saveBtn').disabled = true;
         syncNativeButtons();
-        if (!window.TelegramWebAppRequest.usesServerSubmission) {
-            try { tg.sendData(JSON.stringify(submissionPayload)); }
+        if (telegramData !== null) {
+            try { tg.sendData(telegramData); }
             catch {
                 submitting = false;
                 locked = false;
+                submissionDisabledStates = null;
                 $('saveBtn').disabled = false;
                 $('saveStatus').textContent = 'Не вдалося передати налаштування в Telegram. Спробуйте ще раз.';
                 $('saveStatus').className = 'save-status error';
@@ -1450,7 +1965,9 @@
             submitting = false;
             if (recoverTemplate) {
                 locked = false;
-                controlDisabledStates.forEach((disabled, element) => { element.disabled = disabled; });
+                submissionDisabledStates.forEach((disabled, element) => { element.disabled = disabled; });
+                submissionDisabledStates = null;
+                $('saveBtn').textContent = 'Зберегти';
                 syncDisabledStates();
                 syncPreferences();
                 syncImageTemplateControls();
@@ -1473,8 +1990,24 @@
 
     // Wire up events
     document.addEventListener('DOMContentLoaded', () => {
+        syncTheme();
+        tg?.onEvent?.('themeChanged', syncTheme);
         initializeTemplateBuilder();
         init();
+
+        ['goNotifications', 'goAppearance', 'goReview'].forEach((id, target) => {
+            $(id).addEventListener('click', () => navigate(target));
+        });
+        $('discardDraft').addEventListener('click', discardDraft);
+        $('keepBotTemplate').addEventListener('click', () => {
+            setEditorSelection('bot');
+            // The previous fallback link may still contain a local draft.
+            $('templateBrowserLinkWrap').hidden = true;
+        });
+        $('keepFormTemplate').addEventListener('click', () => {
+            setEditorSelection('form');
+            $('templateBrowserLinkWrap').hidden = true;
+        });
 
         const formEl = $('settingsForm');
         formEl.addEventListener('input', () => {
@@ -1490,18 +2023,23 @@
             syncPreferences();
             updatePreview();
         });
-        if (hasQuietHours() && !quietHoursKnown) {
-            ensureQuietHourOptions();
-            $('quietHoursStart').value = '22';
-            $('quietHoursEnd').value = '7';
+        if (hasQuietHours()) {
+            if (!quietRows.length) loadQuietHours({});
+            for (const id of ['quietHoursEnabled', 'quietHoursStart', 'quietHoursEnd'])
+                $(id).addEventListener('change', changeQuietHours);
+            $('quietHoursAdd')?.addEventListener('click', addQuietRange);
+            $('quietHoursRemove')?.addEventListener('click', () => removeQuietRange(0));
         }
-        syncQuietHours();
-        if (hasQuietHours()) for (const id of ['quietHoursEnabled', 'quietHoursStart', 'quietHoursEnd'])
-            $(id).addEventListener('change', () => {
-                quietHoursKnown = true;
-                submissionPayload = null;
-                syncQuietHours();
-            });
+        $('changeShape')?.addEventListener('change', () => {
+            const shape = $('changeShape').value;
+            changeFrame = shape === 'template' ? null : shape === 'frame';
+            submissionPayload = null;
+            updatePreview();
+        });
+        $('showChangeIntervals')?.addEventListener('change', () => {
+            submissionPayload = null;
+            updatePreview();
+        });
         $('showScheduleChanges').addEventListener('change', () => {
             scheduleChangesKnown = true;
             submissionPayload = null;
@@ -1509,7 +2047,8 @@
         });
         $('imageTemplateId').addEventListener('change', () => {
             cancelImageTemplateRead();
-            imageTemplateIdKnown = imageTemplateSelectionChanged = true;
+            imageTemplateIdKnown = true;
+            chooseFormTemplate();
             submissionPayload = null;
             syncImageTemplateControls();
             updatePreview();
@@ -1525,9 +2064,14 @@
         $('buildImageTemplate').addEventListener('click', buildImageTemplate);
         $('exportImageTemplate').addEventListener('click', exportImageTemplate);
         $('openTemplateBuilder').addEventListener('click', openTemplateBuilder);
+        $('browserTools').addEventListener('toggle', () => {
+            if ($('browserTools').open && !transferRequested && !locked && !imageTemplateReadPending)
+                getBrowserTemplateTransfer()?.prepare();
+        });
         $('openBrowserTemplateEditor').addEventListener('click', openBrowserTemplateEditor);
         $('templateBrowserLink').addEventListener('click', event => {
             if (locked) { event.preventDefault(); return; }
+            onExternalEditorOpened();
             if (typeof tg?.openLink === 'function' && typeof tg.platform === 'string' && tg.platform !== 'unknown') {
                 event.preventDefault();
                 tg.openLink($('templateBrowserLink').href, { try_instant_view: false });
@@ -1538,6 +2082,17 @@
         $('applyTemplateBuilder').addEventListener('click', applyTemplateBuilder);
         $('templateBuilderDesignTab').addEventListener('click', () => setTemplateBuilderTab(false));
         $('templateBuilderCodeTab').addEventListener('click', () => setTemplateBuilderTab(true));
+        for (const id of ['templateBuilderDesignTab', 'templateBuilderCodeTab']) {
+            $(id).addEventListener('keydown', event => {
+                if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+                event.preventDefault();
+                const code = event.key === 'End' || (event.key !== 'Home' && id === 'templateBuilderDesignTab');
+                setTemplateBuilderTab(code);
+                $($('templateBuilderCode').hidden ? 'templateBuilderDesignTab' : 'templateBuilderCodeTab').focus?.();
+            });
+        }
+        $('builderUndo').addEventListener('click', () => travelBuilderHistory(false));
+        $('builderRedo').addEventListener('click', () => travelBuilderHistory(true));
         $('templateBuilderSource').addEventListener('input', updateTemplateBuilderSource);
         $('templateBuilderFile').addEventListener('change', importTemplateBuilderFile);
         $('templateBuilderZoom').addEventListener('change', renderTemplateBuilderPreview);
@@ -1559,7 +2114,10 @@
         // Esc and the Android back gesture ask the dialog to close; close it the same way as "Back to the post".
         $('templateBuilderDialog').addEventListener('cancel', event => { event.preventDefault(); closeTemplateBuilder(); });
         // A repeated Esc without user activation may close the dialog without a cancelable "cancel": tidy up then.
-        $('templateBuilderDialog').addEventListener('close', () => { if (templateBuilderOpen) closeTemplateBuilder(); });
+        $('templateBuilderDialog').addEventListener('close', () => {
+            // Native close is queued and can arrive after a quick reopen.
+            if (templateBuilderOpen && !$('templateBuilderDialog').open) closeTemplateBuilder();
+        });
 
         TOGGLE_IDS.forEach(id => {
             $(id).addEventListener('change', () => {
@@ -1573,7 +2131,10 @@
         $('presetList').addEventListener('click', () => applyPreset('list'));
         $('presetChannel').addEventListener('click', () => applyPreset('channel'));
         $('presetCompact').addEventListener('click', () => applyPreset('compact'));
-        $('resetBtn').addEventListener('click', resetAllToDefaults);
+        $('resetBtn').addEventListener('click', () => {
+            if (hasBuilderChanges()) { validateStep(2); return; }
+            resetAllToDefaults();
+        });
 
         $('tabOutages').addEventListener('click', () => setPreviewMode('outages'));
         $('tabClear').addEventListener('click', () => setPreviewMode('clear'));
@@ -1622,7 +2183,24 @@
         });
 
         $('saveBtn').addEventListener('click', save);
-        window.addEventListener?.('resize', () => { updateImagePreview(); if (templateBuilderOpen) renderTemplateBuilderPreview(); });
+        // A hidden step or dialog has no usable width until it opens. Telegram can
+        // also change the content width without dispatching a window resize.
+        if (window.ResizeObserver) {
+            const widths = new WeakMap();
+            const observer = new window.ResizeObserver(entries => {
+                for (const { target } of entries) {
+                    const width = target.clientWidth;
+                    if (!width || widths.get(target) === width) continue;
+                    widths.set(target, width);
+                    if (target === $('customImageTemplateViewport')) updateImagePreview();
+                    else if (templateBuilderOpen) renderTemplateBuilderPreview();
+                }
+            });
+            observer.observe($('customImageTemplateViewport'));
+            observer.observe($('templateBuilderViewport'));
+        } else {
+            window.addEventListener?.('resize', () => { updateImagePreview(); if (templateBuilderOpen) renderTemplateBuilderPreview(); });
+        }
         $('stepNextBtn').addEventListener('click', nextStep);
         $('stepBackBtn').addEventListener('click', previousStep);
         tg?.BackButton?.onClick?.(() => templateBuilderOpen ? closeTemplateBuilder() : previousStep());

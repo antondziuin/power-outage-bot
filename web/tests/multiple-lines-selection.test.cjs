@@ -42,7 +42,13 @@ function createMultiLineContext(linesResponse) {
     }
   };
 
-  const detectedText = { textContent: '' };
+  const detectedText = {
+    textContent: '',
+    replaceChildren(...parts) {
+      this.children = parts;
+      this.textContent = parts.map(part => typeof part === 'string' ? part : part.textContent).join('');
+    }
+  };
   const addressText = { textContent: '' };
   const confirmBtn = { textContent: '', disabled: false };
 
@@ -53,7 +59,7 @@ function createMultiLineContext(linesResponse) {
     normalizeManualGroupKey: value => String(value || '').trim(),
     normalizeValue: value => String(value || '').trim(),
     formatGroupDropdownLabel: value => `Група ${value}`,
-    formatGroupUiValue: value => value,
+    formatGroupUiValue: value => value.replace(/^GPV/, ''),
     isAddressFormReady: () => true,
     fetchJson: async (url) => {
       requests.push(url);
@@ -114,6 +120,8 @@ function createMultiLineContext(linesResponse) {
     + '\nglobalThis.open = openGroupConfirmationStep;'
     + '\nglobalThis.renderReview = renderGroupReview;'
     + '\nglobalThis.renderSelector = renderLinesSelector;'
+    + '\nglobalThis.manual = enableAddressManualGroupMode;'
+    + '\nglobalThis.auto = enableAddressAutoGroupMode;'
     + '\nglobalThis.submit = submitAddressAfterGroupConfirmation;';
 
   vm.runInContext(code, context);
@@ -156,11 +164,13 @@ test('A house asks for its line once after address confirmation and sends the se
   assert.equal(fixture.state.autoGroupResolved, true);
   assert.equal(fixture.state.addressGroupMode, 'auto');
   assert.equal(fixture.state.lines.length, 2);
-  assert.equal(fixture.state.selectedLineId, '1');
-  assert.equal(fixture.state.autoGroupKey, 'GPV3.1');
+  assert.equal(fixture.state.selectedLineId, '');
+  assert.equal(fixture.state.autoGroupKey, '');
+  await fixture.context.submit();
+  assert.equal(fixture.sentPayloads.length, 0);
 
   fixture.context.renderReview();
-  assert.match(fixture.detectedText.textContent, /2 ліній живлення/);
+  assert.match(fixture.detectedText.textContent, /Оберіть свою лінію/);
   assert.equal(fixture.linesWrap.hidden, false);
   assert.equal(fixture.linesWrap.children.length, 2);
 
@@ -251,9 +261,27 @@ test('Selecting another house clears the previous line even when its ID exists a
   await fixture.context.open();
 
   assert.equal(fixture.requests.length, 2);
-  assert.equal(fixture.state.selectedLineId, '1');
-  assert.equal(fixture.state.selectedLineLabel, 'Новий ввід А');
-  assert.equal(fixture.state.autoGroupKey, 'GPV1.1');
+  assert.equal(fixture.state.selectedLineId, '');
+  assert.equal(fixture.state.selectedLineLabel, '');
+  assert.equal(fixture.state.autoGroupKey, '');
+});
+
+test('A previously automatic single line must be chosen explicitly if another line appears', async () => {
+  const first = { id: '1', label: 'Лінія 1', groupKey: 'GPV1.1' };
+  const form = createMultiLineContext({ lines: [first] });
+  await form.context.open();
+  assert.equal(form.state.selectedLineId, '1');
+
+  form.context.openAddress();
+  form.setResponse({ lines: [first, { id: '2', label: 'Лінія 2', groupKey: 'GPV2.1' }] });
+  await form.context.open();
+  form.context.renderReview();
+  await form.context.submit();
+  assert.equal(form.state.selectedLineId, '');
+  assert.equal(form.sentPayloads.length, 0);
+  form.linesWrap.children[1].click();
+  await form.context.submit();
+  assert.equal(form.sentPayloads[0].groupKey, 'GPV2.1');
 });
 
 test('Single line resolves directly without showing multiple options', async () => {
@@ -274,6 +302,122 @@ test('Single line resolves directly without showing multiple options', async () 
   assert.equal(fixture.state.autoGroupKey, 'GPV1.1');
 
   fixture.context.renderReview();
-  assert.match(fixture.detectedText.textContent, /Автовизначена група: Група 1.1/);
+  assert.equal(fixture.detectedText.textContent, 'Група 1.1');
+  assert.equal(fixture.detectedText.children[1].tagName, 'strong');
+  assert.equal(fixture.detectedText.children[1].textContent, '1.1');
   assert.equal(fixture.linesWrap.hidden, true);
+});
+
+test('Single group review emphasizes only the number and preserves untrusted operator notes as text', async () => {
+  const label = 'Черга 18.1 (потребує підтвердження ДТЕК) <em>примітка</em>';
+  const form = createMultiLineContext({ resolved: true, groupKey: 'GPV18.1', groupLabel: label, lines: [] });
+  await form.context.open();
+  form.context.renderReview();
+  assert.equal(form.detectedText.textContent, label);
+  const [prefix, number, suffix] = form.detectedText.children;
+  assert.equal(prefix, 'Черга ');
+  assert.equal(number.tagName, 'strong');
+  assert.equal(number.textContent, '18.1');
+  assert.equal(suffix, ' (потребує підтвердження ДТЕК) <em>примітка</em>');
+});
+
+test('Manual group selection never submits or displays the previous line', async () => {
+  const form = createMultiLineContext({lines: [
+    {id: '1', label: 'Лінія 1', groupKey: 'GPV1.1'},
+    {id: '2', label: 'Лінія 2', groupKey: 'GPV1.2'}
+  ]});
+  await form.context.open();
+  form.context.renderReview();
+  form.linesWrap.children[1].click();
+  await form.context.manual();
+  form.context.groupInput.value = 'GPV3.2';
+  form.context.renderReview();
+  assert.doesNotMatch(form.detectedText.textContent, /Лінія 2/);
+  await form.context.submit();
+  const [payload] = form.sentPayloads;
+  assert.equal(payload.groupSelectionMode, 'manual');
+  assert.equal(payload.groupKey, 'GPV3.2');
+  assert.equal(payload.lineId, undefined);
+  assert.equal(payload.lineLabel, undefined);
+});
+
+test('Going back after a manual override never restores a superseded line', async () => {
+  const form = createMultiLineContext({lines: [
+    {id: '1', label: 'Лінія 1', groupKey: 'GPV1.1'},
+    {id: '2', label: 'Лінія 2', groupKey: 'GPV1.2'}
+  ]});
+  await form.context.open();
+  form.context.renderReview();
+  form.linesWrap.children[1].click();
+  await form.context.manual();
+  assert.equal(form.state.selectedLineId, '');
+  assert.equal(form.state.selectedLineLabel, '');
+  form.context.auto();
+  assert.equal(form.state.autoGroupKey, '');
+  form.context.openAddress();
+  await form.context.open();
+  form.context.renderReview();
+  assert.equal(form.state.selectedLineId, '');
+  assert.match(form.detectedText.textContent, /Оберіть свою лінію/);
+  await form.context.submit();
+  assert.equal(form.sentPayloads.length, 0);
+});
+
+test('Line comparison includes text for the rail, and gives no assurance when a slot is unknown', async () => {
+  const fixture = createMultiLineContext({ lines: [
+    { id: '1', label: 'Перший ввід', groupKey: 'GPV1.1' },
+    { id: '2', label: 'Другий ввід', groupKey: 'GPV2.1' }
+  ], comparison: { day: '12.12', slots: {
+    'GPV1.1': '0'.repeat(22) + '1122' + '0'.repeat(22),
+    'GPV2.1': '0'.repeat(47) + '3'
+  } } });
+  await fixture.context.open();
+  fixture.context.renderReview();
+  const [first, second] = fixture.linesWrap.children.map(button => button.children.at(-1));
+  assert.match(first.textContent, /12\.12.*Планові 11:00–12:00.*Можливі 12:00–13:00/);
+  assert.equal(first.children[0].children.length, 48);
+  assert.match(second.textContent, /графіка для порівняння немає/);
+  assert.equal(fixture.state.selectedLineId, '');
+});
+
+test('Incomplete or ambiguous line data never resolves automatically to the one remaining group', async () => {
+  const line = { id: 'a', label: 'Ввід А', groupKey: 'GPV1.1' };
+  for (const response of [
+    { resolved: false, groupKey: line.groupKey, lines: [line] },
+    { resolved: true, groupKey: line.groupKey, lines: [line, { id: 'b', groupKey: '' }] },
+    { resolved: true, groupKey: line.groupKey, lines: [line, { id: 'a', groupKey: 'GPV2.1' }] },
+    { resolved: true, groupKey: line.groupKey, lines: [line, { groupKey: 'GPV2.1' }] },
+    { resolved: true, groupKey: line.groupKey, lines: 'invalid' }
+  ]) {
+    const form = createMultiLineContext(response);
+    await form.context.open();
+    assert.equal(form.state.addressGroupMode, 'manual');
+    assert.equal(form.state.autoGroupResolved, false);
+    await form.context.submit();
+    assert.equal(form.sentPayloads.length, 0);
+  }
+});
+
+test('A result arriving after Back does not focus the old step or change the new address', async () => {
+  let resolve;
+  const form = createMultiLineContext(new Promise(done => { resolve = done; }));
+  const pending = form.context.open();
+  form.state.stage = 'form';
+  form.state.addressReviewToken++;
+  form.context.selectHouse(1);
+  resolve({ resolved: true, groupKey: 'GPV1.1' });
+  assert.equal(await pending, undefined);
+  assert.equal(form.state.stage, 'form');
+  assert.equal(form.state.house, '14');
+  assert.equal(form.state.autoGroupResolved, false);
+});
+
+test('Malformed slot arrays cannot be interpreted as a day without outages', async () => {
+  const page = createMultiLineContext({
+    lines: [{ id: '1', groupKey: 'GPV1.1' }, { id: '2', groupKey: 'GPV1.2' }],
+    comparison: { day: '05.12', slots: { 'GPV1.1': ['1'.repeat(48)] } }
+  });
+  await page.context.open();
+  page.context.renderReview();
+  assert.match(page.linesWrap.children[0].children.at(-1).textContent, /графіка для порівняння немає/);
 });

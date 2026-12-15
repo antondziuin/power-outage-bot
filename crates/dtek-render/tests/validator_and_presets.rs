@@ -343,9 +343,9 @@ fn editor_js_allowlists_and_glyphs_match_rust_exactly() {
 }
 
 #[test]
-fn all_ten_builtin_presets_validate_roundtrip_and_have_unique_identities() {
+fn all_eleven_builtin_presets_validate_roundtrip_and_have_unique_identities() {
     let presets = ScheduleImageTemplatePresets::all();
-    assert_eq!(10, presets.len());
+    assert_eq!(11, presets.len());
 
     let expected_layouts = [
         ("minimal", "Світлий мінімалізм", "numeric"),
@@ -358,6 +358,7 @@ fn all_ten_builtin_presets_validate_roundtrip_and_have_unique_identities() {
             "Kyiv Digital: інтервали відключень",
             "intervals",
         ),
+        ("clean", "Шкала доби з інтервалами", "clean"),
         ("timeline", "Часові смуги", "timeline"),
         ("agenda", "Список інтервалів", "agenda"),
         ("radial", "Радіальний графік", "radial"),

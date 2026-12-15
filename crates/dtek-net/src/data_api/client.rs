@@ -650,6 +650,69 @@ impl DtekDataApiClient {
         Ok(result)
     }
 
+    /// Read a house for setup before any user subscription exists. The regular
+    /// cache covers subscribed houses only on the subscriptions-only API profile.
+    /// Neither request creates a subscription or a street watch.
+    pub async fn get_setup_address_state(
+        &self,
+        source_id: &str,
+        settlement: &str,
+        street: &str,
+        building: &str,
+        cancel: CancellationToken,
+    ) -> Result<Option<DtekDataApiSubscription>, DataApiClientError> {
+        if let Some(row) = self
+            .get_cached_address_state(source_id, settlement, street, building, cancel.clone())
+            .await?
+        {
+            if has_confirmed_setup_lines(&row) {
+                return Ok(Some(row));
+            }
+        }
+
+        let query = build_query_string([
+            ("source_id", source_id),
+            ("settlement", settlement),
+            ("street", street),
+            ("building", building),
+        ]);
+        let path = format!("{RUNTIME_PREFIX}catalog/building-state?{query}");
+        let resp = self
+            .send_runtime(Method::GET, &path, None::<&()>, false, true, cancel)
+            .await?;
+        let body = &resp.body;
+        if resp.status == StatusCode::ACCEPTED {
+            validate_pending(body, source_id, settlement, street, Some(building))?;
+            return Ok(None);
+        }
+
+        let verify_address = |item: &Value| -> Result<(), DtekDataApiError> {
+            if required_str(item, "source_id")? != source_id
+                || required_str(item, "settlement")? != settlement
+                || required_str(item, "street")? != street
+                || required_str(item, "building")? != building
+            {
+                return Err(DtekDataApiError::invalid_response());
+            }
+            Ok(())
+        };
+        verify_address(body)?;
+        let state = required_object(body, "state")?;
+        verify_address(required_object(state, "address")?)?;
+
+        // Live replies carry last_checked_at and may omit cache-only flags.
+        // Use the supplied state verbatim, including all lines and their IDs.
+        let row: DtekDataApiSubscription = deserialize_runtime(body)?;
+        if row.id != 0 || row.user_subscription_id != 0 || row.address_id.is_some() {
+            return Err(DtekDataApiError::invalid_response().into());
+        }
+        validate_address_metadata_fields(body, state, row.is_stale)?;
+        if state.get("lines").is_some_and(|lines| !lines.is_array()) {
+            return Err(DtekDataApiError::invalid_response().into());
+        }
+        Ok(has_confirmed_setup_lines(&row).then_some(row))
+    }
+
     /// Reads public cached provider facts for setup only (never returns personal IDs).
     pub async fn get_cached_address_state(
         &self,
@@ -1192,8 +1255,11 @@ impl DtekDataApiClient {
             });
         }
 
-        validate_source_response(&resp.body, source_id)?;
-        if required_str(&resp.body, "settlement")? != settlement
+        // Unlike settlements and streets, a successful building lookup can
+        // come directly from the provider (reads_use_cache=false).
+        let _ = required_bool(&resp.body, "reads_use_cache")?;
+        if required_str(&resp.body, "source_id")? != source_id
+            || required_str(&resp.body, "settlement")? != settlement
             || required_str(&resp.body, "street")? != street
         {
             return Err(DtekDataApiError::invalid_response().into());
@@ -2141,8 +2207,65 @@ fn read_subscription_summary(element: &Value) -> Result<DtekDataApiSubscription,
     })
 }
 
+fn has_confirmed_setup_lines(row: &DtekDataApiSubscription) -> bool {
+    if row.is_stale
+        || row
+            .availability
+            .as_deref()
+            .is_some_and(|s| s != "available")
+        || row
+            .data_status
+            .as_ref()
+            .is_some_and(|s| s.status != "current")
+        || row
+            .catalog_presence
+            .as_ref()
+            .is_some_and(|p| p.status == "missing")
+    {
+        return false;
+    }
+    let Some(state) = row.state.as_ref() else {
+        return false;
+    };
+    // A confirmed group may precede today's hourly publication.
+    let published_later = state
+        .pointer("/schedule_status/reason")
+        .is_some_and(|reason| reason == "schedule_not_published");
+    if state.get("address_available").is_some_and(|v| v != true)
+        || state.get("context_only").is_some_and(|v| v != false)
+        || state.get("schedule_applicable").is_some_and(|v| v != true)
+        || state
+            .pointer("/schedule_status/availability")
+            .is_some_and(|s| s != "available" && !(s == "unavailable" && published_later))
+    {
+        return false;
+    }
+    state
+        .get("lines")
+        .and_then(Value::as_array)
+        .is_some_and(|lines| {
+            !lines.is_empty()
+                && lines.iter().all(|line| {
+                    line.pointer("/schedule/context_only") != Some(&Value::Bool(true))
+                        && line
+                            .get("group")
+                            .and_then(Value::as_str)
+                            .is_some_and(|group| {
+                                GPV_GROUP_RE.as_ref().is_some_and(|re| re.is_match(group))
+                            })
+                })
+        })
+}
+
 fn validate_address_metadata(body: &Value, state: &Value) -> Result<(), DtekDataApiError> {
-    let stale = required_bool(body, "is_stale")?;
+    validate_address_metadata_fields(body, state, required_bool(body, "is_stale")?)
+}
+
+fn validate_address_metadata_fields(
+    body: &Value,
+    state: &Value,
+    stale: bool,
+) -> Result<(), DtekDataApiError> {
     validate_optional_timestamp(body, "last_checked_at")?;
     validate_optional_timestamp(body, "observed_at")?;
 
@@ -2521,6 +2644,241 @@ mod tests {
             .redirect(Policy::none())
             .build()
             .unwrap()
+    }
+
+    fn setup_reply() -> Value {
+        json!({
+            "source_id": "dtek-kyiv", "settlement": "", "street": "Хрещатик", "building": "15",
+            "persisted": false, "reads_use_cache": false,
+            "last_checked_at": "2026-12-12T20:00:00Z",
+            "state": {
+                "address": {"source_id": "dtek-kyiv", "settlement": "", "street": "Хрещатик", "building": "15"},
+                "address_available": true,
+                "lines": [
+                    {"id": "a", "label": "Перша", "group": "GPV19.1"},
+                    {"id": "b", "label": "Резервна", "group": "GPV2.2"}
+                ]
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn building_catalog_accepts_live_and_cached_pages_but_checks_identity(
+    ) -> anyhow::Result<()> {
+        for (cache, street, valid) in [
+            (json!(false), "шосе Харківське", true),
+            (json!(true), "шосе Харківське", true),
+            (json!(false), "вул. Нова", false),
+            (json!("false"), "шосе Харківське", false),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/api/integrations/v1/catalog/buildings"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "source_id":"dtek-kyiv","settlement":"","street":street,
+                    "buildings":["61","61/А"],"total":2,"next_offset":null,"reads_use_cache":cache
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let client = DtekDataApiClient::for_http_test(
+                no_redirect_http(),
+                &server.uri(),
+                TOKEN,
+                MAXIMUM_RESPONSE_BYTES,
+                None,
+                SystemClock::shared(),
+            )?;
+            let result = client
+                .get_buildings(
+                    "dtek-kyiv",
+                    "",
+                    "шосе Харківське",
+                    "61",
+                    CatalogPage {
+                        limit: 100,
+                        offset: 0,
+                    },
+                    CancellationToken::new(),
+                )
+                .await;
+            assert_eq!(result.is_ok(), valid);
+            if valid {
+                assert_eq!(result?.buildings, ["61", "61/А"]);
+            }
+        }
+        Ok(())
+    }
+
+    async fn setup_server(
+        cached: Option<Value>,
+        live: Option<(u16, Value)>,
+    ) -> anyhow::Result<(MockServer, DtekDataApiClient)> {
+        use wiremock::matchers::query_param;
+        let server = MockServer::start().await;
+        let mut addresses = Vec::new();
+        if let Some(mut saved) = cached {
+            let mut address = saved["state"]["address"].clone();
+            address["address_id"] = json!("known");
+            saved["address_id"] = json!("known");
+            saved["catalog_presence"] = json!({"status":"present"});
+            addresses.push(address);
+            Mock::given(method("GET"))
+                .and(path("/api/integrations/v1/states/known"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(saved))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        Mock::given(method("GET"))
+            .and(path("/api/integrations/v1/addresses"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "total": addresses.len(), "addresses": addresses, "next_offset": null
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        if let Some((status, body)) = live {
+            Mock::given(method("GET"))
+                .and(path("/api/integrations/v1/catalog/building-state"))
+                .and(query_param("source_id", "dtek-kyiv"))
+                .and(query_param("settlement", ""))
+                .and(query_param("street", "Хрещатик"))
+                .and(query_param("building", "15"))
+                .respond_with(ResponseTemplate::new(status).set_body_json(body))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let api = DtekDataApiClient::for_http_test(
+            no_redirect_http(),
+            &server.uri(),
+            TOKEN,
+            MAXIMUM_RESPONSE_BYTES,
+            None,
+            SystemClock::shared(),
+        )?;
+        Ok((server, api))
+    }
+
+    async fn setup_lookup(
+        api: &DtekDataApiClient,
+    ) -> Result<Option<DtekDataApiSubscription>, DataApiClientError> {
+        api.get_setup_address_state("dtek-kyiv", "", "Хрещатик", "15", CancellationToken::new())
+            .await
+    }
+
+    #[tokio::test]
+    async fn setup_address_reads_live_lines_without_creating_a_subscription() -> anyhow::Result<()>
+    {
+        let body = setup_reply();
+        let (server, api) = setup_server(None, Some((200, body.clone()))).await?;
+        let row = setup_lookup(&api)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("no state"))?;
+        assert_eq!(row.state.as_ref(), Some(&body["state"]));
+        assert_eq!(row.last_checked_at.as_deref(), Some("2026-12-12T20:00:00Z"));
+        assert_eq!(row.id, 0);
+        assert!(row.address_id.is_none());
+        let requests = server.received_requests().await.unwrap_or_default();
+        assert_eq!(requests.len(), 2);
+        assert!(requests.iter().all(|r| r.method.as_str() == "GET"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn setup_address_uses_only_confirmed_cache_and_preserves_live_freshness(
+    ) -> anyhow::Result<()> {
+        let mut saved = setup_reply();
+        saved["is_stale"] = json!(false);
+        let (_server, api) = setup_server(Some(saved.clone()), None).await?;
+        assert_eq!(
+            setup_lookup(&api)
+                .await?
+                .and_then(|r| r.address_id)
+                .as_deref(),
+            Some("known")
+        );
+
+        let mut stale = saved.clone();
+        stale["is_stale"] = json!(true);
+        let mut contextual = saved;
+        contextual["state"]["lines"][1]["schedule"] = json!({"context_only":true});
+        for cached in [stale, contextual] {
+            let mut live = setup_reply();
+            live["is_stale"] = json!(false);
+            live["availability"] = json!("available");
+            live["data_status"] = json!({"status":"current", "message":"Актуальні дані"});
+            live["state"]["schedule_status"] = json!({
+                "availability":"unavailable", "reason":"schedule_not_published", "message":"Години ще невідомі"
+            });
+            let (_server, api) = setup_server(Some(cached), Some((200, live.clone()))).await?;
+            let row = setup_lookup(&api)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("no state"))?;
+            assert_eq!(row.state.as_ref(), Some(&live["state"]));
+            assert!(!row.is_stale);
+            assert_eq!(row.availability.as_deref(), Some("available"));
+            assert_eq!(
+                row.data_status.map(|s| s.status).as_deref(),
+                Some("current")
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn setup_address_rejects_unverified_live_lines() -> anyhow::Result<()> {
+        for (field, value) in [
+            ("is_stale", json!(true)),
+            ("availability", json!("waiting")),
+            ("availability", json!("invalid")),
+            ("availability", json!("unavailable")),
+            (
+                "state",
+                json!({"address": setup_reply()["state"]["address"], "address_available":false, "lines":[{"group":"GPV19.1"}]}),
+            ),
+        ] {
+            let mut body = setup_reply();
+            body[field] = value;
+            let (_server, api) = setup_server(None, Some((200, body))).await?;
+            assert!(setup_lookup(&api).await?.is_none());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn setup_address_rejects_mismatches_and_handles_pending_and_errors() -> anyhow::Result<()>
+    {
+        for prefix in ["", "/state/address"] {
+            for key in ["source_id", "settlement", "street", "building"] {
+                let mut body = setup_reply();
+                *body
+                    .pointer_mut(&format!("{prefix}/{key}"))
+                    .ok_or_else(|| anyhow::anyhow!("missing fixture field"))? = json!("wrong");
+                let (_server, api) = setup_server(None, Some((200, body))).await?;
+                assert!(
+                    matches!(setup_lookup(&api).await, Err(err) if err.classification() == Some("invalid_response"))
+                );
+            }
+        }
+        let mut pending = setup_reply()["state"]["address"].clone();
+        pending["code"] = json!("collection_pending");
+        pending["reads_use_cache"] = json!(true);
+        let (_server, api) = setup_server(None, Some((202, pending.clone()))).await?;
+        assert!(setup_lookup(&api).await?.is_none());
+        pending["building"] = json!("16");
+        let (_server, api) = setup_server(None, Some((202, pending))).await?;
+        assert!(setup_lookup(&api).await.is_err());
+        let (_server, api) = setup_server(
+            None,
+            Some((404, json!({"detail":{"code":"building_not_found"}}))),
+        )
+        .await?;
+        assert!(
+            matches!(setup_lookup(&api).await, Err(err) if err.classification() == Some("building_not_found"))
+        );
+        Ok(())
     }
 
     #[test]

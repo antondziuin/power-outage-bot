@@ -43,3 +43,9 @@ test('The region is chosen before the way to find the schedule, which depends on
   const page = read('index.html');
   assert.ok(page.indexOf('id="regionSelect"') < page.indexOf('id="modeSelect"'));
 });
+
+test('Invalid region entries do not block valid addresses or create a blank selectable region', async () => {
+  const { select, applied } = await load([null, {}, { id: '  ' }, { id: 'kyiv' }]);
+  assert.deepEqual(select.options.map(option => option.textContent), ['kyiv']);
+  assert.deepEqual(applied, ['kyiv']);
+});

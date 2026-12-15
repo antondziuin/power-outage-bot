@@ -55,9 +55,12 @@ static DATED_UTC_CLOCK_RE: LazyLock<StaticRegex> = LazyLock::new(|| {
 static ISO_DATE_IN_TEXT_RE: LazyLock<StaticRegex> =
     LazyLock::new(|| StaticRegex::new(r"\b\d{4}-\d{2}-\d{2}\b"));
 static CLOCK_ZONE_SUFFIX_RE: LazyLock<StaticRegex> = LazyLock::new(|| {
-    StaticRegex::new(
-        r"(?i)(?P<clock>\b\d{2}:\d{2}(?::\d{2})?)[ \t]*(?:\((?:часовий пояс\s*[:=]?\s*)?(?:FLE(?: Standard Time)?|Europe/Kyiv|Europe/Kiev)\)|(?:за київським часом|за києвом)(?:[ \t]*\((?:FLE(?: Standard Time)?|Europe/Kyiv|Europe/Kiev)\))?)",
-    )
+    StaticRegex::new(concat!(
+        r"(?i)(?P<clock>\b\d{1,2}:\d{2}(?::\d{2})?)[ \t]*",
+        r"(?:\((?:часовий пояс\s*[:=]?\s*)?(?:FLE(?: Standard Time)?|Europe/Kyiv|Europe/Kiev)\)",
+        r"|\((?:за київським часом|за києвом)\)",
+        r"|(?:за київським часом|за києвом)\b(?:[ \t]*\((?:FLE(?: Standard Time)?|Europe/Kyiv|Europe/Kiev)\))?)",
+    ))
 });
 static TIMEZONE_LINE_RE: LazyLock<StaticRegex> = LazyLock::new(|| {
     StaticRegex::new(
@@ -743,6 +746,14 @@ fn enrich_schedule_hours(
             "maybe" => possible.push((start, end)),
             "mfirst" => possible.push((start, start + 30)),
             "msecond" => possible.push((start + 30, end)),
+            "nmfirst" => {
+                confirmed.push((start, start + 30));
+                possible.push((start + 30, end));
+            }
+            "nmsecond" => {
+                possible.push((start, start + 30));
+                confirmed.push((start + 30, end));
+            }
             _ => return,
         }
     }
@@ -961,6 +972,22 @@ mod tests {
                 )
             );
         }
+    }
+
+    #[test]
+    fn local_clocks_omit_redundant_zone_labels() {
+        let p = AssistantDataPresentation::new();
+        assert_eq!(
+            p.format_answer(
+                "Оновлено о 9:30 за Києвом. Перевірено о 22:13 (за Києвом).",
+                false
+            ),
+            "Оновлено о 9:30. Перевірено о 22:13."
+        );
+        assert_eq!(
+            p.format_answer("Київ, 08:00–12:30 за київським часом.", false),
+            "Київ, 08:00–12:30."
+        );
     }
 
     #[test]

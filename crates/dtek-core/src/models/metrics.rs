@@ -66,7 +66,10 @@ impl Default for ScheduleDeliveryRecipientProgress {
 pub struct ScheduleDeliveryRecipientSnapshot {
     pub subscription_id: String,
     pub status: String,
+    /// Latest positive Telegram acknowledgement for this subscription in this pass.
     pub accepted_at_utc: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub first_accepted_at_utc: Option<DateTime<Utc>>,
     pub progress: ScheduleDeliveryRecipientProgress,
     pub publication_key: Option<String>,
 }
@@ -96,11 +99,86 @@ pub struct ScheduleDeliveryMetric {
 }
 
 impl ScheduleDeliveryMetric {
+    /// Expected already excludes blocked recipients. Failed subscriptions still need attention.
     pub fn remaining(&self) -> i32 {
         (self.expected - self.delivered - self.unchanged - self.superseded).max(0)
     }
 
     pub fn is_complete(&self) -> bool {
-        self.status == "completed"
+        self.status == "completed" && self.remaining() == 0 && self.failed == 0
     }
+}
+
+/// Durable cursor for restarting only an interrupted regional delivery pass.
+#[derive(Debug, Clone)]
+pub struct DeliveryRecovery {
+    pub fingerprint: String,
+    pub metric: ScheduleDeliveryMetric,
+    pub rows: Vec<ScheduleDeliveryRecipientSnapshot>,
+}
+
+#[derive(Debug, Default)]
+pub struct DeliveryHistoryPage {
+    pub rows: Vec<ScheduleDeliveryMetric>,
+    pub total: usize,
+}
+
+#[derive(Debug, Default)]
+pub struct DeliveryRecipientsPage {
+    pub rows: Vec<ScheduleDeliveryRecipientSnapshot>,
+    pub total: usize,
+    pub saved: usize,
+    pub percentiles: Option<(usize, f64, f64)>,
+}
+
+impl DeliveryRecipientsPage {
+    pub fn paged(
+        mut rows: Vec<ScheduleDeliveryRecipientSnapshot>,
+        detected: DateTime<Utc>,
+        all: bool,
+        page: usize,
+        size: usize,
+    ) -> Self {
+        let mut times: Vec<_> = rows
+            .iter()
+            .filter(|row| row.status == "delivered")
+            .filter_map(|r| r.accepted_at_utc)
+            .filter(|at| *at >= detected)
+            .map(|at| (at - detected).num_milliseconds())
+            .collect();
+        times.sort_unstable();
+        let percentiles = (!times.is_empty()).then(|| {
+            let rank = |p: usize| times[(times.len() * p).div_ceil(100) - 1] as f64;
+            (times.len(), rank(50), rank(95))
+        });
+        let saved = rows.len();
+        if !all {
+            rows.retain(|row| matches!(row.status.as_str(), "pending" | "failed" | "superseded"));
+        }
+        rows.sort_by_cached_key(|row| {
+            let rank = match row.status.as_str() {
+                "failed" => 0,
+                "pending" => 1,
+                _ => 2,
+            };
+            (
+                rank,
+                row.subscription_id.to_ascii_lowercase(),
+                row.subscription_id.clone(),
+            )
+        });
+        let total = rows.len();
+        let offset = delivery_page_offset(total, page, size);
+        Self {
+            rows: rows.into_iter().skip(offset).take(size).collect(),
+            total,
+            saved,
+            percentiles,
+        }
+    }
+}
+
+pub fn delivery_page_offset(total: usize, page: usize, size: usize) -> usize {
+    let size = size.max(1);
+    page.min(total.saturating_sub(1) / size) * size
 }

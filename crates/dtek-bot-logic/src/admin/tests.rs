@@ -923,6 +923,9 @@ async fn schedule_audit_jsonl_export_replay_args_and_backfill_cancel() {
         make_subscription("S1", 9001, "9001", "Київ, Хрещатик 1", true),
     );
 
+    // The replay guard reads the published snapshot, not the mutable fixture.
+    state.borrow().publish_snapshot();
+
     // /schedaudit exports JSONL document + preview text
     assert!(
         handle_schedule_audit_command(&ports, &config, ADMIN_ID, ADMIN_ID, "50 sub=S1")
@@ -958,8 +961,8 @@ async fn schedule_audit_jsonl_export_replay_args_and_backfill_cancel() {
     let replay_photo = harness.telegram.recorded_calls().iter().any(|c| {
         matches!(
             c,
-            RecordedTelegramCall::SendPhoto { chat_id, lane: SendLane::Background, .. }
-                if chat_id == "-100888"
+            RecordedTelegramCall::SendPhoto { chat_id, caption, lane: SendLane::Background, .. }
+                if chat_id == "-100888" && !caption.contains("Хрещатик")
         )
     });
     assert!(replay_photo);

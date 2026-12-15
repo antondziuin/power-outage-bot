@@ -455,6 +455,12 @@ async fn regenerate_single_photo_day(
         return Ok(DayRefreshOutcome::Skipped);
     }
 
+    let public_address = crate::publication::public_address_label(row);
+    let filtered = crate::publication::publish::regional_selection(row, schedule_doc);
+    let (schedule_doc, regional_json) = filtered.as_ref().map_or(
+        (schedule_doc, snapshot.schedule_json.as_str()),
+        |(root, json)| (root, json.as_str()),
+    );
     let caption = if row.is_all_groups_subscription {
         ScheduleCaptionBuilder::build_all_groups(
             schedule_doc,
@@ -465,16 +471,17 @@ async fn regenerate_single_photo_day(
             row.post_appearance_settings.as_ref(),
         )
     } else {
-        ScheduleCaptionBuilder::build(
+        ScheduleCaptionBuilder::build_for_publication(
             schedule_doc,
             group_key,
             day.snapshot.day_epoch,
             label,
-            &row.address_label,
+            &public_address,
             row.group_label.as_deref(),
             info.as_deref(),
             tz,
             row.post_appearance_settings.as_ref(),
+            row.is_group_only(),
         )
     };
 
@@ -487,7 +494,7 @@ async fn regenerate_single_photo_day(
         ports
             .renderer
             .render_all_groups(
-                &snapshot.schedule_json,
+                regional_json,
                 day.snapshot.day_epoch,
                 Some(row),
                 None,
@@ -502,7 +509,7 @@ async fn regenerate_single_photo_day(
                 &snapshot.schedule_json,
                 group_key,
                 day.snapshot.day_epoch,
-                &row.address_label,
+                &crate::publication::flow::schedule_image_address(row, group_key),
                 Some(row),
                 None,
                 &config.bot,
@@ -540,11 +547,22 @@ async fn regenerate_single_photo_day(
     );
     next.published_schedule_halves_json = ScheduleChangeBaseline::encode(&day_halves);
 
+    let renderer = ports.renderer.as_ref();
+    let still_current = || {
+        config.is_admin(admin_user_id)
+            && is_admin_photo_current(
+                &state_handle.snapshot(),
+                state_handle,
+                target,
+                Some(day),
+                renderer,
+            )
+    };
     let mut needs_send = next.message_id <= 0;
     if !needs_send {
         let edited = ports
             .telegram
-            .edit_photo_media(
+            .edit_publication_photo(
                 &config.bot.bot_token,
                 EditPhotoMediaRequest {
                     chat_id: row.channel_chat_id.clone(),
@@ -554,8 +572,12 @@ async fn regenerate_single_photo_day(
                     caption: caption.caption.clone(),
                     lane: SendLane::Background,
                 },
+                &still_current,
             )
             .await?;
+        if !still_current() {
+            return Ok(DayRefreshOutcome::Skipped);
+        }
         if !edited.success && !is_message_not_modified(&edited) {
             let err_lower = edited
                 .error_text
@@ -587,7 +609,7 @@ async fn regenerate_single_photo_day(
 
         let sent = ports
             .telegram
-            .send_photo(
+            .send_publication_photo(
                 &config.bot.bot_token,
                 SendPhotoRequest {
                     chat_id: row.channel_chat_id.clone(),
@@ -600,6 +622,7 @@ async fn regenerate_single_photo_day(
                         .is_quiet_chat(&row.channel_chat_id, Utc::now()),
                     reply_to_message_id: None,
                 },
+                &still_current,
             )
             .await?;
 

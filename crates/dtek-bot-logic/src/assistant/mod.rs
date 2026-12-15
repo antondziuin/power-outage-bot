@@ -10,6 +10,7 @@ pub mod help;
 pub mod intent;
 pub mod mode;
 pub mod proposals;
+mod selection;
 
 #[cfg(test)]
 mod tests;
@@ -90,6 +91,8 @@ pub struct AssistantRuntime {
     pub group_proposals: HashMap<i64, AssistantGroupProposal>,
     pub choice_proposals: HashMap<i64, AssistantChoiceProposal>,
     pub in_flight_tokens: HashMap<i64, (u64, CancellationToken)>,
+    pending_tracking: HashMap<i64, (mode::TrackingKind, DateTime<Utc>)>,
+    pending_detail: HashMap<i64, selection::AddressPrompt>,
     next_request_id: u64,
 }
 
@@ -101,6 +104,8 @@ impl AssistantRuntime {
 
     /// Removes all pending address, group, and choice proposals for `user_id`.
     pub fn clear_proposals(&mut self, user_id: i64) {
+        self.pending_tracking.remove(&user_id);
+        self.pending_detail.remove(&user_id);
         self.address_proposals.remove(&user_id);
         self.group_proposals.remove(&user_id);
         self.choice_proposals.remove(&user_id);
@@ -140,6 +145,7 @@ impl AssistantRuntime {
 
     /// Prunes expired address, group, and choice proposals.
     pub fn prune_expired_proposals(&mut self, now_utc: DateTime<Utc>) {
+        self.pending_detail.retain(|_, p| p.expires > now_utc);
         self.address_proposals
             .retain(|_, proposal| proposal.expires_at_utc > now_utc);
         self.group_proposals

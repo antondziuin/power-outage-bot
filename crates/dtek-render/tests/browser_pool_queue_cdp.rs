@@ -822,6 +822,26 @@ async fn cdp_protocol_state_machine_clip_bounds_recovery_and_cache_keys() {
     })
     .unwrap();
     assert_ne!(k1, k2);
+    let mark_key = |change_frame, show_change_intervals| {
+        DayTemplateRenderer::build_cache_key(&DayCacheKeyInput {
+            schedule_json: "facts",
+            group_key: Some("GPV1.1"),
+            day_epoch: 123,
+            address_label: "Адреса",
+            options: &DayRenderOptions {
+                change_frame,
+                show_change_intervals,
+                ..opts.clone()
+            },
+            template_path: "template",
+            template_fingerprint: "assets",
+            now_utc: before_midnight,
+        })
+        .unwrap()
+    };
+    assert_ne!(mark_key(Some(true), false), mark_key(Some(false), false));
+    assert_ne!(mark_key(None, false), mark_key(Some(false), false));
+    assert_ne!(mark_key(Some(true), false), mark_key(Some(true), true));
 
     let morning = DateTime::parse_from_rfc3339("2026-11-07T10:00:30Z")
         .unwrap()

@@ -241,6 +241,7 @@ test('Unauthorized prefix discovery stops address initialization without falling
   const elements = new Map();
   browser.context.console = { error() {} };
   browser.context.document = {
+    documentElement: { dataset: {} },
     getElementById(id) {
       if (!elements.has(id)) elements.set(id, {
         id, style: {}, parentElement: null, disabled: false, textContent: '',

@@ -54,6 +54,26 @@ impl CustomScheduleHtmlRenderer {
         address_label: &str,
         changes: Option<&BTreeMap<String, ScheduleDayChanges>>,
     ) -> Result<String> {
+        Self::render_with_intervals(
+            template_html,
+            schedule_json,
+            group_key,
+            day_epoch,
+            address_label,
+            changes,
+            false,
+        )
+    }
+
+    pub fn render_with_intervals(
+        template_html: &str,
+        schedule_json: &str,
+        group_key: Option<&str>,
+        day_epoch: i64,
+        address_label: &str,
+        changes: Option<&BTreeMap<String, ScheduleDayChanges>>,
+        show_change_intervals: bool,
+    ) -> Result<String> {
         let mut template =
             ScheduleImageTemplates::validate_and_normalize_custom_html(template_html)?;
         let layout = ScheduleHtmlTemplateValidator::get_layout(&template);
@@ -124,7 +144,7 @@ impl CustomScheduleHtmlRenderer {
         let weekdays = build_weekdays(kyiv_dt.weekday());
         let sch_names = preset.get("sch_names").unwrap_or(&Value::Null);
 
-        let markup = if let Some((ref dom, def_id)) = parsed_markup_dom {
+        let mut markup = if let Some((ref dom, def_id)) = parsed_markup_dom {
             if groups.is_empty() {
                 "<p class=\"schedule-empty\">Немає даних графіка на обрану дату.</p>".to_owned()
             } else if let Some(def_node) = dom.tree.get(def_id) {
@@ -160,36 +180,39 @@ impl CustomScheduleHtmlRenderer {
             }
         } else if matches!(
             layout,
-            "timeline" | "agenda" | "splitday" | "radial" | "mosaic"
+            "clean" | "timeline" | "agenda" | "splitday" | "radial" | "mosaic"
         ) {
-            let mut html = ScheduleConceptHtmlRenderer::build(
+            ScheduleConceptHtmlRenderer::build(
                 layout,
                 &groups,
                 &states,
                 &halves_map,
                 group_key.is_none(),
                 changes,
-            );
-            html.push_str(&change_legend(&groups, changes));
-            html
+                show_change_intervals,
+            )
         } else if layout == "intervals" {
-            let mut html = build_intervals(&groups, &halves_map, sch_names, changes);
-            html.push_str(&change_legend(&groups, changes));
-            html
+            build_intervals(&groups, &halves_map, sch_names, changes)
         } else {
-            let mut html = if group_key.is_none() {
+            if group_key.is_none() {
                 build_table(&groups, &states, layout, changes)
             } else {
                 build_grid(&groups, &states, changes)
-            };
-            html.push_str(&change_legend(&groups, changes));
-            html
+            }
         };
+        markup.push_str(&change_legend(
+            &groups,
+            changes,
+            show_change_intervals && layout != "clean",
+        ));
 
         let date_str = format_ukrainian_date(kyiv_dt.day(), kyiv_dt.month(), kyiv_dt.year());
         let weekday_str = format_ukrainian_weekday(kyiv_dt.weekday()).to_owned();
         let region_str = json_text(&root, "regionAffiliation");
         let group_str = match group_key {
+            None if root.get("selectedGroupsOnly").and_then(Value::as_bool) == Some(true) => {
+                "Вибрані групи".to_owned()
+            }
             None => "Усі групи".to_owned(),
             Some(g) => format!("Група {}", group_label(g)),
         };
@@ -363,6 +386,7 @@ pub fn hour_change(changes: Option<&ScheduleDayChanges>, hour: usize) -> String 
 fn change_legend(
     groups: &[String],
     changes: Option<&BTreeMap<String, ScheduleDayChanges>>,
+    list: bool,
 ) -> String {
     let Some(changes) = changes else {
         return String::new();
@@ -377,7 +401,27 @@ fn change_legend(
             }
         }
     }
-    change_legend_html(&kinds)
+    let mut html = change_legend_html(&kinds);
+    if list {
+        for group in groups {
+            if let Some(day) = changes.get(group) {
+                let ranges = crate::changes::change_ranges(&day.changes);
+                if ranges.is_empty() {
+                    continue;
+                }
+                html.push_str("<div class=\"delta-row\">");
+                if groups.len() > 1 {
+                    html.push_str(&format!(
+                        "<strong>{}</strong>",
+                        html_encode(group_label(group))
+                    ));
+                }
+                html.push_str(&ranges);
+                html.push_str("</div>");
+            }
+        }
+    }
+    html
 }
 
 fn updated_at(root: &Value, fact: &Value, preset: &Value) -> String {

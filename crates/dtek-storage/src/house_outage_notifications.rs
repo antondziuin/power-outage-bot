@@ -103,6 +103,15 @@ pub struct HouseOutageObserveRequest {
     pub notify_restoration_time_changes: bool,
 }
 
+/// Only a standalone emergency notice successfully sent by this bot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoticeExpiry {
+    pub bot_id: i64,
+    pub chat_id: String,
+    pub message_id: i32,
+    pub due: DateTime<Utc>,
+}
+
 /// Latest supplier house-outage observation and separately acknowledged Telegram delivery (`state.db`).
 #[derive(Debug, Clone)]
 pub struct HouseOutageNotificationStore {
@@ -122,6 +131,30 @@ impl HouseOutageNotificationStore {
         Self {
             gate: Arc::new(Mutex::new(())),
         }
+    }
+
+    /// Return only identifiers. A subsequent live observation is required to claim
+    /// a notification and rewrites obsolete events atomically.
+    pub async fn due_targets(
+        &self,
+        database_path: &Path,
+        now: DateTime<Utc>,
+    ) -> StorageResult<Vec<(String, String)>> {
+        let _guard = self.gate.lock().await;
+        let path = normalize_db_path(database_path)?;
+        run_blocking(move || {
+            let conn = open_and_init(&path)?;
+            let mut stmt = conn.prepare(
+                "SELECT h.publication_id, h.target FROM house_outage_notifications h
+                 JOIN subscriptions s ON s.subscription_id=h.publication_id
+                 WHERE h.pending_json IS NOT NULL AND h.ready_at <= ?1 AND h.uncertain_until <= ?1
+                   AND s.enabled=1 AND s.notify_on_outage_info_changes=1
+                 ORDER BY MAX(h.ready_at, h.uncertain_until), h.publication_id",
+            )?;
+            let rows = stmt.query_map([now.timestamp_millis()], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
     }
 
     pub async fn observe_and_claim(
@@ -276,7 +309,69 @@ impl HouseOutageNotificationStore {
         database_path: &Path,
         claim: HouseOutageNotificationClaim,
     ) -> StorageResult<bool> {
-        self.finish(database_path, claim, true, None, true).await
+        self.acknowledge_with_expiry(database_path, claim, None)
+            .await
+    }
+
+    pub async fn acknowledge_with_expiry(
+        &self,
+        database_path: &Path,
+        claim: HouseOutageNotificationClaim,
+        expiry: Option<NoticeExpiry>,
+    ) -> StorageResult<bool> {
+        self.finish(database_path, claim, true, None, true, expiry)
+            .await
+    }
+
+    /// One consumer per worker. A crash before settlement retries the same
+    /// message ID, for which Telegram's not-found response is terminal.
+    pub async fn due_expiries(
+        &self,
+        database_path: &Path,
+        bot_id: i64,
+        now: DateTime<Utc>,
+    ) -> StorageResult<Vec<NoticeExpiry>> {
+        let path = normalize_db_path(database_path)?;
+        run_blocking(move || {
+            let conn = open_and_init(&path)?;
+            let mut stmt = conn.prepare(
+                "SELECT chat_id, message_id, due FROM emergency_notice_expiries
+                 WHERE bot_id=?1 AND retry_at<=?2 ORDER BY retry_at LIMIT 32",
+            )?;
+            let jobs = stmt
+                .query_map(params![bot_id, now.timestamp_millis()], |row| {
+                    Ok(NoticeExpiry {
+                        bot_id,
+                        chat_id: row.get(0)?,
+                        message_id: row.get(1)?,
+                        due: DateTime::from_timestamp_millis(row.get(2)?)
+                            .unwrap_or(DateTime::UNIX_EPOCH),
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(jobs)
+        })
+        .await
+    }
+
+    pub async fn settle_expiry(
+        &self,
+        database_path: &Path,
+        job: NoticeExpiry,
+        retry: Option<DateTime<Utc>>,
+    ) -> StorageResult<()> {
+        let path = normalize_db_path(database_path)?;
+        run_blocking(move || {
+            let conn = open_and_init(&path)?;
+            if let Some(at) = retry {
+                conn.execute("UPDATE emergency_notice_expiries SET retry_at=?4 WHERE bot_id=?1 AND chat_id=?2 AND message_id=?3",
+                    params![job.bot_id,job.chat_id,job.message_id,at.timestamp_millis()])?;
+            } else {
+                conn.execute("DELETE FROM emergency_notice_expiries WHERE bot_id=?1 AND chat_id=?2 AND message_id=?3",
+                    params![job.bot_id,job.chat_id,job.message_id])?;
+            }
+            Ok(())
+        }).await
     }
 
     /// Records that the same chat/topic already received this report from a sibling power line.
@@ -285,7 +380,8 @@ impl HouseOutageNotificationStore {
         database_path: &Path,
         claim: HouseOutageNotificationClaim,
     ) -> StorageResult<bool> {
-        self.finish(database_path, claim, true, None, false).await
+        self.finish(database_path, claim, true, None, false, None)
+            .await
     }
 
     pub async fn retry(
@@ -294,7 +390,7 @@ impl HouseOutageNotificationStore {
         claim: HouseOutageNotificationClaim,
         retry_at: DateTime<Utc>,
     ) -> StorageResult<bool> {
-        self.finish(database_path, claim, false, Some(retry_at), false)
+        self.finish(database_path, claim, false, Some(retry_at), false, None)
             .await
     }
 
@@ -397,6 +493,7 @@ impl HouseOutageNotificationStore {
         delivered: bool,
         retry_at: Option<DateTime<Utc>>,
         sent_to_chat: bool,
+        expiry: Option<NoticeExpiry>,
     ) -> StorageResult<bool> {
         let _guard = self.gate.lock().await;
         let path = normalize_db_path(database_path)?;
@@ -431,6 +528,13 @@ impl HouseOutageNotificationStore {
             };
 
             let key = target_message_key(&claim);
+            if let Some(job) = expiry {
+                tx.execute(
+                    "INSERT OR IGNORE INTO emergency_notice_expiries(bot_id, chat_id, message_id, due, retry_at)
+                     VALUES (?1,?2,?3,?4,?4)",
+                    params![job.bot_id,job.chat_id,job.message_id,job.due.timestamp_millis()],
+                )?;
+            }
             if sent_to_chat {
                 tx.execute(
                     "INSERT INTO house_outage_target_notices(target,sent_key,sent_by,reserved_key,reserved_by,reserved_until)
@@ -518,6 +622,15 @@ fn open_and_init(path: &Path) -> StorageResult<Connection> {
             uncertain_until INTEGER NOT NULL,
             pending_token TEXT
         );
+        CREATE TABLE IF NOT EXISTS emergency_notice_expiries(
+            bot_id INTEGER NOT NULL,
+            chat_id TEXT NOT NULL,
+            message_id INTEGER NOT NULL,
+            due INTEGER NOT NULL,
+            retry_at INTEGER NOT NULL,
+            PRIMARY KEY(bot_id, chat_id, message_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_emergency_notice_due ON emergency_notice_expiries(bot_id, retry_at);
         CREATE TABLE IF NOT EXISTS house_outage_target_notices(
             target TEXT PRIMARY KEY,
             sent_key TEXT,

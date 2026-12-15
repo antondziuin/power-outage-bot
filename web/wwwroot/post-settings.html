@@ -4,417 +4,448 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <title>Налаштування підключення</title>
-    <link rel="stylesheet" href="post-settings.css?v=20261125-1" />
-    <link rel="stylesheet" href="template-wizard.css?v=20261110-1" />
-    <link rel="stylesheet" href="template-field-tags.css?v=20261110-1" />
+    <link rel="stylesheet" href="post-settings.css?v=20261214-1" />
+    <link rel="stylesheet" href="template-wizard.css?v=20261212-3" />
+    <link rel="stylesheet" href="template-field-tags.css?v=20261212-3" />
     <script src="https://telegram.org/js/telegram-web-app.js"></script>
 </head>
 <body>
 <div class="shell">
     <div class="card" id="mainCard">
-        <div class="hero">
-            <div class="hero-top">
-                <div>
-                    <p class="eyebrow">Ваше підключення</p>
-                    <h1>Налаштуймо під вас</h1>
-                </div>
-            </div>
-            <p class="subtitle" id="addressInfo"></p>
-            <p class="subtitle" id="destinationInfo"></p>
-        </div>
+        <header class="hero">
+            <h1>Налаштування</h1>
+            <p id="addressInfo"></p>
+            <p id="destinationInfo"></p>
+        </header>
 
-        <div id="loadingState" class="loading-overlay">Завантаження налаштувань...</div>
+        <div id="loadingState" class="loading-overlay" role="status">Завантажуємо…</div>
         <div id="errorState" class="error-message" role="alert" style="display:none"></div>
 
         <div id="settingsForm" style="display:none">
             <ol class="step-progress" aria-label="Кроки налаштування">
-                <li id="progressNotifications" aria-current="step">1. Сповіщення</li>
-                <li id="progressAppearance">2. Вигляд</li>
-                <li id="progressReview">3. Перевірка</li>
+                <li id="progressNotifications" aria-current="step"><button type="button" id="goNotifications">Сповіщення</button></li>
+                <li id="progressAppearance"><button type="button" id="goAppearance">Вигляд</button></li>
+                <li id="progressReview"><button type="button" id="goReview">Перевірка</button></li>
             </ol>
             <section id="notificationsStep" aria-labelledby="notificationsTitle">
-                <h2 id="notificationsTitle" tabindex="-1">Що надсилати?</h2>
-                <p class="step-hint">Тут уже ваші поточні налаштування. Змініть лише те, що потрібно.</p>
-                <div class="option-list">
+                <h2 id="notificationsTitle" tabindex="-1">Що надсилати</h2>
+                <div class="section">
                     <label class="option-row" for="enabled">
-                        <span class="option-text"><span class="option-title">Отримувати повідомлення</span><span class="option-hint">Можна поставити підключення на паузу, зберігши адресу й налаштування.</span></span>
-                        <span class="toggle"><input type="checkbox" id="enabled" checked /><span class="toggle-track"></span></span>
+                        <span class="option-text"><span class="option-title">Отримувати повідомлення</span><span class="option-hint"><span id="pauseHint" hidden>На паузі. Адреса й налаштування збережуться.</span></span></span>
+                        <span class="toggle"><input type="checkbox" id="enabled" /><span class="toggle-track"></span></span>
                     </label>
                     <label class="option-row" for="notifyOnScheduleChanges">
-                        <span class="option-text"><span class="option-title">Зміни графіка</span><span class="option-hint">Сповіщати, коли змінюється графік відключень.</span></span>
-                        <span class="toggle"><input type="checkbox" id="notifyOnScheduleChanges" checked /><span class="toggle-track"></span></span>
+                        <span class="option-text"><span class="option-title">Сповіщати окремо про зміни</span><span class="option-hint">Оновлені графіки надходитимуть і без цієї позначки.</span></span>
+                        <span class="toggle"><input type="checkbox" id="notifyOnScheduleChanges" /><span class="toggle-track"></span></span>
                     </label>
+                    <div class="choice-row" id="reminderOption" hidden>
+                        <label class="option-title" for="reminderMinutes">Нагадати за графіком</label>
+                        <select id="reminderMinutes" class="text-input">
+                            <option value="0">Не нагадувати</option>
+                            <option value="15">За 15 хв</option>
+                            <option value="30">За 30 хв</option>
+                        </select>
+                    </div>
                 </div>
                 <div class="section" id="houseOutagesOption" hidden>
-                    <label class="section-title" for="dtekOutageMode">Повідомлення ДТЕК про вимкнення</label>
-                    <select id="dtekOutageMode" class="text-input">
-                        <option value="all">Усі: аварійні, стабілізаційні та планові</option>
-                        <option value="emergency">Лише аварійні</option>
-                        <option value="off">Не надсилати</option>
-                    </select>
-                    <p class="step-hint">Окремі повідомлення ДТЕК саме для вашого будинку.</p>
+                    <div class="choice-row">
+                        <label class="option-title" for="dtekOutageMode">Вимкнення в будинку</label>
+                        <select id="dtekOutageMode" class="text-input">
+                            <option value="all">Усі типи</option>
+                            <option value="emergency">Лише аварійні</option>
+                            <option value="off">Не надсилати</option>
+                        </select>
+                    </div>
+                    <label class="option-row" for="emergencySoundEnabled" id="emergencySoundOption" hidden>
+                        <span class="option-text"><span class="option-title">Звук під час аварій</span><span class="option-hint">З урахуванням тихих годин і налаштувань Telegram.</span></span>
+                        <span class="toggle"><input type="checkbox" id="emergencySoundEnabled" /><span class="toggle-track"></span></span>
+                    </label>
                 </div>
-                <div class="section" id="reminderOption" hidden>
-                    <label class="section-title" for="reminderMinutes">Нагадати перед вимкненням</label>
-                    <select id="reminderMinutes" class="text-input">
-                        <option value="0">Без нагадування</option>
-                        <option value="15">За 15 хвилин</option>
-                        <option value="30">За 30 хвилин</option>
+                <div class="section" id="emergencyExpiry" hidden>
+                    <label class="section-title" for="emergencyDeleteMinutes">Повідомлення про аварії</label>
+                    <select class="text-input" id="emergencyDeleteMinutes" aria-describedby="expiryHint">
+                        <option value="0">Залишати в чаті</option>
+                        <option value="5">Видаляти через 5 хв</option>
+                        <option value="10">Видаляти через 10 хв</option>
+                        <option value="15">Видаляти через 15 хв</option>
+                        <option value="30">Видаляти через 30 хв</option>
+                        <option value="60">Видаляти через 1 год</option>
+                        <option value="120">Видаляти через 2 год</option>
                     </select>
-                    <p class="step-hint">За актуальним графіком. Аварійні вимкнення неможливо передбачити.</p>
+                    <p id="expiryHint" class="option-hint">Для нових сповіщень про початок і скасування екстрених відключень.</p>
                 </div>
                 <div class="section" id="quietHoursOption">
                     <label class="option-row" for="quietHoursEnabled">
-                        <span class="option-text"><span class="option-title">Тихо вночі</span><span class="option-hint">У цей час повідомлення бота приходять без звуку: їх видно, але телефон не дзвонить.</span></span>
+                        <span class="option-text"><span class="option-title">Тихі години</span><span class="option-hint">Без звуку для всього чату, навіть під час аварій.</span></span>
                         <span class="toggle"><input type="checkbox" id="quietHoursEnabled" /><span class="toggle-track"></span></span>
                     </label>
-                    <div class="quiet-hours" id="quietHoursRange">
-                        <label for="quietHoursStart">З<select id="quietHoursStart" class="text-input"></select></label>
-                        <label for="quietHoursEnd">до<select id="quietHoursEnd" class="text-input"></select></label>
+                    <div class="quiet-hours" id="quietHoursRange" hidden>
+                        <div id="quietHoursRows">
+                            <div class="quiet-hours-row" id="quietHoursRow">
+                                <select id="quietHoursStart" class="text-input" aria-label="Початок тихих годин" aria-describedby="quietHoursError"></select>
+                                <span aria-hidden="true">—</span>
+                                <select id="quietHoursEnd" class="text-input" aria-label="Кінець тихих годин" aria-describedby="quietHoursError"></select>
+                                <button type="button" id="quietHoursRemove" class="quiet-hours-remove" aria-label="Видалити діапазон" hidden><span aria-hidden="true">×</span></button>
+                            </div>
+                        </div>
+                        <button type="button" id="quietHoursAdd" aria-controls="quietHoursRows">＋ Додати діапазон</button>
+                        <p class="option-hint"><span id="quietHoursLimit" hidden>Додано всі 12 діапазонів. </span>Діапазони всіх активних підключень у чаті об’єднуються.</p>
                     </div>
-                    <p class="step-hint">За київським часом.</p>
+                    <p id="quietHoursError" class="save-status error" role="alert" hidden></p>
                 </div>
                 <details class="advanced-options">
                     <summary>Додаткові параметри</summary>
-                    <div class="option-list">
-                        <label class="option-row" id="restorationOption" for="notifyOnRestorationTimeChanges" hidden>
-                            <span class="option-text"><span class="option-title">Зміни часу відновлення</span><span class="option-hint">Сповіщати, якщо ДТЕК уточнить, коли повернеться світло.</span></span>
-                            <span class="toggle"><input type="checkbox" id="notifyOnRestorationTimeChanges" checked /><span class="toggle-track"></span></span>
-                        </label>
-                        <label class="option-row" for="deleteOldMessageOnScheduleUpdate">
-                            <span class="option-text"><span class="option-title">Прибирати попередній графік</span><span class="option-hint">Видаляти старе повідомлення, коли бот надсилає оновлений графік.</span></span>
-                            <span class="toggle"><input type="checkbox" id="deleteOldMessageOnScheduleUpdate" /><span class="toggle-track"></span></span>
-                        </label>
-                    </div>
+                    <label class="option-row" for="notifyOnRestorationTimeChanges" id="restorationOption" hidden>
+                        <span class="option-text"><span class="option-title">Зміни часу відновлення</span></span>
+                        <span class="toggle"><input type="checkbox" id="notifyOnRestorationTimeChanges" /><span class="toggle-track"></span></span>
+                    </label>
+                    <label class="option-row" for="deleteOldMessageOnScheduleUpdate">
+                        <span class="option-text"><span class="option-title">Видаляти попередній графік</span><span class="option-hint">Коли виходить оновлення на ту саму дату.</span></span>
+                        <span class="toggle"><input type="checkbox" id="deleteOldMessageOnScheduleUpdate" /><span class="toggle-track"></span></span>
+                    </label>
                 </details>
             </section>
             <section id="appearanceStep" aria-labelledby="appearanceTitle" hidden>
-                <h2 id="appearanceTitle" tabindex="-1">Як виглядатиме графік?</h2>
-                <p class="step-hint">Залиште поточний вигляд або оберіть готовий шаблон. Нижче — приклад, а не актуальний графік.</p>
-            <!-- Sticky Live Preview -->
-            <div class="preview-container">
-                <div class="preview-header-bar">
-                    <span class="section-title" style="margin:0">Приклад повідомлення</span>
-                    <div class="preview-tabs" role="group" aria-label="Стан у прикладі">
-                        <button type="button" class="preview-tab active" id="tabOutages" aria-pressed="true">🔴 Відключення</button>
-                        <button type="button" class="preview-tab" id="tabClear" aria-pressed="false">✅ Світло є</button>
-                        <button type="button" class="preview-tab" id="tabNoData" aria-pressed="false">⚠️ Немає даних</button>
-                    </div>
-                </div>
-                <div class="tg-mock-card">
-                    <div class="tg-mock-image">
-                        <span class="tg-mock-badge" id="imageTemplatePreviewLabel">📊 Графік відключень (зображення)</span>
-                        <div class="image-template-preview" id="imageTemplatePreview" aria-label="Приклад вигляду зображення"></div>
-                        <div class="custom-template-viewport" id="customImageTemplateViewport" hidden>
-                            <div class="template-preview-canvas"><iframe class="custom-template-preview" id="customImageTemplatePreview" title="Приклад дизайну графіка" sandbox="" referrerpolicy="no-referrer" hidden></iframe></div>
+                <h2 id="appearanceTitle" tabindex="-1">Оформлення графіка</h2>
+                <div class="section">
+                    <details id="regionalPicker" hidden>
+                        <summary>Групи на графіку <span id="selectedCount"></span></summary>
+                        <div class="group-actions">
+                            <button type="button" id="pickAll">Вибрати всі</button>
+                            <button type="button" id="pickNone">Зняти всі</button>
                         </div>
+                        <div id="regionalGroups" role="group" aria-label="Групи на графіку"></div>
+                        <p id="groupSelectionError" role="alert" class="save-status error" hidden>Виберіть хоча б одну групу.</p>
+                    </details>
+                    <label class="section-title" for="imageTemplateId">Шаблон</label>
+                    <select class="text-input" id="imageTemplateId">
+                        <option value="standard">Kyiv Digital</option>
+                        <option value="numeric" hidden disabled>Групи колонками</option>
+                        <option value="intervals">Інтервали</option>
+                        <option value="minimal">Світлий мінімалізм</option>
+                        <option value="dark">Темний</option>
+                        <option value="contrast">Високий контраст</option>
+                        <option value="compact">Компактна таблиця</option>
+                        <option value="bolt">Стиль ДТЕК</option>
+                        <option value="clean">Шкала доби з інтервалами</option>
+                        <option value="timeline">Часові смуги</option>
+                        <option value="agenda">Список інтервалів</option>
+                        <option value="radial">Радіальний графік</option>
+                        <option value="mosaic">Мозаїка годин</option>
+                        <option value="custom">Власний HTML</option>
+                    </select>
+                    <button type="button" class="btn-reset-top builder-action" id="openTemplateBuilder" aria-haspopup="dialog">Відкрити конструктор</button>
+                    <div class="notice" id="draftNotice" hidden>
+                        <p id="draftHint" role="status" tabindex="-1">У конструкторі є незастосовані зміни. Продовжте редагування або відкиньте чернетку.</p>
+                        <button type="button" id="discardDraft" class="btn-reset-top">Відкинути чернетку</button>
                     </div>
-                    <div class="preview-bubble" id="previewBubble"></div>
-                    <div class="preview-footer-meta">
-                        <span class="preview-counter" id="previewCounter">0 / 1024 символів</span>
-                    </div>
-                </div>
-            </div>
-
-            <div class="section">
-                <label class="section-title" for="imageTemplateId">Шаблон зображення</label>
-                <select class="text-input" id="imageTemplateId">
-                    <option value="standard">Kyiv Digital (стандартний)</option>
-                    <option value="numeric" hidden disabled>Kyiv Digital: групи колонками</option>
-                    <option value="intervals">Kyiv Digital: інтервали відключень</option>
-                    <option value="minimal">Світлий мінімалізм</option>
-                    <option value="dark">Темний</option>
-                    <option value="contrast">Високий контраст</option>
-                    <option value="compact">Компактна таблиця</option>
-                    <option value="bolt">Стиль ДТЕК</option>
-                    <option value="timeline">Часові смуги</option>
-                    <option value="agenda">Список інтервалів</option>
-                    <option value="radial">Радіальний графік</option>
-                    <option value="mosaic">Мозаїка годин</option>
-                    <option value="custom">Власний шаблон із файлу</option>
-                </select>
-                <p class="step-hint">Цей вибір діє лише для цього підключення.</p>
-                <p class="option-hint" id="imageTemplateGroupsHint" hidden></p>
-                <p class="option-hint" id="imageTemplateDescription" hidden></p>
-                <label class="option-row" for="showScheduleChanges">
-                    <div class="option-text">
-                        <span class="option-title">Позначати зміни в графіку</span>
-                        <span class="option-hint">Коли графік на день змінився, на новому зображенні нові відключення обведено помаранчевим пунктиром, скасовані — заштриховано зеленим, а під графіком є пояснення.</span>
-                    </div>
-                    <span class="toggle"><input type="checkbox" id="showScheduleChanges" /><span class="toggle-track"></span></span>
-                </label>
-                <div class="template-actions">
-                    <button type="button" class="btn-reset-top" id="openBrowserTemplateEditor">Редактор на сайті ↗</button>
-                    <button type="button" class="btn-reset-top" id="openTemplateBuilder">Відкрити конструктор</button>
-                    <button type="button" class="btn-reset-top" id="downloadSelectedImageTemplate">Скачати вибраний HTML</button>
-                </div>
-                <p class="option-hint">«Редактор на сайті» відкриває окрему сторінку у браузері. Після редагування збережіть HTML-файл і завантажте його сюди як власний шаблон.</p>
-                <p class="option-hint" id="templateDownloadStatus" role="status" aria-live="polite"></p>
-                <p id="templateBrowserLinkWrap" hidden><a id="templateBrowserLink" target="_blank" rel="noopener noreferrer">Відкрити сторінку редактора ↗</a></p>
-                <div id="customImageTemplateControls" hidden>
-                    <div class="template-import-zone" id="customImageTemplateDropZone" aria-labelledby="customImageTemplateImportTitle">
-                        <p class="option-title" id="customImageTemplateImportTitle">Завантажити HTML-шаблон</p>
+                    <div class="notice" id="editorNotice" hidden>
+                        <p id="editorHint" role="status" tabindex="-1"></p>
                         <div class="template-actions">
-                            <button type="button" class="btn-reset-top" id="chooseCustomImageTemplateFile" aria-controls="customImageTemplateFile">Обрати HTML-файл</button>
-                            <button type="button" class="btn-reset-top" id="pasteCustomImageTemplate">Вставити HTML-код</button>
+                            <button type="button" class="btn-reset-top" id="keepBotTemplate">Залишити дизайн бота</button>
+                            <button type="button" class="btn-reset-top" id="keepFormTemplate">Застосувати шаблон</button>
                         </div>
-                        <input type="file" id="customImageTemplateFile" accept=".html,.htm,text/html" aria-describedby="customImageTemplateStatus" hidden />
-                        <p class="option-hint">Або перетягніть HTML-файл сюди. Якщо Telegram Desktop не відкриває вибір файла, скористайтеся «Вставити HTML-код».</p>
                     </div>
-                    <p class="option-hint">Підтримується повний HTML із CSS та позначками даних. Максимальний розмір — 256 КіБ. Скрипти, обробники подій та зовнішні ресурси не підтримуються.</p>
-                    <button type="button" class="btn-reset-top" id="downloadImageTemplateSample">Завантажити приклад HTML</button>
-                    <button type="button" class="btn-reset-top" id="exportImageTemplate">Експортувати свій HTML</button>
-                    <p class="option-hint">Позначка {{schedule}} обов’язкова: бот підставить сюди графік. Також доступні {{date}}, {{weekday}}, {{region}}, {{group}}, {{address}} та {{updatedAt}}.</p>
-                    <p class="save-status" id="customImageTemplateStatus" role="status" aria-live="polite"></p>
+                    <p class="option-hint" id="imageTemplateGroupsHint" hidden></p>
+                    <div id="customImageTemplateControls" hidden>
+                        <p class="save-status" id="customImageTemplateStatus" role="status" aria-live="polite" tabindex="-1"></p>
+                        <div class="template-import-zone" id="customImageTemplateDropZone" aria-labelledby="customImageTemplateImportTitle">
+                            <p class="option-title" id="customImageTemplateImportTitle">Імпорт HTML до 256 КіБ</p>
+                            <div class="template-actions">
+                                <button type="button" class="btn-reset-top" id="chooseCustomImageTemplateFile" aria-controls="customImageTemplateFile">Обрати файл</button>
+                                <button type="button" class="btn-reset-top" id="pasteCustomImageTemplate">Вставити HTML-код</button>
+                            </div>
+                            <input type="file" id="customImageTemplateFile" accept=".html,.htm,text/html" aria-describedby="customImageTemplateStatus" hidden />
+                            <p class="option-hint">Можна перетягнути файл. Потрібна позначка {{schedule}}. Без скриптів і зовнішніх ресурсів.</p>
+                        </div>
+                        <div class="template-actions">
+                            <button type="button" class="btn-reset-top" id="downloadImageTemplateSample">Приклад HTML</button>
+                            <button type="button" class="btn-reset-top" id="exportImageTemplate">Експорт HTML</button>
+                        </div>
+                    </div>
+                        <label class="option-row" for="showScheduleChanges">
+                            <span class="option-text"><span class="option-title">Виділяти зміни на графіку</span></span>
+                            <span class="toggle"><input type="checkbox" id="showScheduleChanges" /><span class="toggle-track"></span></span>
+                        </label>
+                        <div id="changeShapeOption" hidden>
+                            <label class="section-title" for="changeShape">Позначки змін</label>
+                            <select class="text-input" id="changeShape">
+                                <option value="line">Лінія знизу</option>
+                                <option value="frame">Рамка</option>
+                                <option value="template" id="changeShapeDefault">Як у шаблоні</option>
+                            </select>
+                        </div>
+                        <label class="option-row" id="changeIntervalsOption" for="showChangeIntervals" hidden>
+                            <span class="option-text"><span class="option-title">Показувати зміни списком під графіком</span><span class="option-hint">Наприклад, + 17:30–19:30, − 06:00–08:00</span></span>
+                            <span class="toggle"><input type="checkbox" id="showChangeIntervals" /><span class="toggle-track"></span></span>
+                        </label>
+                        <label class="option-row" for="showAddressLine">
+                            <span class="option-text"><span class="option-title">Показувати адресу в чаті</span><span class="option-hint"><span id="addressVisibility"></span></span></span>
+                            <span class="toggle"><input type="checkbox" id="showAddressLine" /><span class="toggle-track"></span></span>
+                        </label>
                 </div>
-            </div>
+                <details class="advanced-options" id="browserTools">
+                    <summary>Редактор у браузері й HTML</summary>
+                    <p class="option-hint" id="imageTemplateDescription" hidden></p>
+                    <div class="template-actions">
+                        <button type="button" class="btn-reset-top" id="openBrowserTemplateEditor">Відкрити на сайті ↗</button>
+                        <button type="button" class="btn-reset-top" id="downloadSelectedImageTemplate">Завантажити HTML</button>
+                    </div>
+                    <p class="option-hint" id="templateDownloadStatus" role="status" aria-live="polite"></p>
+                    <p id="templateBrowserLinkWrap" hidden><a id="templateBrowserLink" target="_blank" rel="noopener noreferrer">Відкрити сторінку редактора ↗</a></p>
+                </details>
 
-            <!-- Presets -->
-            <div class="section">
-                <p class="section-title">Готові шаблони підпису</p>
-                <div class="preset-grid">
-                    <button type="button" class="preset-card" id="presetStd">
-                        <span class="preset-icon">📋</span>
-                        <span class="preset-name">Стандартний</span>
-                        <span class="preset-desc">Усі рядки компактно</span>
-                    </button>
-                    <button type="button" class="preset-card" id="presetList">
-                        <span class="preset-icon">📱</span>
-                        <span class="preset-name">Наочний списком</span>
-                        <span class="preset-desc">Слоти у стовпчик + години</span>
-                    </button>
-                    <button type="button" class="preset-card" id="presetChannel">
-                        <span class="preset-icon">🏢</span>
-                        <span class="preset-name">Для каналу / ОСББ</span>
-                        <span class="preset-desc">Списком, сума годин, відступи</span>
-                    </button>
-                    <button type="button" class="preset-card" id="presetCompact">
-                        <span class="preset-icon">⚡</span>
-                        <span class="preset-name">Компактний</span>
-                        <span class="preset-desc">Лише дата, група і слоти</span>
-                    </button>
+                <div class="preview-container">
+                    <div class="preview-header-bar">
+                        <span class="section-title">Приклад повідомлення</span>
+                    </div>
+                    <div class="tg-mock-card">
+                        <div class="preview-tabs" role="group" aria-label="Стан у прикладі">
+                            <button type="button" class="preview-tab active" id="tabOutages" aria-pressed="true">Є вимкнення</button>
+                            <button type="button" class="preview-tab" id="tabClear" aria-pressed="false">Без планових</button>
+                            <button type="button" class="preview-tab" id="tabNoData" aria-pressed="false">Немає даних</button>
+                        </div>
+                        <div class="tg-mock-image" id="sampleImage">
+                            <span class="tg-mock-badge" id="imageTemplatePreviewLabel">Графік відключень</span>
+                            <div class="image-template-preview" id="imageTemplatePreview" aria-label="Приклад вигляду зображення"></div>
+                            <div class="custom-template-viewport" id="customImageTemplateViewport" hidden>
+                                <div class="template-preview-canvas"><iframe class="custom-template-preview" id="customImageTemplatePreview" title="Приклад дизайну графіка" sandbox="" referrerpolicy="no-referrer" hidden></iframe></div>
+                            </div>
+                        </div>
+                        <div class="preview-bubble" id="previewBubble"></div>
+                        <div class="preview-footer-meta">
+                            <span class="preview-counter" id="previewCounter">0 / 1024 символів</span>
+                        </div>
+                    </div>
                 </div>
-            </div>
 
-            <details class="advanced-options">
-                <summary>Налаштувати деталі вигляду</summary>
+                <div class="section">
+                    <p class="section-title" id="captionLabel">Підпис</p>
+                    <div class="preset-grid" role="group" aria-labelledby="captionLabel">
+                        <button type="button" class="preset-card" id="presetStd">Стандартний</button>
+                        <button type="button" class="preset-card" id="presetList">Списком</button>
+                        <button type="button" class="preset-card" id="presetChannel">Для каналу</button>
+                        <button type="button" class="preset-card" id="presetCompact">Короткий</button>
+                    </div>
+                </div>
+                <details class="advanced-options">
+                    <summary>Назва адреси й текст</summary>
+                    <!-- Custom Address Label -->
+                    <div class="section">
+                        <label class="section-title" for="customAddressText">Назва замість адреси</label>
+                        <p class="step-hint">Видно лише коли показ адреси ввімкнено.</p>
+                        <div class="field-group">
+                            <input type="text" class="text-input" id="customAddressText" maxlength="120" placeholder="Наприклад, ЖК Сонячний" />
+                            <div class="field-meta-row">
+                                <div class="quick-chips">
+                                    <button type="button" class="snippet-chip" id="chipClearCustomAddr">Очистити назву</button>
+                                </div>
+                                <div class="char-limit" id="customAddressLimit">0 / 120</div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- Header -->
+                    <div class="section">
+                        <label class="section-title" for="headerText">Заголовок зверху</label>
+                        <div class="field-group">
+                            <textarea id="headerText" rows="2" maxlength="200" placeholder="Текст зверху поста (необов'язково)"></textarea>
+                            <div class="field-meta-row">
+                                <div class="quick-chips">
+                                    <button type="button" class="snippet-chip" id="chipHeader1">⚡ Графік відключень світла</button>
+                                    <button type="button" class="snippet-chip" id="chipHeader2">📢 Актуальний графік ДТЕК</button>
+                                </div>
+                                <div class="char-limit" id="headerLimit">0 / 200</div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- Footer -->
+                    <div class="section">
+                        <label class="section-title" for="footerText">Підпис внизу</label>
+                        <div class="field-group">
+                            <textarea id="footerText" rows="2" maxlength="200" placeholder="Текст внизу поста (необов'язково)"></textarea>
+                            <div class="field-meta-row">
+                                <div class="quick-chips">
+                                    <button type="button" class="snippet-chip" id="chipFooter1">🔋 Заряджайте павербанки завчасно!</button>
+                                    <button type="button" class="snippet-chip" id="chipFooter2">💬 Питання та обговорення в чаті</button>
+                                </div>
+                                <div class="char-limit" id="footerLimit">0 / 200</div>
+                            </div>
+                        </div>
+                    </div>
+
+                </details>
+                <details class="advanced-options">
+                    <summary>Формат інтервалів і дати</summary>
+                    <!-- Formatting & Structure -->
+                    <div class="section">
+                        <div class="option-list">
+                            <label class="option-row" for="multilineIntervals">
+                                <div class="option-text">
+                                    <span class="option-title">Інтервали у стовпчик</span>
+                                </div>
+                                <span class="toggle"><input type="checkbox" id="multilineIntervals" /><span class="toggle-track"></span></span>
+                            </label>
+
+                            <label class="option-row" for="showOutageDuration">
+                                <div class="option-text">
+                                    <span class="option-title">Тривалість кожного відключення</span>
+                                </div>
+                                <span class="toggle"><input type="checkbox" id="showOutageDuration" /><span class="toggle-track"></span></span>
+                            </label>
+
+                            <label class="option-row" for="showTotalOutageHours">
+                                <div class="option-text">
+                                    <span class="option-title">Сумарний час без світла за добу</span>
+                                </div>
+                                <span class="toggle"><input type="checkbox" id="showTotalOutageHours" /><span class="toggle-track"></span></span>
+                            </label>
+
+                            <label class="option-row" for="showWeekday">
+                                <div class="option-text">
+                                    <span class="option-title">День тижня біля дати</span>
+                                </div>
+                                <span class="toggle"><input type="checkbox" id="showWeekday" checked /><span class="toggle-track"></span></span>
+                            </label>
+
+                            <label class="option-row" for="blankLineBetweenSections">
+                                <div class="option-text">
+                                    <span class="option-title">Відступи між блоками</span>
+                                </div>
+                                <span class="toggle"><input type="checkbox" id="blankLineBetweenSections" /><span class="toggle-track"></span></span>
+                            </label>
+                        </div>
+                    </div>
+
+                </details>
+                <details class="advanced-options">
+                    <summary>Рядки й емодзі</summary>
+                    <!-- Line visibility + prefixes -->
+                    <div class="section">
+
+                        <div class="line-row">
+                            <label class="toggle"><input type="checkbox" id="showDateLine" checked /><span class="toggle-track"></span></label>
+                            <label class="line-name" for="showDateLine">Дата</label>
+                            <div class="emoji-chips" data-target="datePrefix" role="group" aria-label="Емодзі для рядка «Дата»">
+                                <button type="button" class="emoji-chip">📅</button>
+                                <button type="button" class="emoji-chip">🗓</button>
+                                <button type="button" class="emoji-chip">📌</button>
+                            </div>
+                            <input type="text" class="line-prefix-input" id="datePrefix" aria-label="Свій емодзі для рядка «Дата»" placeholder="📅" maxlength="12" />
+                        </div>
+
+                        <div class="line-row">
+                            <span class="toggle-spacer"></span>
+                            <span class="line-name">Адреса</span>
+                            <div class="emoji-chips" data-target="addressPrefix" role="group" aria-label="Емодзі для рядка «Адреса»">
+                                <button type="button" class="emoji-chip">🏠</button>
+                                <button type="button" class="emoji-chip">🏢</button>
+                                <button type="button" class="emoji-chip">📍</button>
+                            </div>
+                            <input type="text" class="line-prefix-input" id="addressPrefix" aria-label="Свій емодзі для рядка «Адреса»" placeholder="🏠" maxlength="12" />
+                        </div>
+
+                        <div class="line-row">
+                            <label class="toggle"><input type="checkbox" id="showGroupLine" checked /><span class="toggle-track"></span></label>
+                            <label class="line-name" for="showGroupLine">Група</label>
+                            <div class="emoji-chips" data-target="groupPrefix" role="group" aria-label="Емодзі для рядка «Група»">
+                                <button type="button" class="emoji-chip">🔌</button>
+                                <button type="button" class="emoji-chip">⚡</button>
+                                <button type="button" class="emoji-chip">💡</button>
+                            </div>
+                            <input type="text" class="line-prefix-input" id="groupPrefix" aria-label="Свій емодзі для рядка «Група»" placeholder="🔌" maxlength="12" />
+                        </div>
+
+                        <div class="line-row">
+                            <label class="toggle"><input type="checkbox" id="showOutageTimesLines" checked /><span class="toggle-track"></span></label>
+                            <label class="line-name" for="showOutageTimesLines">Відключення</label>
+                            <div class="emoji-chips" data-target="outagePrefix" role="group" aria-label="Емодзі для рядка «Відключення»">
+                                <button type="button" class="emoji-chip">🔴</button>
+                                <button type="button" class="emoji-chip">❌</button>
+                                <button type="button" class="emoji-chip">🌑</button>
+                            </div>
+                            <input type="text" class="line-prefix-input" id="outagePrefix" aria-label="Свій емодзі для рядка «Відключення»" placeholder="🔴" maxlength="12" />
+                        </div>
+
+                        <div class="line-row">
+                            <span class="toggle-spacer"></span>
+                            <span class="line-name" id="possiblePrefixName">Можливі</span>
+                            <div class="emoji-chips" data-target="possiblePrefix" role="group" aria-label="Емодзі для рядка «Можливі»">
+                                <button type="button" class="emoji-chip">🟠</button>
+                                <button type="button" class="emoji-chip">🟡</button>
+                                <button type="button" class="emoji-chip">⚡</button>
+                            </div>
+                            <input type="text" class="line-prefix-input" id="possiblePrefix" aria-label="Свій емодзі для рядка «Можливі»" placeholder="🟠" maxlength="12" />
+                        </div>
+
+                        <div class="line-row">
+                            <span class="toggle-spacer"></span>
+                            <span class="line-name" id="totalOutagePrefixName">Всього годин</span>
+                            <div class="emoji-chips" data-target="totalOutagePrefix" role="group" aria-label="Емодзі для рядка «Всього годин»">
+                                <button type="button" class="emoji-chip">⏱</button>
+                                <button type="button" class="emoji-chip">📊</button>
+                                <button type="button" class="emoji-chip">⏳</button>
+                            </div>
+                            <input type="text" class="line-prefix-input" id="totalOutagePrefix" aria-label="Свій емодзі для рядка «Всього годин»" placeholder="⏱" maxlength="12" />
+                        </div>
+
+                        <div class="line-row">
+                            <label class="toggle"><input type="checkbox" id="showOutageInfoLine" checked /><span class="toggle-track"></span></label>
+                            <label class="line-name" for="showOutageInfoLine">Дод. інфо</label>
+                            <div class="emoji-chips" data-target="infoPrefix" role="group" aria-label="Емодзі для рядка «Дод. інфо»">
+                                <button type="button" class="emoji-chip">ℹ️</button>
+                                <button type="button" class="emoji-chip">📢</button>
+                                <button type="button" class="emoji-chip">🛠</button>
+                            </div>
+                            <input type="text" class="line-prefix-input" id="infoPrefix" aria-label="Свій емодзі для рядка «Дод. інфо»" placeholder="ℹ️" maxlength="12" />
+                        </div>
+
+                        <div class="line-row">
+                            <label class="toggle"><input type="checkbox" id="showUpdateTimeLine" checked /><span class="toggle-track"></span></label>
+                            <label class="line-name" for="showUpdateTimeLine">Оновлено</label>
+                            <div class="emoji-chips" data-target="updateTimePrefix" role="group" aria-label="Емодзі для рядка «Оновлено»">
+                                <button type="button" class="emoji-chip">🕒</button>
+                                <button type="button" class="emoji-chip">🔄</button>
+                                <button type="button" class="emoji-chip">⌚</button>
+                            </div>
+                            <input type="text" class="line-prefix-input" id="updateTimePrefix" aria-label="Свій емодзі для рядка «Оновлено»" placeholder="🕒" maxlength="12" />
+                        </div>
+
+                        <div class="line-row">
+                            <span class="toggle-spacer"></span>
+                            <span class="line-name" id="noOutagePrefixName">Без відкл.</span>
+                            <div class="emoji-chips" data-target="noOutagePrefix" role="group" aria-label="Емодзі для рядка «Без відкл.»">
+                                <button type="button" class="emoji-chip">✅</button>
+                                <button type="button" class="emoji-chip">🟢</button>
+                                <button type="button" class="emoji-chip">💡</button>
+                            </div>
+                            <input type="text" class="line-prefix-input" id="noOutagePrefix" aria-label="Свій емодзі для рядка «Без відкл.»" placeholder="✅" maxlength="12" />
+                        </div>
+
+                        <div class="line-row">
+                            <span class="toggle-spacer"></span>
+                            <span class="line-name" id="noDataPrefixName">Немає даних</span>
+                            <div class="emoji-chips" data-target="noDataPrefix" role="group" aria-label="Емодзі для рядка «Немає даних»">
+                                <button type="button" class="emoji-chip">⚠️</button>
+                                <button type="button" class="emoji-chip">❓</button>
+                                <button type="button" class="emoji-chip">⏳</button>
+                            </div>
+                            <input type="text" class="line-prefix-input" id="noDataPrefix" aria-label="Свій емодзі для рядка «Немає даних»" placeholder="⚠️" maxlength="12" />
+                        </div>
+                    </div>
+
+                </details>
                 <button type="button" class="btn-reset-top" id="resetBtn">Відновити стандартний вигляд</button>
-            <!-- Formatting & Structure -->
-            <div class="section">
-                <p class="section-title">Формат та структура</p>
-                <div class="option-list">
-                    <label class="option-row" for="multilineIntervals">
-                        <div class="option-text">
-                            <span class="option-title">📑 Інтервали у стовпчик</span>
-                            <span class="option-hint">Кожен часовий проміжок з нового рядка через маркер «•»</span>
-                        </div>
-                        <span class="toggle"><input type="checkbox" id="multilineIntervals" /><span class="toggle-track"></span></span>
-                    </label>
-
-                    <label class="option-row" for="showOutageDuration">
-                        <div class="option-text">
-                            <span class="option-title">⏳ Тривалість кожного відключення</span>
-                            <span class="option-hint">Додає тривалість поруч з інтервалом, напр. 08:00-12:00 (4 год)</span>
-                        </div>
-                        <span class="toggle"><input type="checkbox" id="showOutageDuration" /><span class="toggle-track"></span></span>
-                    </label>
-
-                    <label class="option-row" for="showTotalOutageHours">
-                        <div class="option-text">
-                            <span class="option-title">⏱ Сумарний час без світла за добу</span>
-                            <span class="option-hint">Показує підсумковий рядок: «Всього без світла: 8 год»</span>
-                        </div>
-                        <span class="toggle"><input type="checkbox" id="showTotalOutageHours" /><span class="toggle-track"></span></span>
-                    </label>
-
-                    <label class="option-row" for="showWeekday">
-                        <div class="option-text">
-                            <span class="option-title">📆 День тижня біля дати</span>
-                            <span class="option-hint">Наприклад: 17.10.2026 (субота)</span>
-                        </div>
-                        <span class="toggle"><input type="checkbox" id="showWeekday" checked /><span class="toggle-track"></span></span>
-                    </label>
-
-                    <label class="option-row" for="blankLineBetweenSections">
-                        <div class="option-text">
-                            <span class="option-title">↕️ Відступи між блоками</span>
-                            <span class="option-hint">Візуально розділяє адресу, графік та додаткову інформацію порожнім рядком</span>
-                        </div>
-                        <span class="toggle"><input type="checkbox" id="blankLineBetweenSections" /><span class="toggle-track"></span></span>
-                    </label>
-                </div>
-            </div>
-
-            <!-- Line visibility + prefixes -->
-            <div class="section">
-                <p class="section-title">Рядки та емодзі</p>
-
-                <div class="line-row">
-                    <label class="toggle"><input type="checkbox" id="showDateLine" checked /><span class="toggle-track"></span></label>
-                    <label class="line-name" for="showDateLine">Дата</label>
-                    <div class="emoji-chips" data-target="datePrefix" role="group" aria-label="Емодзі для рядка «Дата»">
-                        <button type="button" class="emoji-chip">📅</button>
-                        <button type="button" class="emoji-chip">🗓</button>
-                        <button type="button" class="emoji-chip">📌</button>
-                    </div>
-                    <input type="text" class="line-prefix-input" id="datePrefix" aria-label="Свій емодзі для рядка «Дата»" placeholder="📅" maxlength="12" />
-                </div>
-
-                <div class="line-row">
-                    <label class="toggle"><input type="checkbox" id="showAddressLine" checked /><span class="toggle-track"></span></label>
-                    <label class="line-name" for="showAddressLine">Адреса</label>
-                    <div class="emoji-chips" data-target="addressPrefix" role="group" aria-label="Емодзі для рядка «Адреса»">
-                        <button type="button" class="emoji-chip">🏠</button>
-                        <button type="button" class="emoji-chip">🏢</button>
-                        <button type="button" class="emoji-chip">📍</button>
-                    </div>
-                    <input type="text" class="line-prefix-input" id="addressPrefix" aria-label="Свій емодзі для рядка «Адреса»" placeholder="🏠" maxlength="12" />
-                </div>
-
-                <div class="line-row">
-                    <label class="toggle"><input type="checkbox" id="showGroupLine" checked /><span class="toggle-track"></span></label>
-                    <label class="line-name" for="showGroupLine">Група</label>
-                    <div class="emoji-chips" data-target="groupPrefix" role="group" aria-label="Емодзі для рядка «Група»">
-                        <button type="button" class="emoji-chip">🔌</button>
-                        <button type="button" class="emoji-chip">⚡</button>
-                        <button type="button" class="emoji-chip">💡</button>
-                    </div>
-                    <input type="text" class="line-prefix-input" id="groupPrefix" aria-label="Свій емодзі для рядка «Група»" placeholder="🔌" maxlength="12" />
-                </div>
-
-                <div class="line-row">
-                    <label class="toggle"><input type="checkbox" id="showOutageTimesLines" checked /><span class="toggle-track"></span></label>
-                    <label class="line-name" for="showOutageTimesLines">Відключення</label>
-                    <div class="emoji-chips" data-target="outagePrefix" role="group" aria-label="Емодзі для рядка «Відключення»">
-                        <button type="button" class="emoji-chip">🔴</button>
-                        <button type="button" class="emoji-chip">❌</button>
-                        <button type="button" class="emoji-chip">🌑</button>
-                    </div>
-                    <input type="text" class="line-prefix-input" id="outagePrefix" aria-label="Свій емодзі для рядка «Відключення»" placeholder="🔴" maxlength="12" />
-                </div>
-
-                <div class="line-row">
-                    <span class="toggle-spacer"></span>
-                    <span class="line-name" id="possiblePrefixName">Можливі</span>
-                    <div class="emoji-chips" data-target="possiblePrefix" role="group" aria-label="Емодзі для рядка «Можливі»">
-                        <button type="button" class="emoji-chip">🟠</button>
-                        <button type="button" class="emoji-chip">🟡</button>
-                        <button type="button" class="emoji-chip">⚡</button>
-                    </div>
-                    <input type="text" class="line-prefix-input" id="possiblePrefix" aria-label="Свій емодзі для рядка «Можливі»" placeholder="🟠" maxlength="12" />
-                </div>
-
-                <div class="line-row">
-                    <span class="toggle-spacer"></span>
-                    <span class="line-name" id="totalOutagePrefixName">Всього годин</span>
-                    <div class="emoji-chips" data-target="totalOutagePrefix" role="group" aria-label="Емодзі для рядка «Всього годин»">
-                        <button type="button" class="emoji-chip">⏱</button>
-                        <button type="button" class="emoji-chip">📊</button>
-                        <button type="button" class="emoji-chip">⏳</button>
-                    </div>
-                    <input type="text" class="line-prefix-input" id="totalOutagePrefix" aria-label="Свій емодзі для рядка «Всього годин»" placeholder="⏱" maxlength="12" />
-                </div>
-
-                <div class="line-row">
-                    <label class="toggle"><input type="checkbox" id="showOutageInfoLine" checked /><span class="toggle-track"></span></label>
-                    <label class="line-name" for="showOutageInfoLine">Дод. інфо</label>
-                    <div class="emoji-chips" data-target="infoPrefix" role="group" aria-label="Емодзі для рядка «Дод. інфо»">
-                        <button type="button" class="emoji-chip">ℹ️</button>
-                        <button type="button" class="emoji-chip">📢</button>
-                        <button type="button" class="emoji-chip">🛠</button>
-                    </div>
-                    <input type="text" class="line-prefix-input" id="infoPrefix" aria-label="Свій емодзі для рядка «Дод. інфо»" placeholder="ℹ️" maxlength="12" />
-                </div>
-
-                <div class="line-row">
-                    <label class="toggle"><input type="checkbox" id="showUpdateTimeLine" checked /><span class="toggle-track"></span></label>
-                    <label class="line-name" for="showUpdateTimeLine">Оновлено</label>
-                    <div class="emoji-chips" data-target="updateTimePrefix" role="group" aria-label="Емодзі для рядка «Оновлено»">
-                        <button type="button" class="emoji-chip">🕒</button>
-                        <button type="button" class="emoji-chip">🔄</button>
-                        <button type="button" class="emoji-chip">⌚</button>
-                    </div>
-                    <input type="text" class="line-prefix-input" id="updateTimePrefix" aria-label="Свій емодзі для рядка «Оновлено»" placeholder="🕒" maxlength="12" />
-                </div>
-
-                <div class="line-row">
-                    <span class="toggle-spacer"></span>
-                    <span class="line-name" id="noOutagePrefixName">Без відкл.</span>
-                    <div class="emoji-chips" data-target="noOutagePrefix" role="group" aria-label="Емодзі для рядка «Без відкл.»">
-                        <button type="button" class="emoji-chip">✅</button>
-                        <button type="button" class="emoji-chip">🟢</button>
-                        <button type="button" class="emoji-chip">💡</button>
-                    </div>
-                    <input type="text" class="line-prefix-input" id="noOutagePrefix" aria-label="Свій емодзі для рядка «Без відкл.»" placeholder="✅" maxlength="12" />
-                </div>
-
-                <div class="line-row">
-                    <span class="toggle-spacer"></span>
-                    <span class="line-name" id="noDataPrefixName">Немає даних</span>
-                    <div class="emoji-chips" data-target="noDataPrefix" role="group" aria-label="Емодзі для рядка «Немає даних»">
-                        <button type="button" class="emoji-chip">⚠️</button>
-                        <button type="button" class="emoji-chip">❓</button>
-                        <button type="button" class="emoji-chip">⏳</button>
-                    </div>
-                    <input type="text" class="line-prefix-input" id="noDataPrefix" aria-label="Свій емодзі для рядка «Немає даних»" placeholder="⚠️" maxlength="12" />
-                </div>
-            </div>
-
-            <!-- Custom Address Label -->
-            <div class="section">
-                <label class="section-title" for="customAddressText">Власна назва адреси або ЖК</label>
-                <div class="field-group">
-                    <input type="text" class="text-input" id="customAddressText" maxlength="120" placeholder="Напр.: ЖК Файна Таун, буд. 5 (замість адреси ДТЕК)" />
-                    <div class="field-meta-row">
-                        <div class="quick-chips">
-                            <button type="button" class="snippet-chip" id="chipClearCustomAddr">Очистити (стандартна адреса)</button>
-                        </div>
-                        <div class="char-limit" id="customAddressLimit">0 / 120</div>
-                    </div>
-                </div>
-            </div>
-
-            <!-- Header -->
-            <div class="section">
-                <label class="section-title" for="headerText">Заголовок зверху</label>
-                <div class="field-group">
-                    <textarea id="headerText" rows="2" maxlength="200" placeholder="Текст зверху поста (необов'язково)"></textarea>
-                    <div class="field-meta-row">
-                        <div class="quick-chips">
-                            <button type="button" class="snippet-chip" id="chipHeader1">⚡ Графік відключень світла</button>
-                            <button type="button" class="snippet-chip" id="chipHeader2">📢 Актуальний графік ДТЕК</button>
-                        </div>
-                        <div class="char-limit" id="headerLimit">0 / 200</div>
-                    </div>
-                </div>
-            </div>
-
-            <!-- Footer -->
-            <div class="section">
-                <label class="section-title" for="footerText">Підпис внизу</label>
-                <div class="field-group">
-                    <textarea id="footerText" rows="2" maxlength="200" placeholder="Текст внизу поста (необов'язково)"></textarea>
-                    <div class="field-meta-row">
-                        <div class="quick-chips">
-                            <button type="button" class="snippet-chip" id="chipFooter1">🔋 Заряджайте павербанки завчасно!</button>
-                            <button type="button" class="snippet-chip" id="chipFooter2">💬 Питання та обговорення в чаті</button>
-                        </div>
-                        <div class="char-limit" id="footerLimit">0 / 200</div>
-                    </div>
-                </div>
-            </div>
-
-            </details>
             </section>
             <section id="reviewStep" aria-labelledby="reviewTitle" hidden>
-                <h2 id="reviewTitle" tabindex="-1">Усе правильно?</h2>
-                <p class="step-hint">Зміни почнуть діяти після збереження.</p>
+                <h2 id="reviewTitle" tabindex="-1">Перед збереженням</h2>
                 <dl id="settingsSummary" class="settings-summary"></dl>
             </section>
             <div class="save-bar">
                 <button type="button" class="btn-reset-top" id="stepBackBtn" hidden>Назад</button>
-                <button type="button" class="btn-save" id="stepNextBtn">Далі: вигляд</button>
-                <button type="button" class="btn-save" id="saveBtn" hidden>Зберегти налаштування</button>
+                <button type="button" class="btn-save" id="stepNextBtn">Далі</button>
+                <button type="button" class="btn-save" id="saveBtn" hidden>Зберегти</button>
                 <span class="save-status" id="saveStatus" role="status" aria-live="polite"></span>
             </div>
         </div>
@@ -422,62 +453,75 @@
 </div>
 <dialog class="template-studio" id="templateBuilderDialog" aria-labelledby="templateBuilderTitle" hidden>
     <header class="studio-header">
-        <div><p class="eyebrow">Власний вигляд графіка</p><h2 id="templateBuilderTitle" tabindex="-1">Конструктор шаблону</h2></div>
-        <button type="button" class="btn-reset-top" id="closeTemplateBuilder">Назад до поста</button>
+        <h2 id="templateBuilderTitle" tabindex="-1">Конструктор</h2>
+        <div class="studio-history" role="group" aria-label="Історія змін">
+            <button type="button" id="builderUndo" aria-label="Скасувати зміну" title="Скасувати зміну" disabled><svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 5 3 11l6 6M3 11h11a7 7 0 0 1 7 7"/></svg></button>
+            <button type="button" id="builderRedo" aria-label="Повторити зміну" title="Повторити зміну" disabled><svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m15 5 6 6-6 6m6-6H10a7 7 0 0 0-7 7"/></svg></button>
+        </div>
+        <button type="button" class="btn-reset-top" id="closeTemplateBuilder">Назад</button>
     </header>
     <div class="studio-body">
         <div class="studio-editor">
-            <details class="template-assistant" id="builderGuide"></details>
-            <div class="studio-base">
-                <label for="templateBuilderBase" class="option-title">Взяти за основу</label>
-                <div class="studio-base-row"><select id="templateBuilderBase" class="text-input"></select><button type="button" class="btn-reset-top" id="loadTemplateBuilderBase">Відкрити</button></div>
-                <p class="option-hint">«Відкрити» замінить чернетку вибраним шаблоном.</p>
-            </div>
             <div class="studio-tabs" role="tablist" aria-label="Редактор шаблону">
-                <button type="button" class="preview-tab active" id="templateBuilderDesignTab" role="tab" aria-selected="true" aria-controls="templateBuilderDesign">Вигляд</button>
-                <button type="button" class="preview-tab" id="templateBuilderCodeTab" role="tab" aria-selected="false" aria-controls="templateBuilderCode">HTML / CSS</button>
+                <button type="button" class="preview-tab active" id="templateBuilderDesignTab" role="tab" aria-selected="true" aria-controls="templateBuilderDesign">Дизайн</button>
+                <button type="button" class="preview-tab" id="templateBuilderCodeTab" role="tab" aria-selected="false" tabindex="-1" aria-controls="templateBuilderCode">HTML / CSS</button>
             </div>
             <div id="templateBuilderDesign" role="tabpanel" aria-labelledby="templateBuilderDesignTab">
-                <p class="option-hint">Параметри змінюють вибраний дизайн. Інший тип графіка відкрийте зі списку основ. Для довільних змін — HTML / CSS.</p>
-                <div class="image-template-builder">
-                    <label>Розкладка<select class="text-input" id="templateBuilderLayout"><option value="numeric">Групи колонками, години вниз</option><option value="standard">Групи рядками, години вправо</option><option value="custom-layout" disabled>Макет вибраної основи</option></select></label>
-                    <label>Шрифт<select class="text-input" id="templateBuilderFont"><option value="system">Системний</option><option value="arial">Arial</option><option value="verdana">Verdana</option></select></label>
-                    <label>Колір тла<input type="color" id="templateBuilderBackground" value="#e5e5e7" /></label>
-                    <label>Колір картки<input type="color" id="templateBuilderPanel" value="#f8f8f9" /></label>
-                    <label>Колір тексту<input type="color" id="templateBuilderText" value="#1d2129" /></label>
-                    <label>Межі клітинок<input type="color" id="templateBuilderBorder" value="#d7d8dd" /></label>
-                    <label>Є світло<input type="color" id="templateBuilderOn" value="#ffffff" /></label>
-                    <label>Немає світла<input type="color" id="templateBuilderOff" value="#182a4a" /></label>
-                    <label>Можливе відключення<input type="color" id="templateBuilderMaybe" value="#d4d6db" /></label>
-                    <label>Розмір часу<input class="text-input" type="number" id="templateBuilderSize" min="12" max="36" value="15" /></label>
-                    <label>Заокруглення клітинок<input class="text-input" type="number" id="templateBuilderRadius" min="0" max="24" value="8" /></label>
-                </div>
+            <div class="studio-base">
+                <label for="templateBuilderBase" class="sr-only">Готовий шаблон</label>
+                <div class="studio-base-row"><select id="templateBuilderBase" class="text-input"></select><button type="button" class="btn-reset-top" id="loadTemplateBuilderBase">Відкрити</button></div>
+            </div>
+                <div class="quick-palettes" id="builderPalettes" hidden role="group" aria-label="Швидка зміна палітри"></div>
+                <details class="template-assistant" id="builderGuide"></details>
+                <details class="advanced-options"><summary>Кольори</summary>
+                    <div class="image-template-builder">
+                        <label>Колір тла<input type="color" id="templateBuilderBackground" value="#e5e5e7" /></label>
+                        <label>Колір картки<input type="color" id="templateBuilderPanel" value="#f8f8f9" /></label>
+                        <label>Колір тексту<input type="color" id="templateBuilderText" value="#1d2129" /></label>
+                        <label>Межі клітинок<input type="color" id="templateBuilderBorder" value="#d7d8dd" /></label>
+                        <label>Є світло<input type="color" id="templateBuilderOn" value="#ffffff" /></label>
+                        <label>Немає світла<input type="color" id="templateBuilderOff" value="#182a4a" /></label>
+                        <label>Можливе відключення<input type="color" id="templateBuilderMaybe" value="#d4d6db" /></label>
+                    </div>
+                </details>
+                <details class="advanced-options"><summary>Заголовок і підпис</summary>
                 <label class="studio-field">Заголовок<input class="text-input" id="templateBuilderHeading" maxlength="120" value="Графік відключень" /></label>
                 <label class="studio-field">Підпис унизу<input class="text-input" id="templateBuilderFooter" maxlength="200" /></label>
                 <div id="builderFieldTags"></div>
-                <details class="advanced-options"><summary>Почати з простої погодинної сітки</summary><p class="option-hint">Замінить чернетку новою сіткою з параметрами вище.</p><button type="button" class="btn-reset-top" id="buildImageTemplate">Створити нову сітку</button></details>
+                </details>
+                <details class="advanced-options"><summary>Шрифт і клітинки</summary>
+                    <div class="image-template-builder">
+                        <label>Формат<select class="text-input" id="templateBuilderLayout"><option value="numeric">Колонки</option><option value="standard">Рядки</option><option value="custom-layout" disabled>Макет вибраної основи</option></select></label>
+                        <label>Шрифт<select class="text-input" id="templateBuilderFont"><option value="system">Системний</option><option value="arial">Arial</option><option value="verdana">Verdana</option></select></label>
+                        <label>Розмір часу<input class="text-input" type="number" id="templateBuilderSize" min="12" max="36" value="15" /></label>
+                        <label>Заокруглення клітинок<input class="text-input" type="number" id="templateBuilderRadius" min="0" max="24" value="8" /></label>
+                    </div>
+                </details>
+                <details class="advanced-options"><summary>Нова погодинна сітка</summary><p class="option-hint">Замінить чернетку новою сіткою з параметрами вище.</p><button type="button" class="btn-reset-top" id="buildImageTemplate">Створити нову сітку</button></details>
             </div>
             <div id="templateBuilderCode" role="tabpanel" aria-labelledby="templateBuilderCodeTab" hidden>
                 <label class="option-title" for="templateBuilderSource">HTML шаблону</label>
                 <textarea id="templateBuilderSource" class="studio-source" spellcheck="false" autocapitalize="off" autocomplete="off" aria-describedby="templateBuilderStatus templateBuilderHelp"></textarea>
                 <p class="option-hint" id="templateBuilderHelp">Збережіть {{schedule}} в окремому блоці. Доступні {{date}}, {{weekday}}, {{region}}, {{group}}, {{address}} та {{updatedAt}}. До 256 КіБ, без скриптів і зовнішніх ресурсів.</p>
             </div>
-            <div class="template-actions"><label class="btn-reset-top studio-upload">Імпорт HTML<input type="file" id="templateBuilderFile" accept=".html,.htm,text/html" /></label><button type="button" class="btn-reset-top" id="downloadTemplateBuilderDraft">Скачати HTML</button></div>
+            <details class="advanced-options studio-files"><summary>Імпорт і завантаження</summary>
+            <div class="template-actions"><label class="btn-reset-top studio-upload">Імпорт HTML<input type="file" id="templateBuilderFile" accept=".html,.htm,text/html" /></label><button type="button" class="btn-reset-top" id="downloadTemplateBuilderDraft">Завантажити HTML</button></div>
             <p class="option-hint" id="templateBuilderTransferStatus" role="status" aria-live="polite"></p>
+            </details>
         </div>
         <div class="studio-preview">
-            <div class="studio-preview-heading"><h3>Приклад на добу</h3><label>Масштаб<select id="templateBuilderZoom" class="text-input"><option value="fit">За шириною</option><option value="1">100%</option></select></label></div>
-            <p class="option-hint">4 години без світла → 2 можливе відключення → 4 зі світлом. Цикл повторюється до кінця доби.</p>
+            <div class="studio-preview-heading"><h3>Приклад</h3><label><span class="sr-only">Масштаб</span><select id="templateBuilderZoom" class="text-input"><option value="fit">За шириною</option><option value="1">100%</option></select></label></div>
             <div class="studio-preview-viewport" id="templateBuilderViewport"><div class="template-preview-canvas"><iframe id="builderTemplatePreview" title="Приклад власного шаблону" sandbox="" referrerpolicy="no-referrer"></iframe></div></div>
         </div>
     </div>
-    <footer class="studio-footer"><p class="save-status" id="templateBuilderStatus" role="status" aria-live="polite"></p><button type="button" class="btn-save" id="applyTemplateBuilder">Використати цей шаблон</button></footer>
+    <footer class="studio-footer"><p class="save-status" id="templateBuilderStatus" role="status" aria-live="polite"></p><button type="button" class="btn-save" id="applyTemplateBuilder">Застосувати шаблон</button></footer>
 </dialog>
 <script src="telegram-request.js?v=20261017-4"></script>
-<script src="schedule-template-core.js?v=20261203-1"></script>
-<script src="template-field-tags.js?v=20261110-1"></script>
-<script src="template-wizard.js?v=20261115-1"></script>
-<script src="template-editor-transfer.js?v=20261110-1"></script>
-<script src="post-settings.js?v=20261125-1"></script>
+<script src="schedule-frames.js?v=20261214-1"></script>
+<script src="schedule-template-core.js?v=20261214-3"></script>
+<script src="template-field-tags.js?v=20261212-3"></script>
+<script src="template-wizard.js?v=20261213-3"></script>
+<script src="template-editor-transfer.js?v=20261213-2"></script>
+<script src="post-settings.js?v=20261214-3"></script>
 </body>
 </html>

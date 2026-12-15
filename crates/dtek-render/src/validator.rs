@@ -513,7 +513,7 @@ fn visit(
                 if attr_name == "data-schedule-layout" {
                     if tag != "body" || !LAYOUTS.contains(value.as_str()) {
                         return Err(invalid(
-                            "data-schedule-layout дозволений на body зі значенням standard, numeric, intervals, timeline, agenda, radial, mosaic, splitday або markup.",
+                            "data-schedule-layout дозволений на body зі значенням standard, numeric, intervals, clean, timeline, agenda, radial, mosaic, splitday або markup.",
                         ));
                     }
                     ctx.body_layout = Some(value.clone());
@@ -1005,6 +1005,7 @@ static LAYOUTS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
         "standard",
         "numeric",
         "intervals",
+        "clean",
         "timeline",
         "agenda",
         "splitday",

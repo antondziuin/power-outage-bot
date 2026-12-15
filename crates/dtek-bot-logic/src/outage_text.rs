@@ -12,6 +12,57 @@ use crate::parsing::{
     try_normalize_manual_group_key,
 };
 
+/// Preserve the raw event key for coalescing. Only the displayed estimate may expire.
+/// A time without a date must belong to the day of the operator observation.
+pub(crate) fn current_estimate(
+    row: &dtek_core::models::DtekDataApiSubscription,
+    now: DateTime<Utc>,
+) -> Option<String> {
+    use chrono::{NaiveDateTime, NaiveTime};
+    use dtek_core::time::KYIV_TZ;
+    let outage = row.state.as_ref()?.get("outage")?;
+    if row.is_stale || outage.get("reported").and_then(|v| v.as_bool()) == Some(false) {
+        return None;
+    }
+    let explicit = outage
+        .get("end_at")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let value = explicit
+        .or_else(|| outage.get("end_text")?.as_str())?
+        .trim();
+    let local = if let Ok(d) = DateTime::parse_from_rfc3339(value) {
+        d.with_timezone(&KYIV_TZ)
+    } else if explicit.is_some() {
+        return None;
+    } else if let Some(dt) = ["%d.%m.%Y %H:%M", "%d.%m.%Y %H:%M:%S", "%Y-%m-%d %H:%M:%S"]
+        .iter()
+        .find_map(|f| NaiveDateTime::parse_from_str(value, f).ok())
+    {
+        dt.and_local_timezone(KYIV_TZ).single()?
+    } else {
+        let checked = DateTime::parse_from_rfc3339(row.last_checked_at.as_deref()?)
+            .ok()?
+            .with_timezone(&KYIV_TZ);
+        let time = NaiveTime::parse_from_str(value, "%H:%M").ok()?;
+        checked
+            .date_naive()
+            .and_time(time)
+            .and_local_timezone(KYIV_TZ)
+            .single()?
+    };
+    if local.with_timezone(&Utc) <= now {
+        return None;
+    }
+    let format = if local.date_naive() == now.with_timezone(&KYIV_TZ).date_naive() {
+        "%H:%M"
+    } else {
+        "%d.%m.%Y %H:%M"
+    };
+    Some(local.format(format).to_string())
+}
+
 pub const NO_OUTAGES_NOTICE_CONTENT_HASH_PREFIX: &str = "no-outages-notice:";
 pub const SOURCE_SYNC_ERROR_PREFIX: &str = "source-unavailable: ";
 pub const OBSOLETE_GROUP_ERROR_PREFIX: &str = "obsolete-group: ";
@@ -244,7 +295,11 @@ pub fn build_house_outage_notification_text(
     current: &HouseOutageNoticeView,
     previously_delivered: Option<&HouseOutageNoticeView>,
 ) -> String {
-    let mut text = format!("🏠 {}\n", sanitize_for_telegram_html(address_label));
+    let mut text = if address_label.trim().is_empty() {
+        String::new()
+    } else {
+        format!("🏠 {}\n", sanitize_for_telegram_html(address_label))
+    };
     if !current.reported {
         let outage_kind = match previously_delivered.and_then(|p| p.kind.as_deref()) {
             Some("emergency") => "аварійного відключення",
@@ -308,6 +363,8 @@ pub fn build_house_outage_notification_text(
         text.push_str("Орієнтовне завершення: ");
         text.push_str(&sanitize_for_telegram_html(end));
         text.push('\n');
+    } else if current.reported {
+        text.push_str("Актуального прогнозу відновлення поки немає.\n");
     }
 
     text.trim_end().to_string()
@@ -573,5 +630,41 @@ mod tests {
             describe_sync_error_for_owner(err),
             SOURCE_UNAVAILABLE_OWNER_NOTICE
         );
+    }
+}
+
+#[cfg(test)]
+mod estimate_tests {
+    use super::*;
+    use dtek_core::models::DtekDataApiSubscription;
+    use serde_json::json;
+
+    #[test]
+    fn expired_estimates_never_roll_over_into_another_day() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let now = "2026-12-12T14:30:00Z".parse::<DateTime<Utc>>()?;
+        let mut row = DtekDataApiSubscription {
+            last_checked_at: Some("2026-12-12T14:29:00Z".into()),
+            ..Default::default()
+        };
+        for (text, instant, expected) in [
+            ("16:30", None, None),
+            ("17:00", None, Some("17:00")),
+            ("19:00", Some("2026-12-12T14:30:00Z"), None),
+            (
+                "19:00",
+                Some("2026-12-13T00:30:00Z"),
+                Some("13.12.2026 02:30"),
+            ),
+            ("13.12.2026 00:10", None, Some("13.12.2026 00:10")),
+            ("23:00", Some("invalid"), None),
+        ] {
+            row.state = Some(json!({"outage":{"reported":true,"end_text":text,"end_at":instant}}));
+            assert_eq!(current_estimate(&row, now).as_deref(), expected);
+        }
+        row.state = Some(json!({"outage":{"reported":true,"end_text":"23:00"}}));
+        row.last_checked_at = Some("2026-12-11T14:00:00Z".into());
+        assert!(current_estimate(&row, now).is_none());
+        Ok(())
     }
 }

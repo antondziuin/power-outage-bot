@@ -13,7 +13,7 @@ use serde_json::Value;
 
 use dtek_core::auth::{TelegramWebAppLaunchIdentity, TelegramWebAppLaunchToken};
 use dtek_core::display::ScheduleCaptionBuilder;
-use dtek_core::models::{ChannelSubscriptionState, PostAppearanceSettings};
+use dtek_core::models::{ChannelSubscriptionState, PostAppearanceSettings, QuietHoursRange};
 
 use crate::error::{BotLogicError, BotResult};
 use crate::fsm::helpers::{
@@ -22,7 +22,7 @@ use crate::fsm::helpers::{
     normalize_image_template_id, post_appearance_look_equal, retire_inline_controls,
     save_state_snapshot, send_or_edit_inline_keyboard, send_or_edit_inline_keyboard_result,
     send_private_text_safe, truncate_text_for_message, try_read_json_str, webapp_url_build,
-    webapp_url_for_settings, webapp_url_with_fragment_value,
+    webapp_url_for_settings, webapp_url_with_fragment_value, webapp_url_with_query_flag,
 };
 use crate::fsm::manage::{refresh_stale_manage_callback, render_legacy_manage_list};
 use crate::fsm::template_editor::{
@@ -46,6 +46,13 @@ pub struct PostAppearanceWebAppUpdate {
     pub includes_custom_image_template_html: bool,
     pub includes_show_schedule_changes: bool,
     pub includes_quiet_hours: bool,
+    pub includes_quiet_hours_start: bool,
+    pub includes_quiet_hours_end: bool,
+    pub includes_quiet_hours_ranges: bool,
+    pub includes_emergency_sound: bool,
+    pub includes_address_visibility: bool,
+    pub includes_address_alias: bool,
+    supplied: HashSet<String>,
 }
 
 impl PostAppearanceWebAppUpdate {
@@ -60,26 +67,113 @@ impl PostAppearanceWebAppUpdate {
             if !fields.insert(lower.clone()) {
                 return None;
             }
+            if lower == "quiethoursranges" {
+                let ranges = v.as_array()?;
+                if ranges.len() > QuietHoursRange::MAX_RANGES
+                    || ranges.iter().any(|r| !r.is_object())
+                {
+                    return None;
+                }
+            }
             if let Some(pascal) = map_appearance_field_to_pascal(&lower) {
                 normalized_map.insert(pascal.to_string(), v.clone());
             }
         }
-        let settings: PostAppearanceSettings =
+        let mut settings: PostAppearanceSettings =
             serde_json::from_value(Value::Object(normalized_map)).ok()?;
+        if !matches!(
+            settings.emergency_delete_minutes,
+            0 | 5 | 10 | 15 | 30 | 60 | 120
+        ) || settings.selected_group_keys.len() > 240
+            || settings.selected_group_keys.iter().any(|k| {
+                let valid =
+                    |n: &str| (1..=4).contains(&n.len()) && n.bytes().all(|c| c.is_ascii_digit());
+                !k.strip_prefix("GPV")
+                    .and_then(|rest| rest.split_once('.'))
+                    .is_some_and(|(a, b)| valid(a) && valid(b))
+            })
+        {
+            return None;
+        }
+        settings.selected_group_keys.sort();
+        settings.selected_group_keys.dedup();
+        let includes_quiet_hours_start = fields.contains("quiethoursstart");
+        let includes_quiet_hours_end = fields.contains("quiethoursend");
+        if !(0..=23).contains(&settings.quiet_hours_start)
+            || !(0..=23).contains(&settings.quiet_hours_end)
+            || (includes_quiet_hours_start
+                && includes_quiet_hours_end
+                && settings.quiet_hours_start == settings.quiet_hours_end)
+        {
+            return None;
+        }
+        if let Some(first) = settings.quiet_hours_ranges.first() {
+            if (includes_quiet_hours_start && settings.quiet_hours_start != first.start)
+                || (includes_quiet_hours_end && settings.quiet_hours_end != first.end)
+                || settings.quiet_hours_ranges.iter().any(|r| !r.is_valid())
+            {
+                return None;
+            }
+            settings.sync_quiet_hours_legacy();
+        }
         Some(Self {
             settings,
             includes_image_template_id: fields.contains("imagetemplateid"),
             includes_custom_image_template_html: fields.contains("customimagetemplatehtml"),
             includes_show_schedule_changes: fields.contains("showschedulechanges"),
             includes_quiet_hours: fields.contains("quiethoursenabled"),
+            includes_quiet_hours_start,
+            includes_quiet_hours_end,
+            includes_quiet_hours_ranges: fields.contains("quiethoursranges"),
+            includes_emergency_sound: fields.contains("emergencysoundenabled"),
+            includes_address_visibility: fields.contains("showaddressline"),
+            includes_address_alias: fields.contains("customaddresstext"),
+            supplied: fields,
         })
     }
 
-    /// Inherits image-template, change-highlight, and quiet-hours fields omitted by older forms.
+    /// Keep fields omitted by older forms. A sound-only submission must not reset the caption.
     pub fn inherit_omitted_image_template_fields(
         &mut self,
         current: Option<&PostAppearanceSettings>,
     ) {
+        if let Some(current) = current {
+            macro_rules! inherit_caption {
+                ($($field:ident),+ $(,)?) => {
+                    $(if !self.supplied.contains(&stringify!($field).replace('_', "")) {
+                        self.settings.$field.clone_from(&current.$field);
+                    })+
+                };
+            }
+            inherit_caption!(
+                change_frame,
+                show_change_intervals,
+                emergency_delete_minutes,
+                selected_group_keys,
+                show_date_line,
+                show_group_line,
+                show_outage_times_lines,
+                show_outage_info_line,
+                show_update_time_line,
+                show_weekday,
+                show_outage_duration,
+                show_total_outage_hours,
+                multiline_intervals,
+                blank_line_between_sections,
+                date_prefix,
+                address_prefix,
+                group_prefix,
+                outage_prefix,
+                possible_prefix,
+                info_prefix,
+                update_time_prefix,
+                no_outage_prefix,
+                no_data_prefix,
+                total_outage_prefix,
+                header_text,
+                footer_text,
+            );
+        }
         if !self.includes_image_template_id {
             self.settings.image_template_id = current
                 .map(|c| c.image_template_id.clone())
@@ -92,10 +186,36 @@ impl PostAppearanceWebAppUpdate {
         if !self.includes_show_schedule_changes {
             self.settings.show_schedule_changes = current.is_some_and(|c| c.show_schedule_changes);
         }
+        if !self.includes_emergency_sound {
+            self.settings.emergency_sound_enabled =
+                current.is_none_or(|c| c.emergency_sound_enabled);
+        }
+        if !self.includes_address_visibility {
+            self.settings.show_address_line = current.is_none_or(|c| c.show_address_line);
+        }
+        if !self.includes_address_alias {
+            self.settings.custom_address_text = current.and_then(|c| c.custom_address_text.clone());
+        }
         if !self.includes_quiet_hours {
             self.settings.quiet_hours_enabled = current.is_some_and(|c| c.quiet_hours_enabled);
-            self.settings.quiet_hours_start = current.map(|c| c.quiet_hours_start).unwrap_or(22);
-            self.settings.quiet_hours_end = current.map(|c| c.quiet_hours_end).unwrap_or(7);
+        }
+        if let Some(current) = current.filter(|_| self.settings.quiet_hours_ranges.is_empty()) {
+            if let Some((start, end)) = current.quiet_ranges().next() {
+                if !self.includes_quiet_hours_start {
+                    self.settings.quiet_hours_start = start;
+                }
+                if !self.includes_quiet_hours_end {
+                    self.settings.quiet_hours_end = end;
+                }
+            }
+            if !self.includes_quiet_hours_ranges {
+                // A legacy form owns only the first interval, even when it edits both ends.
+                self.settings.quiet_hours_ranges = current.quiet_hours_ranges.clone();
+                if let Some(first) = self.settings.quiet_hours_ranges.first_mut() {
+                    first.start = self.settings.quiet_hours_start;
+                    first.end = self.settings.quiet_hours_end;
+                }
+            }
         }
     }
 }
@@ -104,10 +224,16 @@ fn map_appearance_field_to_pascal(lower: &str) -> Option<&'static str> {
     match lower {
         "imagetemplateid" => Some("ImageTemplateId"),
         "customimagetemplatehtml" => Some("CustomImageTemplateHtml"),
+        "changeframe" => Some("ChangeFrame"),
+        "showchangeintervals" => Some("ShowChangeIntervals"),
         "showschedulechanges" => Some("ShowScheduleChanges"),
+        "emergencydeleteminutes" => Some("EmergencyDeleteMinutes"),
+        "selectedgroupkeys" => Some("SelectedGroupKeys"),
+        "emergencysoundenabled" => Some("EmergencySoundEnabled"),
         "quiethoursenabled" => Some("QuietHoursEnabled"),
         "quiethoursstart" => Some("QuietHoursStart"),
         "quiethoursend" => Some("QuietHoursEnd"),
+        "quiethoursranges" => Some("QuietHoursRanges"),
         "showdateline" => Some("ShowDateLine"),
         "showaddressline" => Some("ShowAddressLine"),
         "showgroupline" => Some("ShowGroupLine"),
@@ -176,14 +302,21 @@ pub fn normalize_post_appearance_settings(
         );
     }
 
-    if !(0..=23).contains(&settings.quiet_hours_start)
-        || !(0..=23).contains(&settings.quiet_hours_end)
-    {
-        return Err("Тихі години задаються цілими годинами від 0 до 23.".to_string());
+    if settings.quiet_hours_ranges.len() > QuietHoursRange::MAX_RANGES {
+        return Err(format!(
+            "Додайте не більше {} проміжків тихих годин.",
+            QuietHoursRange::MAX_RANGES
+        ));
     }
-    if settings.quiet_hours_enabled && settings.quiet_hours_start == settings.quiet_hours_end {
-        return Err("Початок і кінець тихих годин мають відрізнятися.".to_string());
+    for (start, end) in settings.quiet_ranges() {
+        if !(0..=23).contains(&start) || !(0..=23).contains(&end) {
+            return Err("Тихі години задаються цілими годинами від 0 до 23.".to_string());
+        }
+        if start == end {
+            return Err("Початок і кінець тихих годин мають відрізнятися.".to_string());
+        }
     }
+    settings.sync_quiet_hours_legacy();
 
     settings.header_text = normalize_optional_text(settings.header_text.as_deref(), 200);
     settings.footer_text = normalize_optional_text(settings.footer_text.as_deref(), 200);
@@ -283,7 +416,6 @@ pub fn is_preset_match(s: &PostAppearanceSettings, preset: &str) -> bool {
     match preset {
         "std" => {
             s.show_date_line
-                && s.show_address_line
                 && s.show_group_line
                 && s.show_outage_times_lines
                 && s.show_outage_info_line
@@ -296,7 +428,6 @@ pub fn is_preset_match(s: &PostAppearanceSettings, preset: &str) -> bool {
         }
         "list" => {
             s.show_date_line
-                && s.show_address_line
                 && s.show_group_line
                 && s.show_outage_times_lines
                 && s.show_outage_info_line
@@ -309,7 +440,6 @@ pub fn is_preset_match(s: &PostAppearanceSettings, preset: &str) -> bool {
         }
         "cmp" => {
             s.show_date_line
-                && !s.show_address_line
                 && s.show_group_line
                 && s.show_outage_times_lines
                 && !s.show_outage_info_line
@@ -322,7 +452,6 @@ pub fn is_preset_match(s: &PostAppearanceSettings, preset: &str) -> bool {
         }
         "ch" => {
             s.show_date_line
-                && s.show_address_line
                 && s.show_group_line
                 && s.show_outage_times_lines
                 && s.show_outage_info_line
@@ -353,7 +482,22 @@ pub fn detect_active_appearance_preset_label(s: &PostAppearanceSettings) -> &'st
 }
 
 pub fn apply_preset_to_settings(s: &mut PostAppearanceSettings, preset: &str) {
+    // Styling never opts a public chat into disclosing an address.
     match preset {
+        "rst" => {
+            *s = PostAppearanceSettings {
+                show_address_line: s.show_address_line,
+                custom_address_text: s.custom_address_text.take(),
+                emergency_sound_enabled: s.emergency_sound_enabled,
+                emergency_delete_minutes: s.emergency_delete_minutes,
+                selected_group_keys: std::mem::take(&mut s.selected_group_keys),
+                quiet_hours_enabled: s.quiet_hours_enabled,
+                quiet_hours_start: s.quiet_hours_start,
+                quiet_hours_end: s.quiet_hours_end,
+                quiet_hours_ranges: std::mem::take(&mut s.quiet_hours_ranges),
+                ..PostAppearanceSettings::default()
+            };
+        }
         "imgstd" => s.image_template_id = "standard".to_string(),
         "imgnum" => s.image_template_id = "numeric".to_string(),
         "imgmin" => s.image_template_id = "minimal".to_string(),
@@ -361,13 +505,13 @@ pub fn apply_preset_to_settings(s: &mut PostAppearanceSettings, preset: &str) {
         "imgcon" => s.image_template_id = "contrast".to_string(),
         "imgcmp" => s.image_template_id = "compact".to_string(),
         "imgbolt" => s.image_template_id = "bolt".to_string(),
+        "imgcln" => s.image_template_id = "clean".to_string(),
         "imgtim" => s.image_template_id = "timeline".to_string(),
         "imgagn" => s.image_template_id = "agenda".to_string(),
         "imgday" | "imgrad" => s.image_template_id = "radial".to_string(),
         "imgmos" => s.image_template_id = "mosaic".to_string(),
         "std" => {
             s.show_date_line = true;
-            s.show_address_line = true;
             s.show_group_line = true;
             s.show_outage_times_lines = true;
             s.show_outage_info_line = true;
@@ -380,7 +524,6 @@ pub fn apply_preset_to_settings(s: &mut PostAppearanceSettings, preset: &str) {
         }
         "list" => {
             s.show_date_line = true;
-            s.show_address_line = true;
             s.show_group_line = true;
             s.show_outage_times_lines = true;
             s.show_outage_info_line = true;
@@ -393,7 +536,6 @@ pub fn apply_preset_to_settings(s: &mut PostAppearanceSettings, preset: &str) {
         }
         "cmp" => {
             s.show_date_line = true;
-            s.show_address_line = false;
             s.show_group_line = true;
             s.show_outage_times_lines = true;
             s.show_outage_info_line = false;
@@ -406,7 +548,6 @@ pub fn apply_preset_to_settings(s: &mut PostAppearanceSettings, preset: &str) {
         }
         "ch" => {
             s.show_date_line = true;
-            s.show_address_line = true;
             s.show_group_line = true;
             s.show_outage_times_lines = true;
             s.show_outage_info_line = true;
@@ -498,6 +639,11 @@ pub async fn activate_post_appearance_launch(
     Ok(())
 }
 
+fn builder_url(setup_url: &str, subscription_id: &str) -> BotResult<String> {
+    let url = webapp_url_for_settings(setup_url, subscription_id)?;
+    webapp_url_with_query_flag(&url, "builder", true)
+}
+
 /// Renders the full post-appearance editor card (`PostAppearance.cs:262-398`).
 #[expect(
     clippy::too_many_arguments,
@@ -579,14 +725,13 @@ pub async fn render_manage_post_appearance(
     text.push_str("\nПопередній перегляд підпису:\n<pre>");
     text.push_str(&sanitize_for_telegram_html(&sample_preview));
     text.push_str("</pre>\n");
-    text.push_str("Оберіть вигляд підпису та потрібні блоки кнопками нижче. Щоб вибрати дизайн зображення з попереднім переглядом або змінити тексти й емодзі, відкрийте візуальний конструктор.");
 
     let mut rows: Vec<Vec<InlineButton>> = Vec::new();
     let mut settings_launch: Option<PreparedPostAppearanceLaunch> = None;
 
     if config.bot.setup_web_app_enabled && !config.bot.setup_web_app_url.trim().is_empty() {
         if let Ok(post_settings_url) =
-            webapp_url_for_settings(&config.bot.setup_web_app_url, &subscription.subscription_id)
+            builder_url(&config.bot.setup_web_app_url, &subscription.subscription_id)
         {
             if config.bot.setup_web_app_authentication_enabled {
                 if let Ok(launch) = prepare_post_appearance_launch(
@@ -599,15 +744,15 @@ pub async fn render_manage_post_appearance(
                 .await
                 {
                     rows.push(vec![InlineButton::web_app(
-                        "🌐 Візуальний конструктор (Web App)",
+                        "🎨 Відкрити конструктор",
                         launch.url.clone(),
                     )]);
                     settings_launch = Some(launch);
                 }
             } else {
                 rows.push(vec![InlineButton::callback(
-                    "🌐 Відкрити конструктор (Web App)",
-                    format!("manage:aw:{manage_target}"),
+                    "🎨 Відкрити конструктор",
+                    format!("manage:aw:builder:{manage_target}"),
                 )]);
             }
 
@@ -621,10 +766,7 @@ pub async fn render_manage_post_appearance(
             if let Some(editor_url) =
                 build_template_editor_url(config, subscription, grant.as_deref())
             {
-                rows.push(vec![InlineButton::url(
-                    "🖌 Редактор шаблону зображення (сайт)",
-                    editor_url,
-                )]);
+                rows.push(vec![InlineButton::url("🖌 Редактор у браузері", editor_url)]);
             }
         }
     }
@@ -669,6 +811,13 @@ pub async fn render_manage_post_appearance(
             ),
         ),
         InlineButton::callback(
+            chk(s.show_weekday, "📆 День тижня"),
+            manage_appearance_toggle_callback(subscription, "w", !s.show_weekday, normalized_page),
+        ),
+    ]);
+
+    rows.push(vec![
+        InlineButton::callback(
             chk(s.show_address_line, "🏠 Адреса"),
             manage_appearance_toggle_callback(
                 subscription,
@@ -707,27 +856,9 @@ pub async fn render_manage_post_appearance(
                 normalized_page,
             ),
         ),
-        InlineButton::callback(
-            chk(s.show_update_time_line, "🕒 Оновлено"),
-            manage_appearance_toggle_callback(
-                subscription,
-                "u",
-                !s.show_update_time_line,
-                normalized_page,
-            ),
-        ),
     ]);
 
     rows.push(vec![
-        InlineButton::callback(
-            chk(s.multiline_intervals, "📑 У стовпчик"),
-            manage_appearance_toggle_callback(
-                subscription,
-                "m",
-                !s.multiline_intervals,
-                normalized_page,
-            ),
-        ),
         InlineButton::callback(
             chk(s.show_outage_duration, "⏳ Тривалість"),
             manage_appearance_toggle_callback(
@@ -750,11 +881,16 @@ pub async fn render_manage_post_appearance(
 
     rows.push(vec![
         InlineButton::callback(
-            chk(s.show_weekday, "📆 День тижня"),
-            manage_appearance_toggle_callback(subscription, "w", !s.show_weekday, normalized_page),
+            chk(s.multiline_intervals, "📑 У стовпчик"),
+            manage_appearance_toggle_callback(
+                subscription,
+                "m",
+                !s.multiline_intervals,
+                normalized_page,
+            ),
         ),
         InlineButton::callback(
-            chk(s.blank_line_between_sections, "↕️ Відступи між блоками"),
+            chk(s.blank_line_between_sections, "↕️ Відступи"),
             manage_appearance_toggle_callback(
                 subscription,
                 "sp",
@@ -763,6 +899,16 @@ pub async fn render_manage_post_appearance(
             ),
         ),
     ]);
+
+    rows.push(vec![InlineButton::callback(
+        chk(s.show_update_time_line, "🕒 Час оновлення"),
+        manage_appearance_toggle_callback(
+            subscription,
+            "u",
+            !s.show_update_time_line,
+            normalized_page,
+        ),
+    )]);
 
     rows.push(vec![
         InlineButton::callback(
@@ -775,13 +921,10 @@ pub async fn render_manage_post_appearance(
         ),
     ]);
 
-    rows.push(vec![
-        InlineButton::callback(
-            "⬅️ До налаштувань чату",
-            format!("manage:open:{manage_target}"),
-        ),
-        InlineButton::callback("🏠 Головне меню", "manage:menu:0"),
-    ]);
+    rows.push(vec![InlineButton::callback(
+        "⬅️ До сповіщень та дій",
+        format!("manage:details:{manage_target}"),
+    )]);
 
     let delivered = send_or_edit_inline_keyboard_result(
         state,
@@ -993,7 +1136,7 @@ pub async fn apply_manage_appearance_preset(
                                 | "imgcon"
                                 | "imgcmp"
                                 | "imgbolt"
-                                | "imgtim"
+                                | "imgcln" | "imgtim"
                                 | "imgagn"
                                 | "imgday"
                                 | "imgrad"
@@ -1015,22 +1158,9 @@ pub async fn apply_manage_appearance_preset(
         let updated_sub = if fresh {
             if let Some(sub_id) = owned.as_ref().map(|r| r.subscription_id.clone()) {
                 if let Some(sub) = s.persistent.subscriptions.get_mut(&sub_id) {
-                    if preset == "rst" {
-                        // Preserve quiet hours when resetting post look (`PostAppearance.cs:540-548`).
-                        let quiet = sub.post_appearance_settings.as_ref().and_then(|pa| {
-                            pa.quiet_hours_enabled.then(|| PostAppearanceSettings {
-                                quiet_hours_enabled: true,
-                                quiet_hours_start: pa.quiet_hours_start,
-                                quiet_hours_end: pa.quiet_hours_end,
-                                ..PostAppearanceSettings::default()
-                            })
-                        });
-                        sub.post_appearance_settings = quiet;
-                    } else {
-                        let mut settings = sub.post_appearance_settings.clone().unwrap_or_default();
-                        apply_preset_to_settings(&mut settings, &preset);
-                        sub.post_appearance_settings = Some(settings);
-                    }
+                    let mut settings = sub.post_appearance_settings.clone().unwrap_or_default();
+                    apply_preset_to_settings(&mut settings, &preset);
+                    sub.post_appearance_settings = Some(settings);
                     sub.updated_at_utc = Utc::now();
                     let cloned = sub.clone();
                     s.state_dirty = true;
@@ -1086,11 +1216,12 @@ pub async fn apply_manage_appearance_preset(
         "imgcon" => "Зображення графіка: високий контраст. Для вже надісланого графіка натисніть «Оновити графік».",
         "imgcmp" => "Зображення графіка: компактна таблиця. Для вже надісланого графіка натисніть «Оновити графік».",
         "imgbolt" => "Зображення графіка: стиль ДТЕК. Для вже надісланого графіка натисніть «Оновити графік».",
+        "imgcln" => "Зображення графіка: шкала доби з інтервалами.",
         "imgtim" => "Зображення графіка: часові смуги. Для вже надісланого графіка натисніть «Оновити графік».",
         "imgagn" => "Зображення графіка: список інтервалів. Для вже надісланого графіка натисніть «Оновити графік».",
         "imgday" | "imgrad" => "Зображення графіка: радіальний графік. Для вже надісланого графіка натисніть «Оновити графік».",
         "imgmos" => "Зображення графіка: мозаїка годин. Для вже надісланого графіка натисніть «Оновити графік».",
-        "rst" => "Вигляд поста скинуто до стандартного (усі власні тексти та емодзі очищено).",
+        "rst" => "Відновлено стандартний вигляд. Показ адреси, власну назву й тихі години збережено.",
         "list" => "Застосовано шаблон «Наочний (списком)».",
         "cmp" => "Застосовано шаблон «Компактний».",
         "ch" => "Застосовано шаблон «Для каналу / ОСББ».",
@@ -1129,7 +1260,10 @@ pub async fn send_manage_appearance_legacy_webapp(
     payload: &str,
 ) -> BotResult<()> {
     answer_callback_query_safe(ports, config, callback_id, None).await;
-    let Some((selector, return_page)) = try_parse_manage_target_payload(payload) else {
+    let builder_target = payload.strip_prefix("builder:");
+    let Some((selector, return_page)) =
+        try_parse_manage_target_payload(builder_target.unwrap_or(payload))
+    else {
         let _ = render_legacy_manage_list(
             state,
             ports,
@@ -1177,9 +1311,12 @@ pub async fn send_manage_appearance_legacy_webapp(
         return Ok(());
     }
 
-    let Ok(post_settings_url) =
+    let settings_url = if builder_target.is_some() {
+        builder_url(&config.bot.setup_web_app_url, &subscription.subscription_id)
+    } else {
         webapp_url_for_settings(&config.bot.setup_web_app_url, &subscription.subscription_id)
-    else {
+    };
+    let Ok(post_settings_url) = settings_url else {
         render_manage_post_appearance(
             state,
             ports,
@@ -1222,14 +1359,19 @@ pub async fn send_manage_appearance_legacy_webapp(
         }
     };
 
+    let (heading, button) = if builder_target.is_some() {
+        ("🎨 Вигляд графіка", "Відкрити конструктор")
+    } else {
+        (
+            "⚙️ Налаштуйте сповіщення та вигляд графіків для",
+            "Відкрити налаштування",
+        )
+    };
     let prompt = format!(
-        "⚙️ Налаштуйте сповіщення та вигляд графіків для:\n🏠 {}",
+        "{heading}:\n🏠 {}",
         sanitize_for_telegram_html(&subscription.address_label)
     );
-    let rows = vec![vec![InlineButton::web_app(
-        "Відкрити налаштування",
-        launch.url.clone(),
-    )]];
+    let rows = vec![vec![InlineButton::web_app(button, launch.url.clone())]];
     let send_res = ports
         .telegram
         .send_inline_keyboard(
@@ -1410,7 +1552,7 @@ pub async fn handle_post_appearance_webapp_data(
                 InlineButton::callback("🎨 Вигляд поста", appearance_cb),
             ],
             vec![
-                InlineButton::callback("⚙️ До налаштувань чату", open_cb),
+                InlineButton::callback("⚙️ До налаштувань", open_cb),
                 InlineButton::callback("🏠 Головне меню", "manage:menu:0"),
             ],
         ];
@@ -1421,4 +1563,193 @@ pub async fn handle_post_appearance_webapp_data(
         let _ = send_private_text_safe(state, ports, config, chat_id, &confirmation, false).await?;
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod privacy_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn change_intervals_require_opt_in_and_survive_partial_edits() {
+        let parse = |v| PostAppearanceWebAppUpdate::from_json_value(&v).unwrap();
+        let legacy = json!({"showScheduleChanges": true});
+        assert!(!parse(legacy.clone()).settings.show_change_intervals);
+        let enabled = parse(json!({"showChangeIntervals": true})).settings;
+        assert!(enabled.show_change_intervals);
+        let mut edit = parse(legacy);
+        edit.inherit_omitted_image_template_fields(Some(&enabled));
+        assert!(edit.settings.show_change_intervals);
+        let mut disabled = parse(json!({"showChangeIntervals": false}));
+        disabled.inherit_omitted_image_template_fields(Some(&enabled));
+        assert!(!disabled.settings.show_change_intervals);
+    }
+
+    #[test]
+    fn change_frame_can_be_overridden_cleared_and_inherited() {
+        let current = PostAppearanceSettings {
+            change_frame: Some(true),
+            ..Default::default()
+        };
+        for (payload, expected) in [
+            (json!({"showScheduleChanges":true}), Some(true)),
+            (json!({"changeFrame":false}), Some(false)),
+            (json!({"changeFrame":null}), None),
+        ] {
+            let mut edit = PostAppearanceWebAppUpdate::from_json_value(&payload).unwrap();
+            edit.inherit_omitted_image_template_fields(Some(&current));
+            assert_eq!(edit.settings.change_frame, expected);
+        }
+    }
+
+    #[test]
+    fn group_and_timer_settings_survive_legacy_edits_and_style_resets() {
+        let parse = |v| PostAppearanceWebAppUpdate::from_json_value(&v);
+        let current =
+            parse(json!({"selectedGroupKeys":["GPV1.2","GPV1.2"], "emergencyDeleteMinutes":120}))
+                .unwrap()
+                .settings;
+        let mut old = parse(json!({"showDateLine":false})).unwrap();
+        old.inherit_omitted_image_template_fields(Some(&current));
+        apply_preset_to_settings(&mut old.settings, "rst");
+        assert_eq!(old.settings.selected_group_keys, ["GPV1.2"]);
+        assert_eq!(old.settings.emergency_delete_minutes, 120);
+        let mut reset = parse(json!({"selectedGroupKeys":[],"emergencyDeleteMinutes":0})).unwrap();
+        reset.inherit_omitted_image_template_fields(Some(&current));
+        assert!(reset.settings.selected_group_keys.is_empty());
+        assert_eq!(reset.settings.emergency_delete_minutes, 0);
+        assert!(parse(json!({"selectedGroupKeys":["*"]})).is_none());
+        assert!(parse(json!({"emergencyDeleteMinutes":-1})).is_none());
+        assert!(parse(json!({"emergencyDeleteMinutes":123})).is_none());
+    }
+
+    #[test]
+    fn quiet_hours_legacy_edits_only_change_submitted_fields() {
+        let mut next = PostAppearanceWebAppUpdate::from_json_value(&json!({
+            "quietHoursEnabled": true,
+            "quietHoursRanges": [{"start": 23, "end": 8}, {"start": 13, "end": 16}]
+        }))
+        .unwrap();
+        next.inherit_omitted_image_template_fields(None);
+        assert_eq!(next.settings.quiet_hours_start, 23);
+        assert_eq!(next.settings.quiet_hours_end, 8);
+        let edit = |body: Value| {
+            let mut edit = PostAppearanceWebAppUpdate::from_json_value(&body).unwrap();
+            edit.inherit_omitted_image_template_fields(Some(&next.settings));
+            edit.settings
+        };
+        assert_eq!(edit(json!({})), next.settings);
+        let disabled = edit(json!({"quietHoursEnabled": false}));
+        assert!(!disabled.quiet_hours_enabled);
+        assert_eq!(
+            disabled.quiet_hours_ranges,
+            next.settings.quiet_hours_ranges
+        );
+        let legacy =
+            edit(json!({"quietHoursEnabled": true, "quietHoursStart": 21, "quietHoursEnd": 6}));
+        assert_eq!(
+            legacy.quiet_ranges().collect::<Vec<_>>(),
+            [(21, 6), (13, 16)]
+        );
+        let partial = edit(json!({"QuietHoursEnd": 9}));
+        assert!(partial.quiet_hours_enabled);
+        assert_eq!(
+            partial.quiet_ranges().collect::<Vec<_>>(),
+            [(23, 9), (13, 16)]
+        );
+        let replaced = edit(json!({"QuietHoursRanges": [{"Start": 4, "End": 5}]}));
+        assert!(replaced.quiet_hours_enabled);
+        assert_eq!(replaced.quiet_ranges().collect::<Vec<_>>(), [(4, 5)]);
+        assert_eq!(
+            (replaced.quiet_hours_start, replaced.quiet_hours_end),
+            (4, 5)
+        );
+        let cleared = edit(json!({"quietHoursRanges": []}));
+        assert_eq!(cleared.quiet_ranges().collect::<Vec<_>>(), [(23, 8)]);
+        assert!(!has_post_appearance_changed(
+            Some(&next.settings),
+            Some(&legacy)
+        ));
+        assert!(!has_post_appearance_changed(
+            Some(&next.settings),
+            Some(&replaced)
+        ));
+    }
+
+    #[test]
+    fn quiet_hours_reject_bad_ranges_even_when_disabled() {
+        for bad in [
+            json!(null),
+            json!({}),
+            json!([[22, 7]]),
+            json!([{"start": 1}]),
+            json!([{"start": 1, "end": "3"}]),
+            json!([{"start": 1, "end": 2.5}]),
+            json!([{"start": -1, "end": 2}]),
+            json!([{"start": 3, "end": 24}]),
+            json!([{"start": 2, "end": 3}, {"start": 5, "end": 5}]),
+            json!([{"start": 1, "Start": 2, "end": 3}]),
+            json!(vec![
+                json!({"start": 2, "end": 3});
+                QuietHoursRange::MAX_RANGES + 1
+            ]),
+        ] {
+            let body = json!({"quietHoursRanges": bad, "quietHoursEnabled": false});
+            assert!(
+                PostAppearanceWebAppUpdate::from_json_value(&body).is_none(),
+                "{body}"
+            );
+        }
+        let conflicting = json!({
+            "quietHoursStart": 11, "quietHoursRanges": [{"start": 12, "end": 3}]
+        });
+        assert!(PostAppearanceWebAppUpdate::from_json_value(&conflicting).is_none());
+        for legacy in [
+            json!({"quietHoursStart": 24}),
+            json!({"quietHoursEnd": -1}),
+            json!({"quietHoursStart": 2, "quietHoursEnd": 2}),
+        ] {
+            assert!(PostAppearanceWebAppUpdate::from_json_value(&legacy).is_none());
+        }
+        let max = vec![json!({"start": 2, "end": 3}); QuietHoursRange::MAX_RANGES];
+        assert!(
+            PostAppearanceWebAppUpdate::from_json_value(&json!({"quietHoursRanges": max}))
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn caption_styles_and_reset_preserve_address_visibility_alias_and_quiet_hours() {
+        for visible in [false, true] {
+            for preset in ["std", "list", "ch", "cmp", "rst"] {
+                let mut settings = PostAppearanceSettings {
+                    show_address_line: visible,
+                    custom_address_text: Some("ОСББ".into()),
+                    emergency_sound_enabled: false,
+                    quiet_hours_enabled: true,
+                    quiet_hours_start: 23,
+                    quiet_hours_end: 8,
+                    quiet_hours_ranges: vec![
+                        QuietHoursRange { start: 23, end: 8 },
+                        QuietHoursRange { start: 14, end: 16 },
+                    ],
+                    ..PostAppearanceSettings::default()
+                };
+                apply_preset_to_settings(&mut settings, preset);
+                assert_eq!(settings.show_address_line, visible);
+                assert_eq!(settings.custom_address_text.as_deref(), Some("ОСББ"));
+                assert!(!settings.emergency_sound_enabled);
+                assert!(settings.quiet_hours_enabled);
+                assert_eq!(settings.quiet_hours_start, 23);
+                assert_eq!(settings.quiet_hours_end, 8);
+                assert_eq!(
+                    settings.quiet_ranges().collect::<Vec<_>>(),
+                    [(23, 8), (14, 16)]
+                );
+                if preset != "rst" {
+                    assert!(is_preset_match(&settings, preset));
+                }
+            }
+        }
+    }
 }

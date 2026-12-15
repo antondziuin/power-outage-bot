@@ -18,7 +18,7 @@ use dtek_core::models::{
 };
 use dtek_core::time::{local_day_epoch, KYIV_TZ};
 
-use crate::error::BotResult;
+use crate::error::{BotLogicError, BotResult};
 use crate::outage_text::is_no_outages_notice_content_hash;
 use crate::ports::{
     BotPorts, BotRuntimeConfig, InteractiveSyncEnqueueOutcome, InteractiveSyncJob,
@@ -28,6 +28,51 @@ use crate::ports::{
 use crate::publication::*;
 use crate::state::{BotRuntimeState, MISSING_TELEGRAM_CHAT_PAUSE_ERROR};
 use crate::test_doubles::{MockBotHarness, MockOperationalStoresPort, RecordedTelegramCall};
+
+#[test]
+fn notification_explains_only_one_verified_boundary_shift() {
+    let now = Utc.with_ymd_and_hms(2026, 12, 12, 12, 0, 0).unwrap();
+    let notify = |previous: &str, current: &str| {
+        let mut details = Vec::new();
+        append_schedule_change_detail(
+            &mut details,
+            local_day_epoch(now.date_naive(), KYIV_TZ),
+            Some("Сьогодні"),
+            KYIV_TZ,
+            Some(previous),
+            Some(current),
+        );
+        build_schedule_change_notification(&ScheduleChangeNotificationInput {
+            address_label: "",
+            include_address: false,
+            previous_group_key: Some("GPV1.1"),
+            current_group_key: Some("GPV1.1"),
+            group_changed: false,
+            schedule_changed: true,
+            details: &details,
+            now_utc: now,
+            tz: KYIV_TZ,
+        })
+    };
+    let old = "відключення: 18:30-20:00";
+    let early = notify(old, "відключення: 18:00-20:00");
+    assert!(early.contains("Початок на 30 хв раніше — о 18:00 замість 18:30"));
+    assert!(early.contains("Стало: 18:00-20:00"));
+    let later = notify(old, "відключення: 18:30-21:00");
+    assert!(later.contains("Завершення на 1 год пізніше — о 21:00 замість 20:00"));
+    for other in [
+        "неповний графік; відключення: 18:00-20:00",
+        "довідковий графік, чергу не підтверджено; відключення: 18:00-20:00",
+        "можливі: 18:00-20:00",
+        "відключення: 18:00-20:00; можливі: 21:00-22:00",
+        "відключення: 18:00-20:00, 21:00-22:00",
+        "відключення: 18:00-21:00",
+    ] {
+        for text in [notify(old, other), notify(other, old)] {
+            assert!(!text.contains("замість"), "{text}");
+        }
+    }
+}
 
 fn sample_config() -> BotRuntimeConfig {
     let mut cfg = BotRuntimeConfig::default();
@@ -251,6 +296,195 @@ fn target_day_epochs_skips_empty_tomorrow_before_23_local_and_includes_after() {
 
 // ── 2. Personal & All-Groups Publish, Caption-Only Edit vs Photo Re-render ──
 
+#[test]
+fn group_only_schedule_keeps_custom_and_hidden_address_settings() {
+    let day = 1_780_261_200;
+    let (_, root) = build_schedule_json(day, None, &[11], &[], None, None, "01.06.2026 12:00");
+    let mut sub = make_subscription("manual", 42, "42");
+    let full = "м. Київ, Група 1.1";
+    sub.address_label = full.into();
+    sub.manual_group_key = sub.group_key.clone();
+    let display = |row: &ChannelSubscriptionState| {
+        let caption = dtek_core::display::ScheduleCaptionBuilder::build_for_publication(
+            &root,
+            "GPV1.1",
+            day,
+            None,
+            &public_address_label(row),
+            row.group_label.as_deref(),
+            None,
+            KYIV_TZ,
+            row.post_appearance_settings.as_ref(),
+            row.is_group_only(),
+        )
+        .caption;
+        let image = super::flow::schedule_image_address(row, "GPV1.1");
+        (caption, image)
+    };
+    // A manual override at a real house does not make it a group-only subscription.
+    let (caption, image) = display(&sub);
+    assert!(caption.contains(full));
+    assert_eq!(image, full);
+    sub.street.clear();
+    sub.house.clear();
+    sub.post_appearance_settings = Some(PostAppearanceSettings {
+        show_group_line: false,
+        image_template_id: "custom".into(),
+        custom_image_template_html: Some(
+            "<body><!-- {{group}} --><p>{{address}}</p>{{schedule}}</body>".into(),
+        ),
+        ..Default::default()
+    });
+    let (caption, image) = display(&sub);
+    assert!(caption.contains(full));
+    assert_eq!(image, full);
+    sub.post_appearance_settings = Some(PostAppearanceSettings {
+        custom_address_text: Some("Офіс, Група 1.1".into()),
+        ..Default::default()
+    });
+    let (caption, image) = display(&sub);
+    assert!(caption.contains("Офіс, Група 1.1"));
+    assert_eq!(image, "Офіс, Група 1.1");
+    sub.post_appearance_settings = Some(PostAppearanceSettings {
+        show_address_line: false,
+        ..Default::default()
+    });
+    let (caption, image) = display(&sub);
+    assert!(!caption.contains("м. Київ"));
+    assert_eq!(caption.matches("Група 1.1").count(), 1);
+    assert!(image.is_empty());
+    sub.post_appearance_settings = Some(PostAppearanceSettings {
+        show_group_line: false,
+        image_template_id: "custom".into(),
+        custom_image_template_html: Some(
+            "<body><h1>{{group}}</h1><p>{{address}}</p>{{schedule}}</body>".into(),
+        ),
+        ..Default::default()
+    });
+    let (caption, image) = display(&sub);
+    assert!(caption.contains(full));
+    assert_eq!(image, "м. Київ");
+    assert_eq!(super::flow::schedule_image_address(&sub, "GPV2.1"), full);
+}
+
+#[tokio::test]
+async fn group_only_schedule_separates_the_region_without_changing_existing_post_hashes() {
+    let harness = MockBotHarness::new();
+    let ports = harness.ports();
+    let cfg = sample_config();
+    let cooldowns = ChatCooldownTracker::new();
+    let (mut runtime, handle) = BotRuntimeState::new();
+    let now = Utc.with_ymd_and_hms(2026, 6, 1, 9, 0, 0).unwrap();
+    let day = local_day_epoch(now.date_naive(), KYIV_TZ);
+    let mut sub = make_subscription("group_only", 42, "42");
+    sub.city.clear();
+    sub.street.clear();
+    sub.house.clear();
+    sub.region_id = "dnipro".into();
+    sub.address_label = "Дніпропетровська обл., Група 18.1".into();
+    sub.manual_group_key = Some("GPV18.1".into());
+    sub.group_key = sub.manual_group_key.clone();
+    sub.group_label = Some("Група 18.1".into());
+    register_sub(&mut runtime, &sub);
+    let (_, mut root) = build_schedule_json(day, None, &[], &[], None, None, "01.06.2026 12:00");
+    root["fact"]["data"][day.to_string()]["GPV18.1"] = build_day_hours(&[15, 16]);
+    let json = root.to_string();
+    let ctx = PublishContext::new(&ports, &handle, &cfg, &cooldowns, SendLane::Background, now);
+    let options = PublishDayOptions {
+        current_group_key: Some("GPV18.1"),
+        ..PublishDayOptions::default()
+    };
+    let result = publish_today_and_tomorrow(&ctx, &mut sub, &json, &root, &[day], KYIV_TZ, options)
+        .await
+        .unwrap();
+    assert!(result.main_message_published);
+    let calls = harness.telegram.recorded_calls();
+    let RecordedTelegramCall::SendPhoto { caption, .. } = &calls[0] else {
+        panic!("expected a schedule photo")
+    };
+    assert_eq!(caption.matches("Група 18.1").count(), 1, "{caption}");
+    assert!(caption.contains("Дніпропетровська обл.\n"));
+    assert_eq!(
+        &*harness.renderer.rendered_labels.lock(),
+        &["Дніпропетровська обл."]
+    );
+    assert_eq!(
+        public_address_label(&sub),
+        "Дніпропетровська обл., Група 18.1"
+    );
+
+    // A cosmetic change must not trigger a re-post or edit after an upgrade.
+    let legacy = dtek_core::display::ScheduleCaptionBuilder::build(
+        &root,
+        "GPV18.1",
+        day,
+        None,
+        &sub.address_label,
+        sub.group_label.as_deref(),
+        None,
+        KYIV_TZ,
+        None,
+    );
+    let state = &sub.day_messages[&day.to_string()];
+    assert_eq!(state.content_hash, legacy.content_signature);
+    assert_eq!(
+        state.caption_hash,
+        bind_caption_hash(
+            state.message_id,
+            &compute_published_caption_hash(&legacy, None, None)
+        )
+    );
+
+    runtime.drain_commands();
+    let result = publish_today_and_tomorrow(
+        &ctx,
+        &mut sub,
+        &json,
+        &root,
+        &[day],
+        KYIV_TZ,
+        PublishDayOptions {
+            previous_group_key: Some("GPV18.1"),
+            current_group_key: Some("GPV18.1"),
+            fresh_outage_info: Some("Інформацію уточнено"),
+            ..PublishDayOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.caption_refreshes.len(), 1);
+    assert_eq!(
+        result.caption_refreshes[0]
+            .caption
+            .matches("Група 18.1")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn deletion_accepts_missing_messages_but_not_telegram_rejections() {
+    use dtek_core::models::TelegramApiResult;
+
+    let deleted = TelegramApiResult::ok(Some(200), None, None);
+    assert!(is_delete_message_result_successful(&deleted));
+    for (description, expected) in [
+        ("Bad Request: message to delete not found", true),
+        ("Bad Request: message can't be deleted", false),
+        ("Bad Request: not enough rights to delete messages", false),
+    ] {
+        let body = json!({"ok": false, "description": description}).to_string();
+        for (error, response) in [(Some(description.to_owned()), None), (None, Some(body))] {
+            let result = TelegramApiResult::failed(Some(400), error, response, false);
+            assert_eq!(
+                is_delete_message_result_successful(&result),
+                expected,
+                "{description}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn personal_publish_then_caption_only_edit_vs_photo_rerender_with_delete_old() {
     let harness = MockBotHarness::new();
@@ -287,6 +521,7 @@ async fn personal_publish_then_caption_only_edit_vs_photo_rerender_with_delete_o
         KYIV_TZ,
         PublishDayOptions {
             current_group_key: Some("GPV1.1"),
+            fresh_outage_info: Some("Стабілізаційне відключення"),
             ..PublishDayOptions::default()
         },
     )
@@ -313,6 +548,7 @@ async fn personal_publish_then_caption_only_edit_vs_photo_rerender_with_delete_o
         KYIV_TZ,
         PublishDayOptions {
             previous_group_key: Some("GPV1.1"),
+            fresh_outage_info: Some("Екстрене відключення до 18:00"),
             current_group_key: Some("GPV1.1"),
             ..PublishDayOptions::default()
         },
@@ -371,10 +607,169 @@ async fn personal_publish_then_caption_only_edit_vs_photo_rerender_with_delete_o
     runtime.drain_commands();
 
     let all_calls = harness.telegram.recorded_calls();
+    // A new photo without a fresh operator response must not repeat the old estimate.
+    assert!(all_calls
+        .iter()
+        .rev()
+        .find_map(|call| match call {
+            RecordedTelegramCall::SendPhoto { caption, .. } => Some(caption),
+            _ => None,
+        })
+        .is_some_and(|caption| !caption.contains("Екстрене відключення")));
     assert!(all_calls.iter().any(|c| matches!(
         c,
         RecordedTelegramCall::DeleteMessage { message_id, .. } if *message_id == first_msg_id
     )));
+}
+
+#[tokio::test]
+async fn changing_unknown_hours_refreshes_the_image_without_an_outage_alert() {
+    let harness = MockBotHarness::new();
+    let ports = harness.ports();
+    let cfg = sample_config();
+    let cooldowns = ChatCooldownTracker::new();
+    let (mut runtime, handle) = BotRuntimeState::new();
+    let now = Utc.with_ymd_and_hms(2026, 6, 1, 9, 0, 0).unwrap();
+    let day = local_day_epoch(now.date_naive(), KYIV_TZ);
+    let mut sub = make_subscription("coverage", 42, "42");
+    register_sub(&mut runtime, &sub);
+    let ctx = PublishContext::new(&ports, &handle, &cfg, &cooldowns, SendLane::Background, now);
+    let (_, full) = build_schedule_json(day, None, &[15], &[], None, None, "01.06.2026 12:00");
+    for (missing, should_publish) in [
+        (Some("20"), true),
+        (None, true),
+        (Some("20"), true),
+        (Some("21"), true),
+        (Some("21"), false),
+    ] {
+        let mut root = full.clone();
+        if let Some(hour) = missing {
+            root["fact"]["data"][day.to_string()]["GPV1.1"]
+                .as_object_mut()
+                .unwrap()
+                .remove(hour);
+        }
+        let result = publish_today_and_tomorrow(
+            &ctx,
+            &mut sub,
+            &root.to_string(),
+            &root,
+            &[day],
+            KYIV_TZ,
+            PublishDayOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert!(result.success);
+        assert_eq!(result.main_message_published, should_publish);
+        assert!(!result.schedule_changed);
+        assert!(result.caption_refreshes.is_empty());
+        runtime.drain_commands();
+    }
+    let calls = harness.telegram.recorded_calls();
+    assert_eq!(calls.len(), 4);
+    for call in calls {
+        assert!(matches!(call, RecordedTelegramCall::SendPhoto {
+            disable_notification: true, caption, ..
+        } if !caption.contains("Оновлено графік")));
+    }
+}
+
+#[tokio::test]
+async fn regional_text_fallback_identifies_each_day_even_with_hidden_caption_date() {
+    let harness = MockBotHarness::new();
+    harness.renderer.offline.store(true, Ordering::Relaxed);
+    let ports = harness.ports();
+    let cfg = sample_config();
+    let cooldowns = ChatCooldownTracker::new();
+    let (mut runtime, handle) = BotRuntimeState::new();
+    let now = Utc.with_ymd_and_hms(2026, 6, 1, 9, 0, 0).unwrap();
+    let today = local_day_epoch(now.date_naive(), KYIV_TZ);
+    let tomorrow = local_day_epoch(now.date_naive().succ_opt().unwrap(), KYIV_TZ);
+    let (raw, root) = build_schedule_json(
+        today,
+        Some(tomorrow),
+        &[15],
+        &[],
+        Some(&[19]),
+        Some(&[]),
+        "01.06.2026 12:00",
+    );
+    let mut sub = make_subscription("regional", 55, "-100555");
+    sub.is_all_groups_subscription = true;
+    sub.group_key = None;
+    sub.post_appearance_settings = Some(PostAppearanceSettings {
+        show_date_line: false,
+        show_address_line: false,
+        show_update_time_line: false,
+        ..Default::default()
+    });
+    register_sub(&mut runtime, &sub);
+    let ctx = PublishContext::new(&ports, &handle, &cfg, &cooldowns, SendLane::Background, now);
+    let result = publish_all_groups_today_and_tomorrow(
+        &ctx,
+        &mut sub,
+        &raw,
+        &root,
+        &[today, tomorrow],
+        KYIV_TZ,
+    )
+    .await
+    .unwrap();
+    assert!(result.success);
+    let calls = harness.telegram.recorded_calls();
+    assert_eq!(calls.len(), 2);
+    for (call, date) in calls.iter().zip(["01.06.2026", "02.06.2026"]) {
+        assert!(matches!(call, RecordedTelegramCall::SendText { text, .. }
+            if text.contains(date) && text.contains("Група 1.1") && !text.contains("Київ")));
+    }
+}
+
+#[tokio::test]
+async fn corrected_catalog_only_edits_the_existing_regional_caption_once() {
+    let harness = MockBotHarness::new();
+    let ports = harness.ports();
+    let cfg = sample_config();
+    let cooldowns = ChatCooldownTracker::new();
+    let (mut runtime, handle) = BotRuntimeState::new();
+    let now = Utc.with_ymd_and_hms(2026, 6, 1, 9, 0, 0).unwrap();
+    let day = local_day_epoch(now.with_timezone(&KYIV_TZ).date_naive(), KYIV_TZ);
+    let (_, mut root) = build_schedule_json(day, None, &[10], &[], None, None, "01.06.2026 12:00");
+    root["preset"]["sch_names"]["GPV2.2"] = json!("Стара група");
+    let mut sub = make_subscription("S_CORRECT", 55, "-100555");
+    sub.is_all_groups_subscription = true;
+    sub.group_key = None;
+    register_sub(&mut runtime, &sub);
+    let ctx = PublishContext::new(&ports, &handle, &cfg, &cooldowns, SendLane::Background, now);
+    let json = root.to_string();
+    let first =
+        publish_all_groups_today_and_tomorrow(&ctx, &mut sub, &json, &root, &[day], KYIV_TZ)
+            .await
+            .unwrap();
+    assert!(first.main_message_published);
+    runtime.drain_commands();
+    let saved = sub.day_messages.get_mut(&day.to_string()).unwrap();
+    let message_id = saved.message_id;
+    saved.schedule_slots_summary = "неповний графік".to_string();
+    saved.notification_hash = "legacy-partial".to_string();
+    register_sub(&mut runtime, &sub);
+    harness.telegram.calls.lock().clear();
+    for _ in 0..2 {
+        let result =
+            publish_all_groups_today_and_tomorrow(&ctx, &mut sub, &json, &root, &[day], KYIV_TZ)
+                .await
+                .unwrap();
+        assert!(result.success && !result.main_message_published);
+        runtime.drain_commands();
+    }
+    assert_eq!(
+        sub.day_messages[&day.to_string()].schedule_slots_summary,
+        "є відключення"
+    );
+    let calls = harness.telegram.recorded_calls();
+    assert!(matches!(calls.as_slice(),
+        [RecordedTelegramCall::EditMessageCaption { message_id: id, caption, .. }]
+            if *id == message_id && !caption.contains("неповний")));
 }
 
 #[tokio::test]
@@ -445,6 +840,8 @@ async fn all_groups_publish_and_photo_regeneration_edit_only_vs_fallback() {
 
 #[tokio::test]
 async fn quiet_hours_sets_disable_notification_true_during_kyiv_night() {
+    use dtek_core::models::QuietHoursRange;
+
     let harness = MockBotHarness::new();
     let ports = harness.ports();
     let cfg = sample_config();
@@ -459,8 +856,12 @@ async fn quiet_hours_sets_disable_notification_true_during_kyiv_night() {
     let mut sub = make_subscription("S_QUIET", 77, "-100777");
     sub.post_appearance_settings = Some(PostAppearanceSettings {
         quiet_hours_enabled: true,
-        quiet_hours_start: 22,
-        quiet_hours_end: 7,
+        quiet_hours_start: 13,
+        quiet_hours_end: 15,
+        quiet_hours_ranges: vec![
+            QuietHoursRange { start: 13, end: 15 },
+            QuietHoursRange { start: 22, end: 7 },
+        ],
         ..PostAppearanceSettings::default()
     });
     register_sub(&mut runtime, &sub);
@@ -526,6 +927,7 @@ async fn no_outages_advance_tomorrow_and_initial_today_notices() {
     );
 
     let mut sub = make_subscription("S_NOOUT", 88, "88");
+    sub.delete_old_message_on_schedule_update = true;
     register_sub(&mut runtime, &sub);
 
     let ctx = PublishContext::new(&ports, &handle, &cfg, &cooldowns, SendLane::Background, now);
@@ -571,6 +973,65 @@ async fn no_outages_advance_tomorrow_and_initial_today_notices() {
     assert!(texts
         .iter()
         .any(|t| t.contains("Графік на завтра опубліковано — відключень не заплановано")));
+
+    let today_id = sub.day_messages[&today_ep.to_string()].message_id;
+    let advance_id = sub.day_messages[&tomorrow_ep.to_string()].message_id;
+    assert!(advance_id > 0 && today_id != advance_id);
+    let mut replaced = advance_id;
+    for (hours, expected_sends) in [(&[12][..], 1), (&[][..], 1), (&[][..], 0)] {
+        let (wire, root) = build_schedule_json(
+            today_ep,
+            Some(tomorrow_ep),
+            &[],
+            &[10, 11],
+            Some(hours),
+            Some(&[14, 15]),
+            "01.06.2026 18:30",
+        );
+        let before = harness.telegram.recorded_calls().len();
+        let result = publish_today_and_tomorrow(
+            &ctx,
+            &mut sub,
+            &wire,
+            &root,
+            &[tomorrow_ep],
+            KYIV_TZ,
+            PublishDayOptions {
+                current_group_key: Some("GPV1.1"),
+                previous_group_key: Some("GPV1.1"),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(result.success);
+        runtime.drain_commands();
+        let calls = harness.telegram.recorded_calls();
+        let sent = calls[before..]
+            .iter()
+            .filter(|call| {
+                matches!(
+                    call,
+                    RecordedTelegramCall::SendText { .. } | RecordedTelegramCall::SendPhoto { .. }
+                )
+            })
+            .count();
+        assert_eq!(sent, expected_sends);
+        let deleted: Vec<_> = calls[before..]
+            .iter()
+            .filter_map(|call| match call {
+                RecordedTelegramCall::DeleteMessage { message_id, .. } => Some(*message_id),
+                _ => None,
+            })
+            .collect();
+        if expected_sends > 0 {
+            assert_eq!(deleted, [replaced]);
+            replaced = sub.day_messages[&tomorrow_ep.to_string()].message_id;
+        } else {
+            assert!(deleted.is_empty());
+        }
+        assert_eq!(sub.day_messages[&today_ep.to_string()].message_id, today_id);
+    }
 }
 
 // ── 5. Regional Watch Fan-out, Per-Chat 3s/12rpm Throttle & Delivery Metrics ─
@@ -782,22 +1243,8 @@ async fn schedule_reminders_claims_sends_acks_and_deduplicates() {
 
 // ── 7. House Outage Notifications: Emergency Filter, Sibling Dedup & Delivery ─
 
-#[tokio::test]
-async fn house_outage_respects_emergency_filter_and_deduplicates_after_ack() {
-    let harness = MockBotHarness::new();
-    let ports = harness.ports();
-    let mut cfg = sample_config();
-    enable_data_api(&mut cfg);
-    let cooldowns = ChatCooldownTracker::new();
-    let (mut runtime, handle) = BotRuntimeState::new();
-    let now = Utc.with_ymd_and_hms(2026, 6, 1, 9, 0, 0).unwrap();
-
-    let mut sub = make_subscription("S_HO", 601, "601");
-    sub.notify_on_outage_info_changes = true;
-    sub.dtek_outage_emergency_only = true;
-    register_sub(&mut runtime, &sub);
-
-    let make_personal = |kind: &str, sub_type: &str| DtekDataApiSubscription {
+fn house_observation(now: DateTime<Utc>, kind: &str, sub_type: &str) -> DtekDataApiSubscription {
+    DtekDataApiSubscription {
         id: 77,
         user_subscription_id: 77,
         address_id: Some("addr-77".into()),
@@ -823,7 +1270,7 @@ async fn house_outage_respects_emergency_filter_and_deduplicates_after_ack() {
                 "building": "1"
             },
             "outage": {
-                "reported": true,
+                "reported": kind != "none",
                 "kind": kind,
                 "reason": sub_type,
                 "sub_type": sub_type,
@@ -832,14 +1279,30 @@ async fn house_outage_respects_emergency_filter_and_deduplicates_after_ack() {
             }
         })),
         ..DtekDataApiSubscription::default()
-    };
+    }
+}
+
+#[tokio::test]
+async fn house_outage_respects_emergency_filter_and_deduplicates_after_ack() {
+    let harness = MockBotHarness::new();
+    let ports = harness.ports();
+    let mut cfg = sample_config();
+    enable_data_api(&mut cfg);
+    let cooldowns = ChatCooldownTracker::new();
+    let (mut runtime, handle) = BotRuntimeState::new();
+    let now = Utc.with_ymd_and_hms(2026, 6, 1, 9, 0, 0).unwrap();
+
+    let mut sub = make_subscription("S_HO", 601, "601");
+    sub.notify_on_outage_info_changes = true;
+    sub.dtek_outage_emergency_only = true;
+    register_sub(&mut runtime, &sub);
 
     let coord = HouseOutageCoordinator::new();
     let expected_target = interactive_sync_target(&sub);
     let ctx = PublishContext::new(&ports, &handle, &cfg, &cooldowns, SendLane::Background, now);
 
     // 1. Planned outage filtered out when dtek_outage_emergency_only = true
-    let planned = make_personal("planned", "Планові роботи");
+    let planned = house_observation(now, "planned", "Планові роботи");
     harness
         .data_api
         .subscriptions
@@ -853,7 +1316,7 @@ async fn house_outage_respects_emergency_filter_and_deduplicates_after_ack() {
     assert!(harness.telegram.recorded_calls().is_empty());
 
     // 2. Emergency outage passes filter and sends Ukrainian alert
-    let emergency = make_personal("emergency", "Екстрені відключення");
+    let emergency = house_observation(now, "emergency", "Екстрені відключення");
     harness
         .data_api
         .subscriptions
@@ -890,6 +1353,114 @@ async fn house_outage_respects_emergency_filter_and_deduplicates_after_ack() {
     .unwrap();
     assert!(ok_dup);
     assert_eq!(harness.telegram.recorded_calls().len(), 1);
+}
+
+#[tokio::test]
+async fn house_outage_sound_follows_the_incident_through_clearance() {
+    use crate::adapters::{SqliteBotStateStoreAdapter, SqliteOperationalStoresAdapter};
+    use crate::ports::BotStateStorePort;
+
+    // The real outbox preserves the preceding incident; the in-memory mock does not.
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = sample_config();
+    enable_data_api(&mut cfg);
+    cfg.bot.data_directory = dir.path().to_string_lossy().into_owned();
+    let harness = MockBotHarness::new();
+    let mut ports = harness.ports();
+    ports.ops_store = Arc::new(SqliteOperationalStoresAdapter::default());
+    let cooldowns = ChatCooldownTracker::new();
+    let (mut runtime, handle) = BotRuntimeState::new();
+    let now = Utc.with_ymd_and_hms(2026, 6, 1, 9, 0, 0).unwrap();
+    let mut sub = make_subscription("house_sound", 601, "601");
+    sub.post_appearance_settings = Some(PostAppearanceSettings {
+        emergency_sound_enabled: false,
+        emergency_delete_minutes: 15,
+        ..Default::default()
+    });
+    register_sub(&mut runtime, &sub);
+    SqliteBotStateStoreAdapter::new()
+        .save_state(&cfg.state_db_path(), &runtime.persistent)
+        .await
+        .unwrap();
+    let min_sent = Utc::now();
+    let coord = HouseOutageCoordinator::new();
+    let target = interactive_sync_target(&sub);
+    for (index, (kind, reason, muted)) in [
+        ("emergency", "Аварійне відключення", true),
+        ("none", "", true),
+        ("planned", "Планові роботи", false),
+        ("none", "", false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let at = now + Duration::minutes(index as i64 * 10);
+        let ctx = PublishContext::new(&ports, &handle, &cfg, &cooldowns, SendLane::Background, at);
+        let personal = house_observation(at, kind, reason);
+        harness
+            .data_api
+            .subscriptions
+            .lock()
+            .insert(601, vec![personal.clone()]);
+        assert!(
+            process_house_outage_notification(&coord, &ctx, &sub, &personal, &target, None)
+                .await
+                .unwrap()
+        );
+        let calls = harness.telegram.recorded_calls();
+        assert_eq!(calls.len(), index + 1);
+        assert!(
+            matches!(&calls[index],
+                RecordedTelegramCall::SendText { disable_notification, .. }
+                if *disable_notification == muted
+            ),
+            "wrong sound on incident step {index}"
+        );
+    }
+    let bot_id = crate::data_api::resolve_data_api_bot_id(handle.bot_user_id(), &cfg.bot.bot_token);
+    // A new worker resumes both emergency timers, never planned outages.
+    ports.ops_store = Arc::new(SqliteOperationalStoresAdapter::default());
+    let store = ports.ops_store.notice_expiry_store().unwrap();
+    let db = cfg.state_db_path();
+    let later = Utc::now() + Duration::minutes(16);
+    assert!(store
+        .due_expiries(&db, bot_id, min_sent + Duration::minutes(14))
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(store
+        .due_expiries(&db, bot_id + 1, later)
+        .await
+        .unwrap()
+        .is_empty());
+    let jobs = store.due_expiries(&db, bot_id, later).await.unwrap();
+    assert_eq!(jobs.len(), 2);
+    for _ in 0..2 {
+        super::house_outages::expire_notices(&ports, &cfg, bot_id, later)
+            .await
+            .unwrap();
+    }
+    let deleted: Vec<_> = harness
+        .telegram
+        .recorded_calls()
+        .iter()
+        .filter_map(|call| match call {
+            RecordedTelegramCall::DeleteMessage {
+                chat_id,
+                message_id,
+            } if chat_id == "601" => Some(*message_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        deleted,
+        jobs.iter().map(|j| j.message_id).collect::<Vec<_>>()
+    );
+    assert!(store
+        .due_expiries(&db, bot_id, later)
+        .await
+        .unwrap()
+        .is_empty());
 }
 
 // ── 8. Interactive Sync Queue Lifecycle & Retry Exhaustion ───────────────────
@@ -962,6 +1533,29 @@ async fn interactive_sync_queues_deduplicates_executes_and_retries_on_failure() 
         RecordedTelegramCall::SendText { chat_id, text, lane, .. }
         if chat_id == "701" && *lane == SendLane::Interactive && text.contains("Перевірку графіків завершено.")
     )));
+
+    // After the first photos, keep the exact owner's settings within reach.
+    let initial = InteractiveSyncRequest {
+        kind: "initial",
+        initial_publication: true,
+        ..sync_req
+    };
+    queue_interactive_sync(&ports, &handle, &cfg, &initial)
+        .await
+        .unwrap();
+    assert!(run_interactive_sync_tick(&ports, &handle, &cfg, &cooldowns, now)
+        .await
+        .unwrap());
+    runtime.drain_commands();
+    assert!(matches!(
+        harness.telegram.recorded_calls().last(),
+        Some(RecordedTelegramCall::SendInlineKeyboard { chat_id: 701, text, rows })
+            if text.contains("Налаштування завершено") && !text.contains("Група: Група")
+                && matches!(&rows[0][..], [
+                    crate::ports::InlineButton::Callback { data: schedule, .. },
+                    crate::ports::InlineButton::Callback { data: settings, .. }
+                ] if schedule == "manage:schedule:S_SYNC|0" && settings == "manage:open:S_SYNC|0")
+    ));
 
     // Verify retry up to 2 times (3 total attempts) when collector fails
     harness.collector.snapshots.lock().clear();
@@ -1185,8 +1779,11 @@ impl OperationalStoresPort for ScriptedRetentionOpsStore {
         &self,
         db_path: &Path,
         claim: &HouseOutageNotificationClaim,
+        expiry: Option<dtek_storage::house_outage_notifications::NoticeExpiry>,
     ) -> BotResult<()> {
-        self.inner.acknowledge_house_outage(db_path, claim).await
+        self.inner
+            .acknowledge_house_outage(db_path, claim, expiry)
+            .await
     }
     async fn acknowledge_house_outage_sibling(
         &self,
@@ -1840,8 +2437,11 @@ impl OperationalStoresPort for SiblingAlreadySentOpsStore {
         &self,
         db_path: &Path,
         claim: &HouseOutageNotificationClaim,
+        expiry: Option<dtek_storage::house_outage_notifications::NoticeExpiry>,
     ) -> BotResult<()> {
-        self.inner.acknowledge_house_outage(db_path, claim).await
+        self.inner
+            .acknowledge_house_outage(db_path, claim, expiry)
+            .await
     }
     async fn acknowledge_house_outage_sibling(
         &self,
@@ -2235,6 +2835,15 @@ async fn interactive_sync_template_quiet_edits_photos_in_place_and_formats_resul
         build_interactive_sync_result_text(&ctx, &make_job("initial", None), Some(&sub_g2))
             .contains("✅ Налаштування завершено!")
     );
+    let mut queue = sub_g2.clone();
+    queue.street.clear();
+    queue.house.clear();
+    queue.manual_group_key = queue.group_key.clone();
+    queue.address_label = "м. Київ, Група 2.1".into();
+    let text = build_interactive_sync_result_text(&ctx, &make_job("initial", None), Some(&queue));
+    assert_eq!(text.matches("Група 2.1").count(), 1);
+    assert!(text.contains("м. Київ"));
+    assert!(text.contains("Без адреси"));
     assert!(build_interactive_sync_result_text(
         &ctx,
         &make_job(TEMPLATE_EDITOR_SYNC_KIND, None),
@@ -2867,8 +3476,11 @@ async fn obsolete_manual_group_migrates_address_sub_and_notifies_group_only_once
     );
     // Group picker must prefer live `fact.data` groups (18) over stale `preset.sch_names` (37),
     // while falling back to `preset` when `fact.data` is empty (e.g., Donetsk).
-    let live_picker_groups =
-        crate::fsm::helpers::extract_group_keys_from_schedule_json(&sched_root.to_string());
+    let live_picker_groups = dtek_core::schedule::active_group_keys(
+        "dtek-dnipro",
+        &sched_root["fact"],
+        &sched_root["preset"],
+    );
     assert_eq!(live_picker_groups.len(), 18);
     assert!(!live_picker_groups.iter().any(|g| g.ends_with(".2")));
     assert!(!live_picker_groups.iter().any(|g| g.starts_with("GPV1001")));
@@ -2877,7 +3489,11 @@ async fn obsolete_manual_group_migrates_address_sub_and_notifies_group_only_once
         "preset": { "sch_names": { "GPV1.1": "1.1", "GPV1.2": "1.2" } }
     });
     assert_eq!(
-        crate::fsm::helpers::extract_group_keys_from_schedule_json(&empty_fact_fallback.to_string()),
+        dtek_core::schedule::active_group_keys(
+            "dtek-donetsk",
+            &empty_fact_fallback["fact"],
+            &empty_fact_fallback["preset"]
+        ),
         vec!["GPV1.1".to_string(), "GPV1.2".to_string()]
     );
 
@@ -2979,7 +3595,11 @@ async fn obsolete_manual_group_migrates_address_sub_and_notifies_group_only_once
         RecordedTelegramCall::SendInlineKeyboard { chat_id, text, rows, .. }
             if *chat_id == 902
                 && text.contains("більше не існує")
-                && rows.iter().flatten().any(|b| matches!(b, crate::ports::InlineButton::Callback { text, .. } if text.contains("Обрати нову групу")))
+                && !text.contains("/setgroup")
+                && rows.iter().flatten().count() == 1
+                && rows.iter().flatten().any(|b| matches!(b, crate::ports::InlineButton::Callback { text, data }
+                    if text == "🔢 Обрати нову групу"
+                        && data == &format!("manage:group_change:{}", crate::parsing::build_manage_target_payload("S_OBS_GRP", 0))))
     )));
 
     // 3) dnipro must recover from `is_unavailable = true` back to `false` with empty failing set.
@@ -3145,6 +3765,51 @@ async fn reminder_loop_cache_skips_idle_polls_and_refreshes_on_epoch_and_due_win
     assert_eq!(out_due.sent, 1, "due reminder must be delivered on time");
 }
 
+#[test]
+fn reconcile_drops_false_building_alerts_but_keeps_real_source_failures() {
+    let pending = DtekAddressLookupResult::PENDING_ADDRESS_DETAILS;
+    for genuine in [false, true] {
+        let (mut runtime, _) = BotRuntimeState::new();
+        let mut region = dtek_core::models::SourceSyncRegionState {
+            is_unavailable: true,
+            last_error: Some(pending.into()),
+            pending_alerts: vec![dtek_core::models::SourceSyncAlertState {
+                error: pending.into(),
+                message: Some("stale warning".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        for (id, error) in [("house", pending), ("provider", "timeout")] {
+            if id == "provider" && !genuine {
+                continue;
+            }
+            let mut sub = make_subscription(id, 901, "901");
+            sub.region_id = "kyiv".into();
+            sub.last_sync_error = Some(format!("source-unavailable: {error}"));
+            register_sub(&mut runtime, &sub);
+            region.failing_subscription_ids.insert(id.into());
+        }
+        runtime
+            .persistent
+            .source_sync_regions
+            .insert("kyiv".into(), region);
+        assert!(runtime.reconcile_source_sync_regions());
+        assert!(!runtime.reconcile_source_sync_regions());
+        assert!(runtime.persistent.subscriptions["house"]
+            .last_sync_error
+            .is_none());
+        let region = &runtime.persistent.source_sync_regions["kyiv"];
+        assert_eq!(region.is_unavailable, genuine);
+        assert_eq!(region.pending_alerts.len(), usize::from(genuine));
+        if genuine {
+            assert_eq!(region.pending_alerts[0].error, "timeout");
+            assert!(region.pending_alerts[0].message.is_none());
+            assert_eq!(region.pending_alerts[0].subscription_count, 1);
+        }
+    }
+}
+
 #[tokio::test]
 async fn retained_subscription_recovers_region_source_outage_without_notifying_owner() {
     let harness = MockBotHarness::new();
@@ -3232,4 +3897,430 @@ async fn retained_subscription_recovers_region_source_outage_without_notifying_o
         )),
         "retained subscription must not send owner sync-recovery spam"
     );
+}
+
+#[tokio::test]
+async fn permission_loss_pauses_one_target_once_and_preserves_owner_access() {
+    use crate::state::{telegram_publication_pause_reason, TELEGRAM_CHAT_RIGHTS_PAUSE_ERROR};
+    let denied = "Bad Request: need administrator rights in the channel chat";
+    assert_eq!(
+        telegram_publication_pause_reason(Some(400), Some(denied)),
+        Some(TELEGRAM_CHAT_RIGHTS_PAUSE_ERROR)
+    );
+    for (code, reason) in [
+        (429, denied),
+        (403, "Forbidden: bot was blocked by the user"),
+        (400, "Bad Request: message can't be edited"),
+        (400, "connection reset"),
+    ] {
+        assert_eq!(
+            telegram_publication_pause_reason(Some(code), Some(reason)),
+            None
+        );
+    }
+    let harness = MockBotHarness::new();
+    let ports = harness.ports();
+    let cfg = sample_config();
+    let cooldowns = ChatCooldownTracker::new();
+    let (mut runtime, handle) = BotRuntimeState::new();
+    let mut first = make_subscription("denied", 801, "-100800");
+    first.last_sync_error = Some(format!("Telegram publish failed for day 12345. {denied}"));
+    register_sub(&mut runtime, &first);
+    let mut other = make_subscription("ok", 801, "-100801");
+    other.last_sync_error = Some("Telegram publish failed for day 12345. connection reset".into());
+    register_sub(&mut runtime, &other);
+    for minute in [0, 60] {
+        let ctx = PublishContext::new(
+            &ports,
+            &handle,
+            &cfg,
+            &cooldowns,
+            SendLane::Background,
+            Utc::now() + Duration::minutes(minute),
+        );
+        reconcile_missing_subscription_chats(&ctx).await.unwrap();
+        runtime.drain_commands();
+    }
+    let saved = &runtime.persistent.subscriptions["denied"];
+    assert!(!saved.enabled);
+    assert_eq!(
+        saved.last_owner_notified_sync_error.as_deref(),
+        Some(TELEGRAM_CHAT_RIGHTS_PAUSE_ERROR)
+    );
+    assert!(runtime.persistent.subscriptions["ok"].enabled);
+    assert_eq!(harness.telegram.recorded_calls().iter().filter(|c| matches!(c,RecordedTelegramCall::SendText{chat_id,text,..} if chat_id=="801" && text.contains("не має права"))).count(),1);
+}
+
+#[tokio::test]
+async fn verified_text_fallback_respects_privacy_and_does_not_repeat_when_renderer_recovers() {
+    for hide in [true, false] {
+        let harness = MockBotHarness::new();
+        let ports = harness.ports();
+        let cfg = sample_config();
+        let cooldowns = ChatCooldownTracker::new();
+        let (mut runtime, handle) = BotRuntimeState::new();
+        let now = Utc.with_ymd_and_hms(2026, 6, 1, 9, 0, 0).unwrap();
+        let today = local_day_epoch(now.with_timezone(&KYIV_TZ).date_naive(), KYIV_TZ);
+        let mut sub = make_subscription("graph", 42, "-10042");
+        sub.post_appearance_settings = Some(PostAppearanceSettings {
+            show_address_line: !hide,
+            custom_address_text: Some("Мій будинок".into()),
+            show_outage_times_lines: false,
+            ..Default::default()
+        });
+        let expected = if hide { "" } else { "Мій будинок" };
+        assert_eq!(public_address_label(&sub), expected);
+        assert_eq!(publication_notice_label(&sub, None, &[]), expected);
+        register_sub(&mut runtime, &sub);
+        let (raw, root) =
+            build_schedule_json(today, None, &[15, 16], &[], None, None, "01.06.2026 12:00");
+        let ctx = PublishContext::new(&ports, &handle, &cfg, &cooldowns, SendLane::Background, now);
+        for offline in [true, false] {
+            harness.renderer.offline.store(offline, Ordering::Relaxed);
+            let result = publish_today_and_tomorrow(
+                &ctx,
+                &mut sub,
+                &raw,
+                &root,
+                &[today],
+                KYIV_TZ,
+                PublishDayOptions {
+                    current_group_key: Some("GPV1.1"),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            assert!(result.success);
+            assert_eq!(result.main_message_published, offline);
+            runtime.drain_commands();
+        }
+        assert_eq!(*harness.renderer.rendered_labels.lock(), vec![expected]);
+        let calls = harness.telegram.recorded_calls();
+        assert_eq!(calls.len(), 1);
+        assert!(
+            matches!(&calls[0], RecordedTelegramCall::SendText{chat_id,text,..} if chat_id=="-10042" && text.contains(":00") && !text.contains("Хрещатик") && text.contains("Мій будинок") != hide)
+        );
+    }
+}
+
+#[tokio::test]
+async fn deferred_house_notice_is_revalidated_after_restart_without_new_events() {
+    use crate::adapters::SqliteOperationalStoresAdapter;
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = sample_config();
+    enable_data_api(&mut cfg);
+    cfg.bot.data_directory = dir.path().to_string_lossy().into_owned();
+    let harness = MockBotHarness::new();
+    let mut ports = harness.ports();
+    let (mut runtime, handle) = BotRuntimeState::new();
+    handle.set_bot_user_id(999_001);
+    let mut sub = make_subscription("delayed", 622, "-100622");
+    sub.post_appearance_settings = Some(PostAppearanceSettings {
+        show_address_line: false,
+        ..Default::default()
+    });
+    register_sub(&mut runtime, &sub);
+    let now = Utc::now();
+    let personal = DtekDataApiSubscription {
+        id: 99,
+        user_subscription_id: 99,
+        address_id: Some("addr-99".into()),
+        source_id: "dtek-kyiv".into(),
+        settlement: String::new(),
+        street: "Хрещатик".into(),
+        building: "1".into(),
+        enabled: true,
+        monitoring_active: true,
+        last_checked_at: Some(now.to_rfc3339()),
+        data_status: Some(DtekDataApiDataStatus {
+            status: "current".into(),
+            ..DtekDataApiDataStatus::default()
+        }),
+        state: Some(json!({
+            "address_available": true,
+            "address": {
+                "source_id": "dtek-kyiv",
+                "settlement": "",
+                "street": "Хрещатик",
+                "building": "1"
+            },
+            "outage": {
+                "reported": true,
+                "kind": "emergency",
+                "reason": "Аварійне відключення",
+                "sub_type": "Аварійне відключення",
+                "start_text": "10:00",
+                "end_text": "14:00"
+            }
+        })),
+        ..DtekDataApiSubscription::default()
+    };
+
+    harness.data_api_store.bindings.lock().insert(
+        "delayed".into(),
+        BotDataApiBinding {
+            bot_id: 999_001,
+            legacy_subscription_id: "delayed".into(),
+            telegram_user_id: 622,
+            user_subscription_id: 99,
+            address_id: Some("addr-99".into()),
+            source_id: "dtek-kyiv".into(),
+            settlement: String::new(),
+            street: sub.street.clone(),
+            building: sub.house.clone(),
+            last_synchronized_at_utc: now,
+            mapping_generation: "g1".into(),
+        },
+    );
+    harness
+        .data_api
+        .subscriptions
+        .lock()
+        .insert(622, vec![personal.clone()]);
+    use crate::adapters::{SqliteBotStateStoreAdapter, SqliteDataApiStateStoreAdapter};
+    use crate::ports::{BotStateStorePort, DataApiStateStorePort};
+    let db = cfg.state_db_path();
+    SqliteBotStateStoreAdapter::new()
+        .save_state(&db, &runtime.persistent)
+        .await
+        .unwrap();
+    SqliteDataApiStateStoreAdapter::new()
+        .initialize_change_feed(&db)
+        .await
+        .unwrap();
+    let obs = read_house_outage_observation(&personal).unwrap();
+    {
+        let storage = SqliteOperationalStoresAdapter::default();
+        let claim = storage
+            .observe_and_claim_house_outage(
+                &db,
+                "delayed",
+                &house_outage_target(&sub),
+                Some(&obs),
+                true,
+                now,
+                false,
+                true,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        // Uncertain after a crash: never immediately send the same alert.
+        assert!(storage
+            .due_house_outages(&db, now + Duration::minutes(1))
+            .await
+            .unwrap()
+            .is_empty());
+        storage
+            .retry_house_outage(&db, &claim, now + Duration::seconds(30))
+            .await
+            .unwrap();
+        let health = storage
+            .queue_health(&db, now + Duration::seconds(30))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(health.overdue_house, 1);
+    }
+    // Rehearse recovery on a consistent SQLite copy. Only the new worker gets the copy
+    // and both the Telegram and central API adapters stay offline.
+    let original = db;
+    let restored = tempfile::tempdir().unwrap();
+    cfg.bot.data_directory = restored.path().to_string_lossy().into_owned();
+    let db = cfg.state_db_path();
+    assert_ne!(original, db);
+    {
+        let source = rusqlite::Connection::open(&original).unwrap();
+        source
+            .execute("VACUUM INTO ?1", [db.to_str().unwrap()])
+            .unwrap();
+        let restored_db = rusqlite::Connection::open(&db).unwrap();
+        let check: String = restored_db
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(check, "ok");
+    }
+    ports.ops_store = Arc::new(SqliteOperationalStoresAdapter::default());
+    let cooldowns = ChatCooldownTracker::new();
+    let mut cursor = 0;
+    let coordinator = HouseOutageCoordinator::new();
+    // The central service can rate-limit the second read, after a successful claim.
+    harness.data_api.fresh_subscription_errors.lock().extend([
+        None,
+        Some(crate::test_doubles::MockDataApiError {
+            classification: "rate_limit".into(),
+            status_code: Some(429),
+            retry_after_secs: Some(75),
+            message: String::new(),
+        }),
+    ]);
+    for (seconds, expected) in [(29, 0), (30, 0), (104, 0), (105, 1), (120, 1)] {
+        let ctx = PublishContext::new(
+            &ports,
+            &handle,
+            &cfg,
+            &cooldowns,
+            SendLane::Background,
+            now + Duration::seconds(seconds),
+        );
+        let result = house_outages::retry_due_house_outages(&coordinator, &ctx, &mut cursor).await;
+        if seconds == 30 {
+            assert!(matches!(
+                result,
+                Err(BotLogicError::DataApi {
+                    status_code: Some(429),
+                    retry_after_secs: Some(75),
+                    ..
+                })
+            ));
+        } else {
+            result.unwrap();
+        }
+        assert_eq!(harness.telegram.recorded_calls().len(), expected);
+    }
+    assert!(
+        matches!(&harness.telegram.recorded_calls()[0],RecordedTelegramCall::SendText{text,..} if !text.contains("Хрещатик"))
+    );
+    assert!(ports
+        .ops_store
+        .due_house_outages(&db, now + Duration::minutes(15))
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        ports
+            .ops_store
+            .due_house_outages(&original, now + Duration::minutes(15))
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn mykolaiv_withdrawal_edits_once_and_allows_identical_republication() {
+    let harness = MockBotHarness::new();
+    let ports = harness.ports();
+    let mut cfg = sample_config();
+    cfg.bot
+        .region_sources
+        .insert("mykolaiv_obl".into(), "https://off.energy.mk.ua/".into());
+    let cooldowns = ChatCooldownTracker::new();
+    let (mut runtime, handle) = BotRuntimeState::new();
+    let now = Utc.with_ymd_and_hms(2026, 12, 14, 13, 44, 0).unwrap();
+    let today = local_day_epoch(now.date_naive(), KYIV_TZ);
+    let tomorrow = local_day_epoch(now.date_naive().succ_opt().unwrap(), KYIV_TZ);
+    let key = tomorrow.to_string();
+    let (json, root) = build_schedule_json(
+        today,
+        Some(tomorrow),
+        &[10],
+        &[],
+        Some(&[1]),
+        Some(&[]),
+        "14.12.2026 15:44",
+    );
+    let mut sub = make_subscription("S_MYK", 55, "-100555");
+    sub.region_id = "mykolaiv_obl".into();
+    sub.is_all_groups_subscription = true;
+    sub.group_key = None;
+    register_sub(&mut runtime, &sub);
+    let ctx = PublishContext::new(&ports, &handle, &cfg, &cooldowns, SendLane::Background, now);
+    let days = [today, tomorrow];
+    let res = publish_all_groups_today_and_tomorrow(&ctx, &mut sub, &json, &root, &days, KYIV_TZ)
+        .await
+        .unwrap();
+    assert!(res.success && res.main_message_published);
+    runtime.drain_commands();
+    let id = sub.day_messages[&key].message_id;
+    let original_today = sub.day_messages[&today.to_string()].message_id;
+    let mut absent = root.clone();
+    absent["fact"]["data"].as_object_mut().unwrap().remove(&key);
+    for (confirmed, expected) in [(false, 0), (true, 1), (true, 1)] {
+        if confirmed {
+            absent["mykolaivWithdrawnDay"] = json!(tomorrow);
+        }
+        let res = publish_all_groups_today_and_tomorrow(
+            &ctx,
+            &mut sub,
+            &absent.to_string(),
+            &absent,
+            &[today],
+            KYIV_TZ,
+        )
+        .await
+        .unwrap();
+        assert!(res.success);
+        runtime.drain_commands();
+        assert_eq!(harness.telegram.recorded_calls().iter().filter(|c|matches!(c,
+            RecordedTelegramCall::EditPhotoMedia{message_id,caption,..} if *message_id==id && caption.contains("15.12.2026") && caption.contains("прибрало")
+        )).count(),expected);
+        assert_eq!(
+            sub.day_messages[&today.to_string()].message_id,
+            original_today
+        );
+        assert_eq!(sub.day_messages.contains_key(&key), !confirmed);
+    }
+    assert!(
+        super::publish::withdrawn_day_key(&absent, KYIV_TZ, now + chrono::Duration::days(1))
+            .is_none()
+    );
+    let res = publish_all_groups_today_and_tomorrow(&ctx, &mut sub, &json, &root, &days, KYIV_TZ)
+        .await
+        .unwrap();
+    assert!(res.success && res.main_message_published);
+    assert_ne!(sub.day_messages[&key].message_id, id);
+}
+
+#[tokio::test]
+async fn regional_selection_ignores_hidden_changes_and_keeps_the_shared_schedule() {
+    let harness = MockBotHarness::new();
+    let ports = harness.ports();
+    let cfg = sample_config();
+    let cooldowns = ChatCooldownTracker::new();
+    let (mut runtime, handle) = BotRuntimeState::new();
+    let now = Utc.with_ymd_and_hms(2026, 6, 1, 9, 0, 0).unwrap();
+    let day = local_day_epoch(now.date_naive(), KYIV_TZ);
+    let mut sub = make_subscription("selected", 55, "-100555");
+    sub.is_all_groups_subscription = true;
+    sub.group_key = None;
+    sub.post_appearance_settings = Some(PostAppearanceSettings {
+        selected_group_keys: vec!["GPV2.1".into()],
+        ..Default::default()
+    });
+    register_sub(&mut runtime, &sub);
+    let ctx = PublishContext::new(&ports, &handle, &cfg, &cooldowns, SendLane::Background, now);
+    for (hidden, visible, published) in [(15, 17, true), (16, 17, false), (16, 19, true)] {
+        let (json, root) = build_schedule_json(
+            day,
+            None,
+            &[hidden],
+            &[visible],
+            None,
+            None,
+            "01.06.2026 12:00",
+        );
+        let (filtered, wire) = super::publish::regional_selection(&sub, &root).unwrap();
+        assert_eq!(
+            filtered["fact"]["data"][day.to_string()]
+                .as_object()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(wire.contains("GPV2.1") && !wire.contains("GPV1.1"));
+        assert_eq!(json, root.to_string());
+        let res =
+            publish_all_groups_today_and_tomorrow(&ctx, &mut sub, &json, &root, &[day], KYIV_TZ)
+                .await
+                .unwrap();
+        assert!(res.success);
+        assert_eq!(res.main_message_published, published);
+        runtime.drain_commands();
+        assert!(!sub.day_messages[&day.to_string()]
+            .group_schedule_summaries_json
+            .contains("GPV1.1"));
+    }
 }

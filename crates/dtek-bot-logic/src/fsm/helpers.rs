@@ -2,20 +2,15 @@
 //! channel validation, subscription matching, and WebApp launch URL builders.
 
 use std::cell::RefCell;
-use std::collections::HashSet;
 use std::rc::Rc;
-use std::sync::OnceLock;
 
 use chrono::{DateTime, Datelike, Utc};
 use chrono_tz::Tz;
-use regex::Regex;
 use serde_json::Value;
 use url::Url;
 
 use dtek_core::auth::TelegramWebAppLaunchToken;
-use dtek_core::comparers::{
-    compare_outage_groups, ordinal_ignore_case_cmp, ordinal_ignore_case_eq,
-};
+use dtek_core::comparers::{ordinal_ignore_case_cmp, ordinal_ignore_case_eq};
 use dtek_core::models::{
     BotDataApiBinding, ChannelSubscriptionState, DayMessageState, DtekAddressLookupDisposition,
     DtekAddressLookupResult, DtekDataApiSubscription, PostAppearanceSettings, SetupSessionState,
@@ -124,12 +119,6 @@ impl ChannelValidationResult {
 pub struct InlineDeliveryResult {
     pub delivered: bool,
     pub message_id: Option<i32>,
-}
-
-fn schedule_group_regex() -> Option<&'static Regex> {
-    static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)GPV\s*(?P<major>\d+)\.(?P<minor>\d+)").ok())
-        .as_ref()
 }
 
 // ── String & Telegram error helpers ──────────────────────────────────────────
@@ -682,6 +671,12 @@ pub async fn queue_interactive_sync(
         .await
     {
         Ok(InteractiveSyncEnqueueOutcome::Added) => {
+            if kind == "manual" {
+                let id = uuid::Uuid::new_v4().simple().to_string();
+                let _ = ports.ops_store.record_setup_progress(
+                    &db_path, &id, dtek_storage::setup_attempts::Progress::Check, Utc::now()
+                ).await;
+            }
             "Перевірку додано до черги. Повідомлю результат.".to_string()
         }
         Ok(InteractiveSyncEnqueueOutcome::AlreadyQueued) => {
@@ -738,6 +733,18 @@ pub fn supports_schedule_reminders(sub: &ChannelSubscriptionState) -> bool {
 pub fn manage_config_fingerprint_for_sub(row: &ChannelSubscriptionState, context: &str) -> String {
     let created = format_iso8601_o(row.created_at_utc);
     let reminder_at = row.reminder_configured_at_utc.map(format_iso8601_o);
+    let sound_context;
+    let context = if context == "emergency_sound" {
+        sound_context = format!(
+            "emergency_sound:{}",
+            row.post_appearance_settings
+                .as_ref()
+                .is_none_or(|s| s.emergency_sound_enabled)
+        );
+        sound_context.as_str()
+    } else {
+        context
+    };
     manage_configuration_fingerprint(
         context,
         &row.subscription_id,
@@ -946,88 +953,22 @@ pub fn find_existing_publication<'a>(
     line_id: Option<&str>,
     selected_group_key: Option<&str>,
 ) -> Option<&'a ChannelSubscriptionState> {
-    let group_only = !all_groups && street.is_empty() && house.is_empty();
-    let candidates: Vec<&'a ChannelSubscriptionState> = subscriptions
-        .filter(|local| {
-            local.is_all_groups_subscription == all_groups
-                && if all_groups {
-                    is_same_publication_target(local, owner_id, chat_id, thread_id, region_id)
-                } else {
-                    let target_group = local
-                        .manual_group_key
-                        .as_deref()
-                        .or(local.group_key.as_deref());
-                    let group_matches = !group_only
-                        || match (target_group, manual_group_key) {
-                            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
-                            (None, None) => true,
-                            _ => false,
-                        };
-                    is_same_house_target(
-                        local, owner_id, chat_id, thread_id, region_id, city, street, house,
-                    ) && group_matches
-                }
-        })
-        .collect();
-
-    if all_groups || group_only {
-        return candidates.first().copied();
-    }
-
-    let line = publication_line_identity(line_id);
-    if !line.is_empty() {
-        let group = selected_group_key
-            .map(|g| g.trim().to_ascii_uppercase())
-            .unwrap_or_default();
-        let same_group = |local: &&ChannelSubscriptionState| -> bool {
-            let local_g = local
-                .last_confirmed_group_key
-                .as_deref()
-                .or(local.group_key.as_deref())
-                .map(|g| g.trim().to_ascii_uppercase())
-                .unwrap_or_default();
-            !group.is_empty() && local_g == group
-        };
-        let same_line: Vec<&ChannelSubscriptionState> = candidates
-            .iter()
-            .copied()
-            .filter(|local| publication_line_identity(Some(&local.selected_line_id)) == line)
-            .collect();
-        return same_line
-            .iter()
-            .find(|l| same_group(l))
-            .copied()
-            .or_else(|| candidates.iter().find(|l| same_group(l)).copied())
-            .or_else(|| same_line.first().copied())
-            .or_else(|| {
-                candidates
-                    .iter()
-                    .find(|l| publication_line_identity(Some(&l.selected_line_id)).is_empty())
-                    .copied()
-            });
-    }
-
-    if let Some(manual) = manual_group_key.filter(|m| !m.trim().is_empty()) {
-        if let Some(found) = candidates.iter().find(|local| {
-            local
-                .manual_group_key
-                .as_deref()
-                .is_some_and(|m| m.eq_ignore_ascii_case(manual))
-        }) {
-            return Some(*found);
-        }
-    }
-    candidates
-        .iter()
-        .find(|local| publication_line_identity(Some(&local.selected_line_id)).is_empty())
-        .copied()
-        .or_else(|| {
-            if candidates.len() == 1 {
-                candidates.first().copied()
-            } else {
-                None
-            }
-        })
+    crate::publication::flow::find_existing_publication_in(
+        subscriptions,
+        &crate::publication::flow::PublicationLookupQuery {
+            owner_id,
+            chat_id,
+            thread_id,
+            region_id,
+            city,
+            street,
+            house,
+            manual_group_key,
+            all_groups,
+            line_id,
+            selected_group_key,
+        },
+    )
 }
 
 #[must_use]
@@ -1178,7 +1119,7 @@ pub fn try_resolve_owned_subscription_key(
     owned: &[ChannelSubscriptionState],
     raw_input: &str,
 ) -> Result<String, String> {
-    let default_err = "Перевірте id у /status або відкрийте /manage.".to_string();
+    let default_err = "Виберіть графік через /schedule.".to_string();
     let input = raw_input.trim();
     if input.is_empty() {
         return Err(default_err);
@@ -1320,65 +1261,6 @@ pub fn try_resolve_exact_catalog_value(values: &[String], input: &str) -> Option
     normalized_match.or(compact_match)
 }
 
-#[must_use]
-pub fn extract_group_keys_from_schedule_json(schedule_json: &str) -> Vec<String> {
-    if schedule_json.trim().is_empty() {
-        return Vec::new();
-    }
-    let Some(re) = schedule_group_regex() else {
-        return Vec::new();
-    };
-    let mut seen = HashSet::new();
-    let mut groups = Vec::new();
-
-    // Prefer live groups from `fact.data` so retired legacy keys lingering in
-    // `preset.sch_names` or `preset.data` (e.g., DTEK Dnipro/Kyiv `*.2` and `GPV1001.*`)
-    // are not offered in `/setgroup` or group-only setup pickers.
-    if let Ok(root) = serde_json::from_str::<Value>(schedule_json) {
-        if let Some(days_obj) = root
-            .get("fact")
-            .and_then(|f| f.get("data"))
-            .and_then(Value::as_object)
-        {
-            for day_val in days_obj.values() {
-                if let Some(groups_obj) = day_val.as_object() {
-                    for (key, hours) in groups_obj {
-                        if !hours.as_object().is_some_and(|h| !h.is_empty()) {
-                            continue;
-                        }
-                        if let Some(caps) = re.captures(key) {
-                            if let (Some(major), Some(minor)) =
-                                (caps.name("major"), caps.name("minor"))
-                            {
-                                let normalized =
-                                    format!("GPV{}.{}", major.as_str(), minor.as_str());
-                                if seen.insert(normalized.to_ascii_uppercase()) {
-                                    groups.push(normalized);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            if !groups.is_empty() {
-                groups.sort_by(|a, b| compare_outage_groups(a, b));
-                return groups;
-            }
-        }
-    }
-
-    for caps in re.captures_iter(schedule_json) {
-        if let (Some(major), Some(minor)) = (caps.name("major"), caps.name("minor")) {
-            let key = format!("GPV{}.{}", major.as_str(), minor.as_str());
-            if seen.insert(key.to_ascii_uppercase()) {
-                groups.push(key);
-            }
-        }
-    }
-    groups.sort_by(|a, b| compare_outage_groups(a, b));
-    groups
-}
-
 // ── Data API Address / Line Helpers ──────────────────────────────────────────
 
 #[must_use]
@@ -1392,8 +1274,75 @@ pub fn data_api_address_matches(
         && local.house == remote.building
 }
 
+/// Only live address evidence can be offered for automatic confirmation.
+/// Legacy previews may still use the separate regional fallback below.
 #[must_use]
-pub fn read_setup_address_lines(row: &DtekDataApiSubscription) -> Vec<SetupAddressLine> {
+pub(super) fn confirmed_setup_address_lines(
+    row: &DtekDataApiSubscription,
+) -> Vec<SetupAddressLine> {
+    let unverified = |status: &str| {
+        matches!(
+            status,
+            "retained"
+                | "waiting"
+                | "invalid"
+                | "pending"
+                | "stale"
+                | "missing"
+                | "unavailable"
+                | "error"
+                | "context_only"
+                | "reference_only"
+        )
+    };
+    if row.is_stale
+        || row.availability.as_deref().is_some_and(unverified)
+        || row
+            .data_status
+            .as_ref()
+            .is_some_and(|status| unverified(&status.status))
+        || row.state.as_ref().is_some_and(|state| {
+            state.get("address_available").and_then(Value::as_bool) == Some(false)
+                || state.get("context_only").and_then(Value::as_bool) == Some(true)
+                || state.get("schedule_applicable").and_then(Value::as_bool) == Some(false)
+                || state
+                    .pointer("/schedule_status/availability")
+                    .and_then(Value::as_str)
+                    .is_some_and(|status| {
+                        // A confirmed group may still have no schedule for today.
+                        unverified(status)
+                            && !(status == "unavailable"
+                                && state.pointer("/schedule_status/reason").and_then(Value::as_str)
+                                    == Some("schedule_not_published"))
+                    })
+        })
+    {
+        return Vec::new();
+    }
+    let Some(lines) = row
+        .state
+        .as_ref()
+        .and_then(|s| s.get("lines"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    if lines.iter().any(|line| {
+        line.pointer("/schedule/context_only")
+            .and_then(Value::as_bool)
+            == Some(true)
+            || line
+                .get("group")
+                .and_then(Value::as_str)
+                .and_then(crate::parsing::try_normalize_manual_group_key)
+                .is_none()
+    }) {
+        return Vec::new();
+    }
+    address_state_lines(row)
+}
+
+fn address_state_lines(row: &DtekDataApiSubscription) -> Vec<SetupAddressLine> {
     if let Some(lines_array) = row
         .state
         .as_ref()
@@ -1447,6 +1396,15 @@ pub fn read_setup_address_lines(row: &DtekDataApiSubscription) -> Vec<SetupAddre
         }
     }
 
+    Vec::new()
+}
+
+#[must_use]
+pub fn read_setup_address_lines(row: &DtekDataApiSubscription) -> Vec<SetupAddressLine> {
+    let lines = address_state_lines(row);
+    if !lines.is_empty() {
+        return lines;
+    }
     if let Some(fallback) = &row.schedule_fallback {
         if !fallback.groups.is_empty() {
             let mut fallback_lines = Vec::new();
@@ -1685,33 +1643,21 @@ pub fn try_resolve_manage_schedule_day_preview(
 }
 
 #[must_use]
-pub fn try_parse_manage_send_day_payload(payload: &str) -> Option<(String, Option<String>, i32)> {
-    let trimmed = payload.trim();
-    if trimmed.is_empty() {
+pub fn try_parse_manage_send_day_payload(payload: &str) -> Option<(&str, &str, i32, &str)> {
+    let mut parts = payload.split('|');
+    let selector = parts.next()?.trim();
+    let epoch = parts.next()?;
+    let page = parts.next()?.parse::<i32>().ok()?;
+    let version = parts.next()?;
+    if selector.is_empty()
+        || epoch.parse::<i64>().ok()? <= 0
+        || page < 0
+        || version.is_empty()
+        || parts.next().is_some()
+    {
         return None;
     }
-    let parts: Vec<&str> = trimmed.splitn(3, '|').map(str::trim).collect();
-    match parts.as_slice() {
-        [selector] if !selector.is_empty() => Some(((*selector).to_string(), None, 0)),
-        [selector, ""] if !selector.is_empty() => Some(((*selector).to_string(), None, 0)),
-        [selector, second] if !selector.is_empty() => {
-            let num = second.parse::<i64>().ok()?;
-            if num > 1_000_000_000 {
-                return Some(((*selector).to_string(), Some(num.to_string()), 0));
-            }
-            let page = num.clamp(0, i64::from(i32::MAX)) as i32;
-            Some(((*selector).to_string(), None, page))
-        }
-        [selector, epoch_raw, page_raw] if !selector.is_empty() => {
-            if epoch_raw.is_empty() {
-                return Some(((*selector).to_string(), None, 0));
-            }
-            let epoch = epoch_raw.parse::<i64>().ok().filter(|&e| e > 0)?;
-            let page = page_raw.parse::<i32>().unwrap_or(0).max(0);
-            Some(((*selector).to_string(), Some(epoch.to_string()), page))
-        }
-        _ => None,
-    }
+    Some((selector, epoch, page, version))
 }
 
 // ── Channel Input Resolution & Access Validation ─────────────────────────────
@@ -1842,6 +1788,28 @@ pub fn build_channel_display_name(validation: &ChannelValidationResult) -> Strin
         .unwrap_or_else(|| "chat".to_string())
 }
 
+pub(super) const RESUME_ACCESS_DENIED: &str = "Не вдалося підтвердити доступ. Перевірте свої права адміністратора та право бота публікувати в чаті. Надсилання залишається на паузі.";
+
+pub(super) async fn can_resume_chat(
+    state: &Rc<RefCell<BotRuntimeState>>,
+    ports: &BotPorts,
+    config: &BotRuntimeConfig,
+    chat_id: &str,
+    owner_id: i64,
+) -> bool {
+    let bot_ok = validate_channel_access(state, ports, config, chat_id, false)
+        .await
+        .is_ok_and(|r| r.success && r.chat_id.as_deref() == Some(chat_id));
+    bot_ok
+        && ports
+            .telegram
+            .get_chat_member(&config.bot.bot_token, chat_id, owner_id)
+            .await
+            .is_ok_and(|r| {
+                r.success && matches!(r.status.as_deref(), Some("administrator" | "creator"))
+            })
+}
+
 pub async fn validate_channel_access(
     state: &Rc<RefCell<BotRuntimeState>>,
     ports: &BotPorts,
@@ -1849,6 +1817,29 @@ pub async fn validate_channel_access(
     channel_input: &str,
     allow_private_chat: bool,
 ) -> BotResult<ChannelValidationResult> {
+    // Private setup passes the exact Telegram user ID, never a shorthand
+    // channel number. Do not try -100<id> if the private lookup fails.
+    if allow_private_chat {
+        let id = channel_input.trim();
+        let chat = ports.telegram.get_chat(&config.bot.bot_token, id).await?;
+        if chat.success
+            && chat.chat_id.as_deref() == Some(id)
+            && chat
+                .chat_type
+                .as_deref()
+                .is_some_and(|kind| kind.eq_ignore_ascii_case("private"))
+        {
+            return Ok(ChannelValidationResult::ok(
+                id.to_owned(),
+                chat.title,
+                chat.username,
+                chat.chat_type,
+            ));
+        }
+        return Ok(ChannelValidationResult::failed(
+            "Не вдалося підтвердити особистий чат. Спробуйте ще раз.",
+        ));
+    }
     let candidates = build_chat_lookup_candidates(channel_input);
     let mut chat_info = dtek_core::models::TelegramChatInfo {
         success: false,
@@ -1916,22 +1907,9 @@ pub async fn validate_channel_access(
         chat_type_lower.as_str(),
         "supergroup" | "group" | "private_group" | "private_supergroup"
     );
-    let is_private = chat_type_lower == "private";
-
-    if !is_channel && !is_group_like && !(allow_private_chat && is_private) {
-        return Ok(ChannelValidationResult::failed(if allow_private_chat {
-            "Підтримуються канали, групові чати та прив'язка в чат з ботом."
-        } else {
-            "Підтримуються канали та групові чати."
-        }));
-    }
-
-    if is_private {
-        return Ok(ChannelValidationResult::ok(
-            resolved_chat_id,
-            chat_info.title,
-            chat_info.username,
-            chat_info.chat_type,
+    if !is_channel && !is_group_like {
+        return Ok(ChannelValidationResult::failed(
+            "Підтримуються канали та групові чати.",
         ));
     }
 
@@ -1964,6 +1942,11 @@ pub async fn validate_channel_access(
     if is_channel && !is_admin {
         return Ok(ChannelValidationResult::failed(
             "Для каналу бот має бути адміністратором. Додайте його адміністратором і повторіть.",
+        ));
+    }
+    if is_channel && status == "administrator" && member.can_post_messages != Some(true) {
+        return Ok(ChannelValidationResult::failed(
+            "Надайте боту право публікувати повідомлення в каналі й повторіть перевірку.",
         ));
     }
     if is_group_like && !is_group_member {
@@ -2105,6 +2088,7 @@ pub fn normalize_image_template_id(id: Option<&str>) -> String {
         Some("contrast") => "contrast",
         Some("compact") => "compact",
         Some("bolt") => "bolt",
+        Some("clean") => "clean",
         Some("timeline") => "timeline",
         Some("agenda") => "agenda",
         Some("radial" | "splitday") => "radial",
@@ -2125,6 +2109,7 @@ pub fn image_template_label(id: Option<&str>) -> &'static str {
         "contrast" => "Високий контраст",
         "compact" => "Компактна таблиця",
         "bolt" => "Стиль ДТЕК",
+        "clean" => "Шкала доби з інтервалами",
         "timeline" => "Часові смуги",
         "agenda" => "Список інтервалів",
         "radial" => "Радіальний графік",
@@ -2270,11 +2255,7 @@ pub fn webapp_url_build(
 /// Checks whether `session` represents a brand-new WebApp setup (not editing or binding).
 #[must_use]
 pub fn is_new_webapp_setup(session: &SetupSessionState) -> bool {
-    session.editing_subscription_id.is_empty()
-        && session.editing_channel_chat_id.is_empty()
-        && session.assistant_address_target.is_empty()
-        && session.binding_shared_address_id == 0
-        && !session.group_only_setup
+    super::webapp::is_new_webapp_setup(session)
 }
 
 /// Resolves the setup WebApp launch button text (`SettingsNavigation.cs:7-13`).
@@ -2319,7 +2300,7 @@ pub fn is_setup_street_missing(
     }
 }
 
-/// Checks whether a `PostAppearanceSettings` has changed ignoring quiet hours.
+/// Delivery sound preferences never change a caption or a rendered photo.
 #[must_use]
 pub fn post_appearance_look_equal(
     previous: Option<&PostAppearanceSettings>,
@@ -2328,12 +2309,14 @@ pub fn post_appearance_look_equal(
     let mut a = previous.cloned().unwrap_or_default();
     let mut b = current.cloned().unwrap_or_default();
     let defaults = PostAppearanceSettings::default();
-    a.quiet_hours_enabled = defaults.quiet_hours_enabled;
-    a.quiet_hours_start = defaults.quiet_hours_start;
-    a.quiet_hours_end = defaults.quiet_hours_end;
-    b.quiet_hours_enabled = defaults.quiet_hours_enabled;
-    b.quiet_hours_start = defaults.quiet_hours_start;
-    b.quiet_hours_end = defaults.quiet_hours_end;
+    for settings in [&mut a, &mut b] {
+        settings.emergency_sound_enabled = defaults.emergency_sound_enabled;
+        settings.emergency_delete_minutes = 0;
+        settings.quiet_hours_enabled = defaults.quiet_hours_enabled;
+        settings.quiet_hours_start = defaults.quiet_hours_start;
+        settings.quiet_hours_end = defaults.quiet_hours_end;
+        settings.quiet_hours_ranges.clear();
+    }
     a == b
 }
 

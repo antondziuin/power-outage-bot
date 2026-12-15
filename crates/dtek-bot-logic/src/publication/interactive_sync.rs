@@ -6,10 +6,12 @@ use dtek_core::models::ChannelSubscriptionState;
 use dtek_core::regions::source_id_for_region;
 
 use crate::error::BotResult;
-use crate::parsing::{sanitize_for_telegram_html, ALL_GROUPS_GROUP_TEXT};
+use crate::parsing::{
+    build_manage_target_payload, sanitize_for_telegram_html, ALL_GROUPS_GROUP_TEXT,
+};
 use crate::ports::{
-    BotPorts, BotRuntimeConfig, InteractiveSyncEnqueueOutcome, InteractiveSyncJob, SendLane,
-    SendTextRequest,
+    BotPorts, BotRuntimeConfig, InlineButton, InteractiveSyncEnqueueOutcome, InteractiveSyncJob,
+    SendLane, SendTextRequest,
 };
 use crate::publication::flow::{
     format_group_value_for_ui, interactive_sync_target, is_expired_publication_day,
@@ -210,7 +212,8 @@ pub async fn run_interactive_sync_tick(
             if is_interactive_target_current(&ctx, &job) {
                 let reply_text =
                     build_interactive_sync_result_text(&ctx, &job, synced_subscription.as_ref());
-                send_interactive_sync_notice(&ctx, job.reply_chat_id, &reply_text).await?;
+                let rows = completion_buttons(&job, synced_subscription.as_ref());
+                send_interactive_sync_notice(&ctx, job.reply_chat_id, &reply_text, &rows).await?;
             }
         }
         Err(_) => {
@@ -224,6 +227,7 @@ pub async fn run_interactive_sync_tick(
                     &ctx,
                     job.reply_chat_id,
                     "Не вдалося завершити перевірку. Спробуйте пізніше.",
+                    &[],
                 )
                 .await?;
             }
@@ -273,6 +277,9 @@ async fn execute_interactive_sync_job(
 }
 
 fn is_interactive_target_current(ctx: &PublishContext<'_>, job: &InteractiveSyncJob) -> bool {
+    if job.owner_user_id <= 0 || job.reply_chat_id != job.owner_user_id {
+        return false;
+    }
     if ctx
         .ports
         .telegram
@@ -359,22 +366,24 @@ pub fn build_interactive_sync_result_text(
         }
         msg
     } else if let (Some(sub), "initial") = (subscription, job.kind.as_str()) {
-        let group_only = sub
-            .manual_group_key
-            .as_deref()
-            .is_some_and(|m| !m.trim().is_empty())
-            && sub.house.trim().is_empty();
-        let group_text = if sub.is_all_groups_subscription {
+        let group = if sub.is_all_groups_subscription {
             ALL_GROUPS_GROUP_TEXT.to_string()
         } else {
-            resolve_subscription_group_text_for_ui(sub, "невідома")
+            resolve_subscription_group_text_for_ui(sub, "Групу ще не підтверджено")
         };
-        let mut msg = format!(
-            "✅ Налаштування завершено!\nАдреса: {}\nГрупа: {group_text}\nКанал/чат: {}",
-            sub.address_label, sub.channel_display_name
-        );
-        if group_only {
-            msg.push_str("\n⚠️ Підписка без адреси не отримує сповіщення про зміну групи.");
+        let address = crate::publication::flow::owner_location(sub);
+        let mut msg = "✅ Налаштування завершено!".to_string();
+        if !address.is_empty() {
+            msg.push_str(&format!("\n📍 {address}"));
+        }
+        if !address.ends_with(&group) {
+            msg.push_str(&format!("\n🔌 {group}"));
+        }
+        if !sub.channel_display_name.trim().is_empty() {
+            msg.push_str(&format!("\n💬 {}", sub.channel_display_name));
+        }
+        if sub.is_group_only() {
+            msg.push_str("\nБез адреси бот не відстежує зміну групи будинку.");
         }
         msg
     } else if job.kind == TEMPLATE_EDITOR_SYNC_KIND {
@@ -400,28 +409,60 @@ pub fn build_interactive_sync_result_text(
     text
 }
 
+// The first schedule photos can push the setup card several screens up the chat.
+fn completion_buttons(
+    job: &InteractiveSyncJob,
+    subscription: Option<&ChannelSubscriptionState>,
+) -> Vec<Vec<InlineButton>> {
+    let Some(sub) = subscription else {
+        return Vec::new();
+    };
+    if job.kind != "initial"
+        || job.reply_chat_id != job.owner_user_id
+        || job.owner_user_id <= 0
+        || sub.owner_user_id != job.owner_user_id
+        || job.subscription_id.as_deref() != Some(sub.subscription_id.as_str())
+        || sub.subscription_id.trim().is_empty()
+    {
+        return Vec::new();
+    }
+    let target = build_manage_target_payload(&sub.subscription_id, 0);
+    vec![vec![
+        InlineButton::callback("📅 Графік", format!("manage:schedule:{target}")),
+        InlineButton::callback("⚙️ Налаштувати", format!("manage:open:{target}")),
+    ]]
+}
+
 async fn send_interactive_sync_notice(
     ctx: &PublishContext<'_>,
     chat_id: i64,
     text: &str,
+    rows: &[Vec<InlineButton>],
 ) -> BotResult<()> {
     let chat_str = chat_id.to_string();
-    let res = ctx
-        .ports
-        .telegram
-        .send_text(
-            &ctx.config.bot.bot_token,
-            SendTextRequest {
-                chat_id: chat_str.clone(),
-                text: sanitize_for_telegram_html(text),
-                lane: SendLane::Interactive,
-                remove_reply_keyboard: false,
-                reply_to_message_id: None,
-                message_thread_id: None,
-                disable_notification: false,
-            },
-        )
-        .await?;
+    let text = sanitize_for_telegram_html(text);
+    let token = &ctx.config.bot.bot_token;
+    let telegram = &ctx.ports.telegram;
+    let res = if rows.is_empty() {
+        telegram
+            .send_text(
+                token,
+                SendTextRequest {
+                    chat_id: chat_str.clone(),
+                    text,
+                    lane: SendLane::Interactive,
+                    remove_reply_keyboard: false,
+                    reply_to_message_id: None,
+                    message_thread_id: None,
+                    disable_notification: false,
+                },
+            )
+            .await?
+    } else {
+        telegram
+            .send_inline_keyboard(token, chat_id, &text, rows, SendLane::Interactive)
+            .await?
+    };
     if !res.success
         && is_blocked_user_telegram_failure(&chat_str, res.status_code, res.error_text.as_deref())
     {

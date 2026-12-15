@@ -27,7 +27,7 @@ use serde_json::json;
 use dtek_core::auth::TelegramWebAppLaunchToken;
 use dtek_core::models::{
     ChannelSubscriptionState, DayMessageState, DtekAddressLookupResult, DtekDataApiUser,
-    DtekRegionSnapshot, PostAppearanceSettings, SetupSessionState, SetupStep,
+    DtekRegionSnapshot, PostAppearanceSettings, QuietHoursRange, SetupSessionState, SetupStep,
     SubscriptionChangeHistoryItem, TelegramChatDto, TelegramChatInfo, TelegramChatMemberInfo,
     TelegramForumTopicCreatedDto, TelegramMessageDto, TelegramUserDto,
 };
@@ -216,6 +216,34 @@ fn find_callback_matching(rows: &[Vec<InlineButton>], prefix: &str) -> Option<St
     None
 }
 
+fn assert_setup_card(harness: &MockBotHarness, sub: &ChannelSubscriptionState) -> TestResult {
+    let calls = harness.telegram.recorded_calls();
+    let mut cards = calls.iter().filter_map(|call| match call {
+        RecordedTelegramCall::SendInlineKeyboard {
+            chat_id,
+            text,
+            rows,
+        } if text.contains("Налаштування графіка") => {
+            Some((*chat_id, text, rows))
+        }
+        _ => None,
+    });
+    let (target, text, rows) = cards.next().ok_or("missing owner settings card")?;
+    assert_eq!(target, sub.owner_user_id);
+    assert!(text.contains(&sub.address_label));
+    assert!(cards.next().is_none(), "duplicate setup result");
+    let payload = build_manage_target_payload(&sub.subscription_id, 0);
+    for callback in [
+        format!("manage:edit:{payload}"),
+        format!("manage:details:{payload}"),
+        format!("manage:schedule:{payload}"),
+        "manage:menu:0".to_string(),
+    ] {
+        assert_eq!(find_callback_matching(rows, &callback), Some(callback));
+    }
+    Ok(())
+}
+
 fn make_sample_schedule_json() -> String {
     json!({
         "fact": {
@@ -257,8 +285,20 @@ async fn commands_start_menu_help_status_settings_advanced_and_unknown() -> Test
     // /start sends welcome with basic main menu buttons.
     assert!(handle_private_command(&state, &ports, &config, uid, uid, "/start", "").await?);
     let basic_buttons = build_main_menu_buttons(&state.borrow(), &config, uid);
-    assert_eq!(basic_buttons.len(), 4);
+    assert_eq!(
+        basic_buttons.first().map(String::as_str),
+        Some(crate::parsing::MAIN_MENU_ADD_BUTTON)
+    );
 
+    assert_eq!(
+        basic_buttons,
+        [
+            "➕ Додати адресу",
+            "🔢 Знаю свою групу",
+            "🤖 GPT-помічник",
+            "☰ Ще"
+        ]
+    );
     // /menu_advanced_on expands menu buttons; /menu_advanced_off collapses back.
     assert!(
         handle_private_command(&state, &ports, &config, uid, uid, "/menu_advanced_on", "").await?
@@ -320,6 +360,36 @@ async fn commands_start_menu_help_status_settings_advanced_and_unknown() -> Test
         .ok_or("expected status text")?;
     assert!(status_text.contains("Хрещатик"));
     assert!(status_text.contains("2.1"));
+    let set_error = |error: Option<String>| {
+        state
+            .borrow_mut()
+            .persistent
+            .subscriptions
+            .get_mut("S00001001")
+            .unwrap()
+            .last_sync_error = error;
+    };
+    for (raw, explanation) in [
+        ("obsolete-group: Група 2.1", "Виберіть іншу групу"),
+        (
+            "Mykolaiv API returned an empty active schedule list.",
+            "Джерело тимчасово недоступне",
+        ),
+        ("<unexpected backend error>", "помилкою"),
+    ] {
+        set_error(Some(raw.into()));
+        assert!(handle_private_command(&state, &ports, &config, uid, uid, "/status", "").await?);
+        assert!(matches!(
+            harness.telegram.recorded_calls().last(),
+            Some(RecordedTelegramCall::SendText { text, .. })
+                if text.contains(explanation)
+                    && text.contains("⚠️")
+                    && !text.contains(raw)
+                    && !text.contains("unexpected backend")
+        ));
+    }
+    set_error(None);
+
 
     assert!(handle_private_command(&state, &ports, &config, uid, uid, "/sync", "").await?);
     assert_eq!(harness.ops_store.sync_queue.lock().len(), 1);
@@ -352,14 +422,13 @@ async fn commands_start_menu_help_status_settings_advanced_and_unknown() -> Test
     // /settings, /channels, /manage all succeed cleanly.
     assert!(handle_private_command(&state, &ports, &config, uid, uid, "/settings", "").await?);
     assert!(handle_private_command(&state, &ports, &config, uid, uid, "/channels", "").await?);
-    assert_eq!(
-        state
-            .borrow()
-            .data_api_legacy_manage_users
-            .get(&uid)
-            .copied(),
-        Some(true)
-    );
+    assert!(!state
+        .borrow()
+        .data_api_legacy_manage_users
+        .contains_key(&uid));
+    let (_, text, choices) = latest_inline_rows(&harness).ok_or("missing channel alias")?;
+    assert!(text.contains("Хрещатик"));
+    assert!(find_callback_matching(&choices, "manage:open:S00001001").is_some());
     assert!(handle_private_command(&state, &ports, &config, uid, uid, "/manage", "").await?);
 
     // /edit <id> starts editing setup session, and /cancel restores manage card.
@@ -708,6 +777,8 @@ async fn setup_wizard_full_10_step_flow_with_house_pagination_and_finalize() -> 
     assert_eq!(saved_sub.street, "вул. Шевченка");
     assert_eq!(saved_sub.house, "26");
     assert!(saved_sub.manual_group_key.is_some());
+    assert!(saved_sub.notify_on_outage_info_changes && saved_sub.dtek_outage_emergency_only);
+    assert_setup_card(&harness, &saved_sub)?;
     assert!(harness.state_store.state.lock().is_some());
     assert_eq!(harness.ops_store.sync_queue.lock().len(), 1);
     Ok(())
@@ -947,6 +1018,7 @@ async fn setup_wizard_quota_limit_group_only_and_all_groups_flows() -> TestResul
         .cloned()
         .ok_or("expected all-groups subscription")?;
     assert!(saved.is_all_groups_subscription);
+    assert!(!saved.notify_on_outage_info_changes && !saved.dtek_outage_emergency_only);
     assert_eq!(saved.region_id, "kyiv");
     Ok(())
 }
@@ -1025,6 +1097,7 @@ async fn channel_link_code_owner_forum_topic_and_authorization_guards() -> TestR
             status: Some("member".to_string()),
             can_manage_topics: None,
             can_pin_messages: None,
+            can_post_messages: None,
             error_text: None,
             status_code: Some(200),
         },
@@ -1055,6 +1128,7 @@ async fn channel_link_code_owner_forum_topic_and_authorization_guards() -> TestR
             status: Some("administrator".to_string()),
             can_manage_topics: None,
             can_pin_messages: None,
+            can_post_messages: None,
             error_text: None,
             status_code: Some(200),
         },
@@ -1073,6 +1147,7 @@ async fn channel_link_code_owner_forum_topic_and_authorization_guards() -> TestR
         text: Some("/link 654321".to_string()),
         ..TelegramMessageDto::default()
     };
+    harness.telegram.calls.lock().clear();
     assert!(handle_channel_link_code(&state, &ports, &config, &admin_topic_msg).await?);
 
     assert!(state.borrow().persistent.setup_sessions.is_empty());
@@ -1089,7 +1164,152 @@ async fn channel_link_code_owner_forum_topic_and_authorization_guards() -> TestR
     assert_eq!(sub.channel_display_name, "ОСББ Світло");
     assert_eq!(sub.message_thread_id, Some(77));
     assert_eq!(sub.message_thread_name.as_deref(), Some("Графік"));
+    assert!(sub.dtek_outage_emergency_only);
+    assert_setup_card(&harness, &sub)?;
+    // A /link message comes from the public group. All private controls belong to its owner.
+    let calls = harness.telegram.recorded_calls();
+    assert!(matches!(
+        calls.as_slice(),
+        [RecordedTelegramCall::SendInlineKeyboard { chat_id, text, .. }]
+            if *chat_id == owner_id && text.contains("ОСББ Світло") && text.contains("Графік (77)")
+    ));
+    assert!(sub
+        .post_appearance_settings
+        .as_ref()
+        .is_some_and(|appearance| !appearance.show_address_line));
     Ok(())
+}
+
+#[tokio::test]
+async fn reselecting_an_address_keeps_existing_preferences_and_honors_the_first_choice(
+) -> TestResult {
+    use crate::fsm::setup_wizard::finalize_subscription;
+    use dtek_core::models::SetupWebAppPreferences;
+
+    let (state, harness, ports, config) = make_harness();
+    let uid = 3003;
+    let private = TelegramMessageDto {
+        sender_chat: Some(TelegramChatDto {
+            id: uid,
+            chat_type: Some("private".into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    // Explicit "all" overrides the emergency-only default. Re-opening setup for the same
+    // destination must not replace saved preferences with the defaults of a new form.
+    for emergency_only in [false, true] {
+        harness.telegram.calls.lock().clear();
+        let session = SetupSessionState {
+            user_id: uid,
+            chat_id: uid,
+            step: SetupStep::AwaitChannel,
+            region_id: Some("kyiv".to_owned()),
+            street: Some("вул. Хрещатик".to_owned()),
+            house: Some("1".to_owned()),
+            setup_suggested_group_key: "GPV1.1".to_owned(),
+            web_app_preferences: Some(SetupWebAppPreferences {
+                destination: "private".into(),
+                notify_on_outage_info_changes: true,
+                dtek_outage_emergency_only: Some(emergency_only),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        state
+            .borrow_mut()
+            .persistent
+            .setup_sessions
+            .insert(uid.to_string(), session);
+        assert!(
+            finalize_subscription(&state, &ports, &config, uid, &private, false, true, None)
+                .await?
+        );
+        let s = state.borrow();
+        assert_eq!(s.persistent.subscriptions.len(), 1);
+        let sub = s
+            .persistent
+            .subscriptions
+            .values()
+            .next()
+            .ok_or("missing subscription")?;
+        assert!(sub.notify_on_outage_info_changes);
+        assert!(!sub.dtek_outage_emergency_only);
+        assert_setup_card(&harness, sub)?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn paused_shared_address_shows_its_warning_on_the_card_without_starting_a_sync() -> TestResult
+{
+    use crate::fsm::setup_wizard::finalize_subscription;
+    use dtek_core::models::DtekDataApiSubscription;
+
+    let (state, harness, ports, mut config) = make_harness();
+    let uid = 3004;
+    config.data_api.enabled = true;
+    config.data_api.base_url = "https://api.example.com".into();
+    config.data_api.service_token = "test".into();
+    harness.data_api.subscriptions.lock().insert(
+        uid,
+        vec![DtekDataApiSubscription {
+            id: 71,
+            source_id: "dtek-kyiv".into(),
+            street: "Хрещатик".into(),
+            building: "1".into(),
+            enabled: false,
+            ..Default::default()
+        }],
+    );
+    let mut session = SetupSessionState {
+        user_id: uid,
+        chat_id: -1001,
+        step: SetupStep::AwaitChannel,
+        region_id: Some("kyiv".to_owned()),
+        street: Some("Хрещатик".to_owned()),
+        house: Some("1".to_owned()),
+        binding_shared_address_id: 71,
+        setup_suggested_group_key: "GPV1.1".to_owned(),
+        ..Default::default()
+    };
+    let private = TelegramMessageDto {
+        sender_chat: Some(TelegramChatDto {
+            id: uid,
+            chat_type: Some("private".into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    state
+        .borrow_mut()
+        .persistent
+        .setup_sessions
+        .insert(uid.to_string(), session.clone());
+    assert!(
+        !finalize_subscription(&state, &ports, &config, uid, &private, false, true, None).await?
+    );
+    assert!(harness.telegram.recorded_calls().is_empty());
+    session.chat_id = uid;
+    state
+        .borrow_mut()
+        .persistent
+        .setup_sessions
+        .insert(uid.to_string(), session);
+    assert!(
+        finalize_subscription(&state, &ports, &config, uid, &private, false, true, None).await?
+    );
+    let (_, text, _) = latest_inline_rows(&harness).ok_or("missing address card")?;
+    assert!(text.contains("Адреса на паузі для всіх чатів"));
+    assert!(harness.ops_store.sync_queue.lock().is_empty());
+    let s = state.borrow();
+    let sub = s
+        .persistent
+        .subscriptions
+        .values()
+        .next()
+        .ok_or("missing subscription")?;
+    assert_setup_card(&harness, sub)
 }
 
 // ── 6. Manage Callbacks, Fingerprint Freshness, Reminders, Confirm Expiry ────
@@ -1263,6 +1483,74 @@ async fn manage_callbacks_toggles_reminders_group_pick_and_stale_fingerprint() -
 }
 
 // ── 7. Post Appearance Toggles, Presets, Quiet Hours, History & Day Preview ──
+
+#[tokio::test]
+async fn appearance_builder_link_opens_the_studio_without_changing_the_settings_button(
+) -> TestResult {
+    for authenticated in [true, false] {
+        let (state, harness, ports, mut config) = make_harness();
+        config.bot.setup_web_app_enabled = true;
+        config.bot.setup_web_app_authentication_enabled = authenticated;
+        let uid = 4077;
+        let mut row = make_subscription("S4077", uid, "4077", "dnipro", "", "", "", "GPV18.1");
+        row.address_label = "Дніпропетровська обл., Група 18.1".into();
+        row.manual_group_key = row.group_key.clone();
+        row.group_label = Some("Група 18.1".into());
+        state
+            .borrow_mut()
+            .persistent
+            .subscriptions
+            .insert(row.subscription_id.clone(), row);
+
+        for (action, builder) in [
+            ("manage:open:S4077|0", false),
+            ("manage:appearance:S4077|0", true),
+        ] {
+            dispatch_manage_cb(&state, &ports, &config, uid, uid, 77, "display", action).await?;
+            let (_, text, rows) =
+                latest_inline_rows(&harness).ok_or("missing settings keyboard")?;
+            if builder {
+                let preview = text.split_once("<pre>").ok_or("missing caption preview")?.1;
+                assert_eq!(preview.matches("Група 18.1").count(), 1);
+                assert!(preview.contains("Дніпропетровська обл.\n"));
+                assert!(rows.iter().all(|buttons| buttons.len() <= 2));
+                assert!(rows.iter().flatten().any(|button| matches!(button,
+                    InlineButton::Callback { text, .. } if text.ends_with("Відступи")
+                )));
+            }
+            let rows = if authenticated {
+                rows
+            } else {
+                let cb =
+                    find_callback_matching(&rows, "manage:aw:").ok_or("missing legacy callback")?;
+                dispatch_manage_cb(&state, &ports, &config, uid, uid, 77, "open", &cb).await?;
+                latest_inline_rows(&harness)
+                    .ok_or("missing legacy button")?
+                    .2
+            };
+            let url = rows
+                .iter()
+                .flatten()
+                .find_map(|button| match button {
+                    InlineButton::WebApp { url, .. } => Some(url),
+                    _ => None,
+                })
+                .ok_or("missing web app link")?;
+            let link = url::Url::parse(url)?;
+            assert!(link.path().ends_with("post-settings.html"));
+            assert!(link
+                .query_pairs()
+                .any(|(key, value)| key == "subscriptionId" && value == "S4077"));
+            assert_eq!(
+                link.query_pairs()
+                    .any(|(key, value)| key == "builder" && value == "1"),
+                builder
+            );
+            assert!(link.fragment().is_some_and(|frag| frag.contains("launch=")));
+        }
+    }
+    Ok(())
+}
 
 #[tokio::test]
 async fn manage_appearance_toggles_presets_quiet_hours_and_history() -> TestResult {
@@ -1589,6 +1877,13 @@ async fn webapp_inbox_catalog_setup_private_finalize_and_receipt_dedup() -> Test
     let processed_replay = process_pending_webapp_submissions(&state, &ports, &config).await?;
     assert_eq!(processed_replay, 1);
     assert_eq!(state.borrow().persistent.subscriptions.len(), 1);
+    assert_setup_card(&harness, &sub)?;
+    assert_eq!(harness.ops_store.sync_queue.lock().len(), 1);
+    assert!(!harness
+        .telegram
+        .recorded_calls()
+        .iter()
+        .any(|call| matches!(call, RecordedTelegramCall::SendReplyKeyboard { .. })));
     assert!(harness
         .ops_store
         .completed_webapp
@@ -1778,6 +2073,110 @@ async fn webapp_inbox_subscription_settings_apply_and_invalid_html_rejection() -
         .lock()
         .iter()
         .any(|j| j.kind == TEMPLATE_EDITOR_SYNC_KIND));
+    Ok(())
+}
+
+#[tokio::test]
+async fn quiet_hours_webapp_updates_chat_sound_immediately_without_refreshing_posts() -> TestResult
+{
+    use super::post_appearance::{handle_post_appearance_webapp_data, PostAppearanceWebAppUpdate};
+
+    let (mut runtime, handle) = BotRuntimeState::new();
+    let harness = MockBotHarness::new();
+    let ports = harness.ports();
+    let config = make_test_config();
+    let uid = 8123;
+    let chat = "-1008123";
+    let mut sub = make_subscription("S8123", uid, chat, "kyiv", "", "Вулиця", "1", "GPV1.1");
+    sub.day_messages.insert(
+        "day".into(),
+        DayMessageState {
+            message_id: 67,
+            ..Default::default()
+        },
+    );
+    sub.post_appearance_settings = Some(PostAppearanceSettings {
+        show_address_line: false,
+        show_date_line: false,
+        header_text: Some("ОСББ".into()),
+        ..Default::default()
+    });
+    let mut topic = sub.clone();
+    topic.subscription_id = "S8124".into();
+    topic.message_thread_id = Some(2);
+    topic.post_appearance_settings = Some(PostAppearanceSettings {
+        quiet_hours_enabled: true,
+        quiet_hours_start: 6,
+        quiet_hours_end: 8,
+        ..Default::default()
+    });
+    for row in [sub, topic] {
+        runtime
+            .persistent
+            .subscriptions
+            .insert(row.subscription_id.clone(), row);
+    }
+    runtime.publish_snapshot();
+    let state = Rc::new(RefCell::new(runtime));
+    let at = |hour| {
+        chrono::DateTime::parse_from_rfc3339(&format!("2026-06-01T{hour:02}:00:00+03:00"))
+            .unwrap()
+            .to_utc()
+    };
+    assert!(!handle.is_quiet_chat(chat, at(13)));
+    let update = PostAppearanceWebAppUpdate::from_json_value(&json!({
+        "quietHoursEnabled": true,
+        "quietHoursRanges": [
+            {"start": 22, "end": 7}, {"start": 13, "end": 15}, {"start": 15, "end": 16}
+        ]
+    }))
+    .ok_or("quiet hours")?;
+    assert!(
+        handle_post_appearance_webapp_data(&state, &ports, &config, uid, uid, "S8123", update)
+            .await?
+    );
+    for h in 0..24 {
+        assert_eq!(
+            handle.is_quiet_chat(chat, at(h)),
+            !(8..22).contains(&h) || (13..16).contains(&h)
+        );
+    }
+    assert!(!handle.is_quiet_chat("-1008124", at(13)));
+    assert_eq!(
+        super::schedule_view::quiet_hours_label(&state.borrow(), chat).as_deref(),
+        Some("13:00–16:00, 22:00–08:00")
+    );
+    assert!(harness.ops_store.sync_queue.lock().is_empty());
+    {
+        let mut s = state.borrow_mut();
+        let live = s
+            .persistent
+            .subscriptions
+            .get_mut("S8123")
+            .ok_or("subscription")?;
+        let settings = live.post_appearance_settings.as_mut().ok_or("settings")?;
+        assert!(!settings.show_address_line && !settings.show_date_line);
+        assert_eq!(settings.header_text.as_deref(), Some("ОСББ"));
+        settings
+            .quiet_hours_ranges
+            .push(QuietHoursRange { start: 8, end: 22 });
+        assert_eq!(
+            super::schedule_view::quiet_hours_label(&s, chat).as_deref(),
+            Some("цілодобово")
+        );
+        s.persistent
+            .subscriptions
+            .get_mut("S8123")
+            .ok_or("subscription")?
+            .enabled = false;
+        s.publish_snapshot();
+    }
+    assert!(!handle.is_quiet_chat(chat, at(13)));
+    assert!(handle.is_quiet_chat(chat, at(6)));
+    assert_eq!(
+        super::schedule_view::quiet_hours_label(&state.borrow(), chat).as_deref(),
+        Some("06:00–08:00")
+    );
     Ok(())
 }
 
@@ -2890,6 +3289,7 @@ async fn community_forum_group_cannot_be_bound_via_link_or_forward() -> TestResu
             status: Some("administrator".to_string()),
             can_manage_topics: Some(true),
             can_pin_messages: Some(true),
+            can_post_messages: None,
             error_text: None,
             status_code: Some(200),
         },
@@ -2907,6 +3307,7 @@ async fn community_forum_group_cannot_be_bound_via_link_or_forward() -> TestResu
             status: Some("administrator".to_string()),
             can_manage_topics: Some(true),
             can_pin_messages: Some(true),
+            can_post_messages: None,
             error_text: None,
             status_code: Some(200),
         },
@@ -2996,5 +3397,892 @@ async fn community_forum_group_cannot_be_bound_via_link_or_forward() -> TestResu
         )),
         "expected community forum refusal message, got: {calls:?}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn send_day_only_publishes_the_previewed_version_to_the_bound_topic_once() -> TestResult {
+    let (state, harness, ports, config) = make_harness();
+    let uid = 5012;
+    let mut sub = make_subscription(
+        "long-subscription-id-for-preview",
+        uid,
+        "-10042",
+        "kyiv",
+        "",
+        "Тестова",
+        "1",
+        "GPV1.1",
+    );
+    sub.message_thread_id = Some(4);
+    sub.post_appearance_settings = Some(PostAppearanceSettings {
+        show_address_line: false,
+        ..Default::default()
+    });
+    let now = Utc::now();
+    let epoch = now.timestamp();
+    let key = epoch.to_string();
+    let day = DayMessageState {
+        day_epoch: epoch,
+        message_id: 44,
+        content_hash: "version-a".to_string(),
+        schedule_slots_summary: "відключення: 10:00-12:00".to_string(),
+        published_group_key: "GPV1.1".to_string(),
+        ..Default::default()
+    };
+    sub.day_messages.insert(key.clone(), day.clone());
+    let button = super::schedule_view::day_send_callback(&sub, &day, 0, config.time_zone(), now)
+        .ok_or("missing preview action")?;
+    assert!(button.len() <= 64);
+    let mut private_sub = sub.clone();
+    private_sub.channel_chat_id = uid.to_string();
+    assert!(super::schedule_view::day_send_callback(
+        &private_sub,
+        &day,
+        0,
+        config.time_zone(),
+        now
+    )
+    .is_none());
+    assert!(super::schedule_view::day_send_callback(
+        &sub,
+        &day,
+        0,
+        config.time_zone(),
+        now + Duration::days(2)
+    )
+    .is_none());
+
+    for change in [
+        "missing",
+        "replaced",
+        "chat",
+        "topic",
+        "group",
+        "visibility",
+        "revised",
+        "paused",
+        "line",
+    ] {
+        let mut edited = sub.clone();
+        match change {
+            "missing" => edited.day_messages.clear(),
+            "replaced" => {
+                edited.day_messages.clear();
+                edited.day_messages.insert(
+                    (epoch + 86400).to_string(),
+                    DayMessageState {
+                        day_epoch: epoch + 86400,
+                        ..day.clone()
+                    },
+                );
+            }
+            "chat" => edited.channel_chat_id = "-10043".into(),
+            "topic" => edited.message_thread_id = Some(8),
+            "group" => edited.group_key = Some("GPV2.2".into()),
+            "visibility" => edited.post_appearance_settings = None,
+            "revised" => {
+                edited
+                    .day_messages
+                    .get_mut(&key)
+                    .ok_or("missing day")?
+                    .content_hash = "version-b".into()
+            }
+            "paused" => edited.enabled = false,
+            _ => edited.line_selection_needs_confirmation = true,
+        }
+        state
+            .borrow_mut()
+            .persistent
+            .subscriptions
+            .insert(sub.subscription_id.clone(), edited);
+        dispatch_manage_cb(&state, &ports, &config, uid, uid, 5, change, &button).await?;
+    }
+    assert!(!harness.telegram.recorded_calls().iter().any(|call|
+        matches!(call, RecordedTelegramCall::SendText{chat_id,..} if chat_id.starts_with('-'))));
+    state
+        .borrow_mut()
+        .persistent
+        .subscriptions
+        .insert(sub.subscription_id.clone(), sub.clone());
+    for cb in ["send", "double-click"] {
+        dispatch_manage_cb(&state, &ports, &config, uid, uid, 5, cb, &button).await?;
+    }
+    let posts = harness
+        .telegram
+        .recorded_calls()
+        .into_iter()
+        .filter_map(|call| match call {
+            RecordedTelegramCall::SendText {
+                chat_id,
+                text,
+                thread_id,
+                ..
+            } if chat_id.starts_with('-') => Some((chat_id, text, thread_id)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(posts.len(), 1);
+    let (chat, text, thread) = posts.first().ok_or("missing group post")?;
+    assert_eq!(chat, "-10042");
+    assert_eq!(*thread, Some(4));
+    assert!(text.contains("10:00-12:00"));
+    assert!(!text.contains("Тестова") && !text.contains('🏠'));
+    Ok(())
+}
+
+#[test]
+fn setup_visibility_is_applied_to_the_first_post_and_bad_aliases_are_rejected() -> TestResult {
+    let mut sub = make_subscription("S500", 500, "-10", "kyiv", "", "Тестова", "1", "GPV1.1");
+    let mut payload = json!({
+        "type":"addressSelection", "regionId":"kyiv",
+        "setupPreferences": { "destination":"chat", "notifyOnScheduleChanges":true,
+            "notifyOnOutageInfoChanges":false, "reminderMinutes":0,
+            "deleteOldMessageOnScheduleUpdate":false, "addressDisplay":"custom", "customAddressText":"   " }
+    });
+    assert!(super::webapp::try_parse_webapp_address_payload(&payload.to_string()).is_err());
+    payload["setupPreferences"]["customAddressText"] = json!("Наш будинок");
+    let full = sub.address_label.clone();
+    for (mode, expected) in [
+        ("custom", "Наш будинок"),
+        ("hidden", ""),
+        ("full", full.as_str()),
+    ] {
+        payload["setupPreferences"]["addressDisplay"] = json!(mode);
+        let prefs = super::webapp::try_parse_webapp_address_payload(&payload.to_string())?
+            .preferences
+            .ok_or("missing preferences")?;
+        super::webapp::apply_setup_preferences(&mut sub, &prefs);
+        assert_eq!(crate::publication::public_address_label(&sub), expected);
+        assert!(!sub.notify_on_outage_info_changes && !sub.dtek_outage_emergency_only);
+    }
+    // WebApp versions predating the emergency-only field can enable house notices.
+    payload["setupPreferences"]["notifyOnOutageInfoChanges"] = json!(true);
+    let prefs = super::webapp::try_parse_webapp_address_payload(&payload.to_string())?
+        .preferences
+        .ok_or("missing preferences")?;
+    super::webapp::apply_setup_preferences(&mut sub, &prefs);
+    assert!(sub.notify_on_outage_info_changes && sub.dtek_outage_emergency_only);
+    Ok(())
+}
+
+#[tokio::test]
+async fn schedule_navigation_preserves_the_recipient_page_and_main_menu() -> TestResult {
+    use crate::parsing::try_resolve_input_command;
+    let (state, harness, ports, config) = make_harness();
+    let uid = 8151;
+    for i in 1..=7 {
+        let id = format!("S81{i}");
+        let sub = make_subscription(
+            &id,
+            uid,
+            "8151",
+            "kyiv",
+            "",
+            "Хрещатик",
+            &i.to_string(),
+            "GPV1.1",
+        );
+        state.borrow_mut().persistent.subscriptions.insert(id, sub);
+    }
+    let mut channel = make_subscription(
+        "S888",
+        uid,
+        "-100888",
+        "kyiv",
+        "",
+        "Хрещатик",
+        "7",
+        "GPV1.1",
+    );
+    channel.channel_display_name = "Будинок".to_string();
+    state
+        .borrow_mut()
+        .persistent
+        .subscriptions
+        .insert("S888".into(), channel);
+    let main = build_main_menu_buttons(&state.borrow(), &config, uid);
+    assert_eq!(
+        main,
+        [
+            "📅 Мої графіки",
+            "➕ Додати графік",
+            "🤖 GPT-помічник",
+            "☰ Ще"
+        ]
+    );
+    for (label, cmd) in [
+        (&main[0][..], "/schedule"),
+        (&main[1][..], "/add"),
+        (&main[3][..], "/settings"),
+        ("📋 Мої адреси", "/manage"),
+        ("📣 Канали/групи", "/channels"),
+        ("⚙️ Налаштування", "/settings"),
+    ] {
+        assert_eq!(
+            try_resolve_input_command(label),
+            Some((cmd.to_string(), String::new()))
+        );
+    }
+    handle_private_command(&state, &ports, &config, uid, uid, "/schedule", "").await?;
+    for (i, next) in [
+        "manage:schedules:1",
+        "manage:schedule:S888|1",
+        "manage:open:S888|1",
+        "manage:details:S888|1",
+        "manage:open:S888|1",
+        "manage:schedule:S888|1",
+        "manage:schedules:1",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (_, text, rows) = latest_inline_rows(&harness).ok_or("missing screen")?;
+        if i == 1 {
+            for recipient in ["мені", "Будинок"] {
+                assert!(rows.iter().flatten().any(|b| matches!(b, InlineButton::Callback { text, .. }
+                    if text.contains("Хрещатик") && text.contains('7') && text.contains(recipient))));
+            }
+        }
+        if i == 2 || i == 5 {
+            assert!(text.contains("Будинок"));
+        }
+        assert_eq!(
+            find_callback_matching(&rows, next).as_deref(),
+            Some(next),
+            "step {i}"
+        );
+        dispatch_manage_cb(&state, &ports, &config, uid, uid, 91, "nav", next).await?;
+    }
+    let (mid, text, rows) = latest_inline_rows(&harness).ok_or("missing page")?;
+    assert_eq!(mid, 91);
+    assert!(text.contains("Сторінка 2 з 2"));
+    assert!(find_callback_matching(&rows, "manage:menu:0").is_some());
+    assert!(harness.ops_store.sync_queue.lock().is_empty());
+    assert!(state
+        .borrow()
+        .persistent
+        .subscriptions
+        .values()
+        .all(|sub| sub.enabled));
+    Ok(())
+}
+
+#[tokio::test]
+async fn add_and_more_are_contextual_and_keep_unbound_addresses_reachable() -> TestResult {
+    let (state, harness, ports, mut config) = make_harness();
+    let uid = 8152;
+    handle_private_command(&state, &ports, &config, uid, uid, "/add", "").await?;
+    let (_, _, rows) = latest_inline_rows(&harness).ok_or("add")?;
+    assert!(find_callback_matching(&rows, "manage:add:0").is_some());
+    assert!(find_callback_matching(&rows, "manage:known_group:0").is_some());
+    assert!(find_callback_matching(&rows, "shared:").is_none());
+    config.data_api.enabled = true;
+    config.data_api.automatic_bootstrap = false;
+    for next in ["manage:settings:0", "manage:help:0", "manage:new:0"] {
+        dispatch_manage_cb(&state, &ports, &config, uid, uid, 71, "nav", next).await?;
+        let (_, _, rows) = latest_inline_rows(&harness).ok_or("missing navigation")?;
+        let expected = match next {
+            "manage:settings:0" => "manage:help:0",
+            "manage:help:0" => "manage:new:0",
+            _ => "manage:add:0",
+        };
+        assert!(find_callback_matching(&rows, expected).is_some());
+        assert!(find_callback_matching(&rows, "manage:issues:").is_none());
+        if next != "manage:help:0" {
+            assert!(find_callback_matching(&rows, "shared:list:0").is_some());
+        }
+    }
+    assert!(state.borrow().persistent.setup_sessions.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn schedule_navigation_closes_the_wizard_only_after_delivery() -> TestResult {
+    let (state, harness, ports, config) = make_harness();
+    let uid = 8153;
+    start_setup(&state, &ports, &config, uid, uid, None, None, 0).await?;
+    assert!(state
+        .borrow()
+        .persistent
+        .setup_sessions
+        .contains_key("8153"));
+    harness
+        .telegram
+        .fail_chats_not_found
+        .lock()
+        .push(uid.to_string());
+    handle_private_command(&state, &ports, &config, uid, uid, "/schedule", "").await?;
+    assert!(state
+        .borrow()
+        .persistent
+        .setup_sessions
+        .contains_key("8153"));
+    harness.telegram.fail_chats_not_found.lock().clear();
+    handle_private_command(&state, &ports, &config, uid, uid, "/schedule", "").await?;
+    assert!(state.borrow().persistent.setup_sessions.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn schedule_overview_and_issues_respect_the_owner_and_chat_scope() -> TestResult {
+    use crate::parsing::{
+        MAIN_MENU_ISSUES_BUTTON, MAIN_MENU_SCHEDULES_BUTTON, MAIN_MENU_SCHEDULE_BUTTON,
+    };
+    let (state, harness, ports, config) = make_harness();
+    let uid = 7101;
+    let mut sub = make_subscription("S7101", uid, "-10042", "kyiv", "", "Перший", "1", "GPV1.1");
+    let epoch = Utc::now().timestamp();
+    sub.day_messages.insert(
+        epoch.to_string(),
+        DayMessageState {
+            day_epoch: epoch,
+            message_id: 88,
+            schedule_slots_summary: "відключення: 10:00-11:00".to_string(),
+            ..Default::default()
+        },
+    );
+    sub.post_appearance_settings = Some(PostAppearanceSettings {
+        quiet_hours_enabled: true,
+        quiet_hours_start: 22,
+        quiet_hours_end: 6,
+        ..Default::default()
+    });
+    state
+        .borrow_mut()
+        .persistent
+        .subscriptions
+        .insert(sub.subscription_id.clone(), sub.clone());
+    assert!(build_main_menu_buttons(&state.borrow(), &config, uid)
+        .contains(&MAIN_MENU_SCHEDULE_BUTTON.to_string()));
+    handle_private_command(&state, &ports, &config, uid, uid, "/schedule", "").await?;
+    let (_, text, _) = latest_inline_rows(&harness).ok_or("missing schedule")?;
+    assert!(text.contains("10:00-11:00"));
+    assert!(text.contains("Джерело — ДТЕК"));
+    assert!(text.contains("Час перевірки джерела недоступний."));
+    let mut second = make_subscription("S7102", uid, "-10042", "kyiv", "", "Другий", "2", "GPV1.2");
+    second.line_selection_needs_confirmation = true;
+    second.message_thread_id = Some(7);
+    second.post_appearance_settings = Some(PostAppearanceSettings {
+        quiet_hours_enabled: true,
+        quiet_hours_start: 5,
+        quiet_hours_end: 8,
+        ..Default::default()
+    });
+    state
+        .borrow_mut()
+        .persistent
+        .subscriptions
+        .insert(second.subscription_id.clone(), second);
+    let other = make_subscription("S7103", 7103, "-11", "kyiv", "", "Сторонній", "3", "GPV2.2");
+    state
+        .borrow_mut()
+        .persistent
+        .subscriptions
+        .insert(other.subscription_id.clone(), other);
+    let buttons = build_main_menu_buttons(&state.borrow(), &config, uid);
+    assert!(buttons.contains(&MAIN_MENU_SCHEDULES_BUTTON.to_string()));
+    assert!(!buttons.contains(&MAIN_MENU_ISSUES_BUTTON.to_string()));
+    handle_private_command(&state, &ports, &config, uid, uid, "/settings", "").await?;
+    let (_, _, options) = latest_inline_rows(&harness).ok_or("missing options")?;
+    assert!(find_callback_matching(&options, "manage:issues:0").is_some());
+    assert_eq!(
+        super::schedule_view::quiet_hours_label(&state.borrow(), "-10042").as_deref(),
+        Some("22:00–08:00")
+    );
+    dispatch_manage_cb(
+        &state,
+        &ports,
+        &config,
+        uid,
+        uid,
+        91,
+        "nav",
+        "manage:open:S7101|0",
+    )
+    .await?;
+    let (_, settings, _) = latest_inline_rows(&harness).ok_or("missing quiet hours")?;
+    assert!(settings
+        .lines()
+        .any(|line| line == "🔕 Увесь чат без звуку 22:00–08:00."));
+    handle_private_command(&state, &ports, &config, uid, uid, "/schedule", "").await?;
+    let (_, _, choices) = latest_inline_rows(&harness).ok_or("missing choices")?;
+    assert!(find_callback_matching(&choices, "manage:schedule:S7101").is_some());
+    assert!(choices.iter().flatten().any(|button| matches!(
+        button, InlineButton::Callback {text, data}
+        if data.starts_with("manage:schedule:S7102") && text.starts_with("⚠️") && text.contains("Другий")
+    )));
+    assert!(find_callback_matching(&choices, "manage:schedule:S7103").is_none());
+    handle_private_command(&state, &ports, &config, uid, uid, "/issues", "").await?;
+    let (_, text, rows) = latest_inline_rows(&harness).ok_or("missing issues")?;
+    assert!(text.contains("Підтвердьте лінію"));
+    assert!(find_callback_matching(&rows, "manage:open:S7101").is_none());
+    assert!(find_callback_matching(&rows, "manage:open:S7102").is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn access_recovery_keeps_pause_until_the_owner_can_manage_the_target() -> TestResult {
+    let (state, harness, ports, config) = make_harness();
+    let uid = 7312;
+    let mut sub = make_subscription("S7312", uid, "-100231", "kyiv", "", "Перший", "1", "GPV1.1");
+    sub.enabled = false;
+    sub.last_sync_error = Some(crate::state::TELEGRAM_CHAT_RIGHTS_PAUSE_ERROR.to_string());
+    let button = manage_state_callback(&sub, "toggle", true, 0);
+    state
+        .borrow_mut()
+        .persistent
+        .subscriptions
+        .insert(sub.subscription_id.clone(), sub.clone());
+    handle_private_command(&state, &ports, &config, uid, uid, "/issues", "").await?;
+    let (_, text, _) = latest_inline_rows(&harness).ok_or("missing access notice")?;
+    assert!(text.contains("право публікувати"));
+    let bot_id = super::helpers::ensure_bot_user_id(&state, &ports, &config)
+        .await
+        .ok_or("missing bot id")?;
+    for (status, can_post_messages, should_resume) in [
+        ("administrator", None, false),
+        ("administrator", Some(false), false),
+        ("member", Some(true), false),
+        ("administrator", Some(true), true),
+    ] {
+        harness.telegram.chat_members.lock().insert(
+            (sub.channel_chat_id.clone(), bot_id),
+            TelegramChatMemberInfo {
+                success: true,
+                status: Some("administrator".to_string()),
+                can_post_messages,
+                ..Default::default()
+            },
+        );
+        harness.telegram.chat_members.lock().insert(
+            (sub.channel_chat_id.clone(), uid),
+            TelegramChatMemberInfo {
+                success: true,
+                status: Some(status.to_string()),
+                ..Default::default()
+            },
+        );
+        dispatch_manage_cb(&state, &ports, &config, uid, uid, 42, status, &button).await?;
+        assert_eq!(
+            state.borrow().persistent.subscriptions[&sub.subscription_id].enabled,
+            should_resume
+        );
+        assert_eq!(
+            harness.ops_store.sync_queue.lock().len(),
+            usize::from(should_resume)
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn known_group_picker_preserves_numbered_callbacks_and_filters_by_number() -> TestResult {
+    let (state, harness, ports, config) = make_harness();
+    let uid = 7401;
+    let groups = (1..=60)
+        .map(|n| (format!("GPV{n}.1"), json!({"1": "yes"})))
+        .collect::<serde_json::Map<_, _>>();
+    harness.collector.snapshots.lock().insert(
+        "kyiv".into(),
+        DtekRegionSnapshot {
+            success: true,
+            schedule_json: json!({"fact": {"data": {"1735689600": groups}}}).to_string(),
+            ..Default::default()
+        },
+    );
+    assert!(handle_private_command(&state, &ports, &config, uid, uid, "/group", "").await?);
+    let (_, text, rows) = latest_inline_rows(&harness).ok_or("missing region picker")?;
+    assert_eq!(text, "Оберіть регіон.");
+    let region = find_callback_matching(&rows, "setup:region:kyiv|").ok_or("Kyiv button")?;
+    let mid = state.borrow().persistent.setup_sessions[&uid.to_string()]
+        .setup_wizard_message_id
+        .ok_or("wizard message")?;
+    handle_setup_callback(&state, &ports, &config, uid, uid, mid, "region", &region).await?;
+    let (_, text, rows) = latest_inline_rows(&harness).ok_or("missing group picker")?;
+    assert_eq!(text.lines().count(), 2);
+    assert!(text.contains("м. Київ") && text.contains("номер для пошуку"));
+    assert_eq!(rows.len(), 17); // 15 rows of 4 groups plus back and cancel
+    assert!(rows.iter().take(15).all(|row| row.len() == 4));
+    for (i, button) in rows.iter().take(15).flatten().enumerate() {
+        let n = i + 1;
+        assert!(matches!(
+            button,
+            InlineButton::Callback { text, data }
+                if text == &format!("{n}.1") && data.starts_with(&format!("setup:group:{n}|r"))
+        ));
+    }
+    let old = find_callback_matching(&rows, "setup:group:1|").ok_or("original first group")?;
+    let query = make_private_message(uid, uid, "8.1");
+    assert!(handle_setup_message(&state, &ports, &config, uid, uid, &query).await?);
+    let (_, _, filtered) = latest_inline_rows(&harness).ok_or("missing filtered picker")?;
+    assert_eq!(filtered.len(), 3);
+    assert_eq!(filtered[0].len(), 1);
+    assert!(matches!(&filtered[0][0], InlineButton::Callback { text, .. } if text == "8.1"));
+    let pick = find_callback_matching(&filtered, "setup:group:1|").ok_or("filtered group")?;
+    assert_ne!(pick, old);
+    handle_setup_callback(&state, &ports, &config, uid, uid, mid, "old", &old).await?;
+    assert_eq!(
+        state.borrow().persistent.setup_sessions[&uid.to_string()].step,
+        SetupStep::AwaitGroupOnly
+    );
+    handle_setup_callback(&state, &ports, &config, uid, uid, mid, "group", &pick).await?;
+    let (_, text, rows) = latest_inline_rows(&harness).ok_or("missing destination picker")?;
+    let snapshot = state.borrow();
+    let session = &snapshot.persistent.setup_sessions[&uid.to_string()];
+    assert_eq!(session.setup_manual_group_key, "GPV8.1");
+    assert_eq!(session.step, SetupStep::AwaitChannel);
+    assert!(text.contains("м. Київ · Група 8.1"));
+    assert!(text.contains(&format!("/link {}", session.channel_link_code)));
+    assert!(text.contains("перешліть") && text.contains("адміністратором"));
+    assert!(!text.contains("адрес") && !text.contains("GPV"));
+    assert!(matches!(
+        &rows[0][0],
+        InlineButton::Callback { text, data }
+            if text == "👤 Отримувати тут" && data.starts_with("setup:channel:private|r")
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn address_group_picker_keeps_previous_mapping_until_keyboard_is_delivered() -> TestResult {
+    let (state, harness, ports, config) = make_harness();
+    let uid = 7402;
+    harness.collector.snapshots.lock().insert(
+        "kyiv".into(),
+        DtekRegionSnapshot {
+            success: true,
+            schedule_json: make_sample_schedule_json(),
+            ..Default::default()
+        },
+    );
+    state.borrow_mut().persistent.setup_sessions.insert(
+        uid.to_string(),
+        SetupSessionState {
+            user_id: uid,
+            chat_id: uid,
+            region_id: Some("kyiv".into()),
+            step: SetupStep::AwaitAddressGroupSelection,
+            setup_view_revision: 7,
+            group_candidates: vec!["GPV1.1".into()],
+            ..Default::default()
+        },
+    );
+    let query = make_private_message(uid, uid, "3.2");
+    harness.telegram.fail_chats_not_found.lock().push(uid.to_string());
+    handle_setup_message(&state, &ports, &config, uid, uid, &query).await?;
+    {
+        let snapshot = state.borrow();
+        let session = &snapshot.persistent.setup_sessions[&uid.to_string()];
+        assert_eq!(session.setup_view_revision, 7);
+        assert_eq!(session.group_candidates, ["GPV1.1"]);
+    }
+    harness.telegram.fail_chats_not_found.lock().clear();
+    handle_setup_message(&state, &ports, &config, uid, uid, &query).await?;
+    let (_, _, rows) = latest_inline_rows(&harness).ok_or("missing address group picker")?;
+    assert!(matches!(
+        &rows[0][0],
+        InlineButton::Callback { text, data } if text == "3.2" && data == "setup:group_pick:1|r8"
+    ));
+    assert_eq!(
+        state.borrow().persistent.setup_sessions[&uid.to_string()].group_candidates,
+        ["GPV3.2"]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn known_group_starts_a_private_chat_wizard_without_house_or_webapp() -> TestResult {
+    let (state, _, ports, mut config) = make_harness();
+    let uid = 7309;
+    config.bot.setup_web_app_enabled = true;
+    let button = crate::parsing::MAIN_MENU_GROUP_BUTTON;
+    assert!(build_main_menu_buttons(&state.borrow(), &config, uid).contains(&button.to_string()));
+    let (command, args) =
+        crate::parsing::try_resolve_input_command(button).ok_or("group button")?;
+    assert_eq!(command, "/group");
+    assert!(handle_private_command(&state, &ports, &config, uid, uid, &command, &args).await?);
+    let s = state.borrow();
+    let session = s
+        .persistent
+        .setup_sessions
+        .get(&uid.to_string())
+        .ok_or("group session")?;
+    assert!(session.group_only_setup && session.use_chat_fallback_mode);
+    assert_eq!(session.step, SetupStep::AwaitRegion);
+    assert!(session.house.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn emergency_sound_is_independent_of_emergency_only_and_survives_older_settings() -> TestResult
+{
+    let (state, _, ports, config) = make_harness();
+    let uid = 7308;
+    let mut sub = make_subscription(
+        "S7308",
+        uid,
+        "-1007341",
+        "kyiv",
+        "",
+        "Вулиця",
+        "1",
+        "GPV1.1",
+    );
+    sub.notify_on_outage_info_changes = true;
+    sub.dtek_outage_emergency_only = true;
+    let callback = manage_state_callback(&sub, "emergency_sound", false, 0);
+    state
+        .borrow_mut()
+        .persistent
+        .subscriptions
+        .insert(sub.subscription_id.clone(), sub.clone());
+    dispatch_manage_cb(&state, &ports, &config, uid, uid, 55, "silent", &callback).await?;
+    let s = state.borrow();
+    let live = &s.persistent.subscriptions[&sub.subscription_id];
+    assert!(live.dtek_outage_emergency_only && live.notify_on_outage_info_changes);
+    assert!(live
+        .post_appearance_settings
+        .as_ref()
+        .is_some_and(|pa| !pa.emergency_sound_enabled));
+    let mut update = super::post_appearance::PostAppearanceWebAppUpdate::from_json_value(
+        &json!({"showDateLine":false}),
+    )
+    .ok_or("legacy settings")?;
+    update.inherit_omitted_image_template_fields(live.post_appearance_settings.as_ref());
+    assert!(!update.settings.emergency_sound_enabled);
+    Ok(())
+}
+
+#[tokio::test]
+async fn move_a_paused_chat_preserves_subscription_but_does_not_copy_messages_or_public_address(
+) -> TestResult {
+    let (state, harness, ports, config) = make_harness();
+    let uid = 7314;
+    let mut sub = make_subscription(
+        "S7314",
+        uid,
+        "-100224",
+        "kyiv",
+        "",
+        "Тестова",
+        "1",
+        "GPV1.1",
+    );
+    sub.enabled = false;
+    sub.manual_group_key = Some("GPV1.1".into());
+    sub.last_sync_error = Some(crate::state::TELEGRAM_CHAT_RIGHTS_PAUSE_ERROR.to_string());
+    sub.post_appearance_settings = Some(PostAppearanceSettings {
+        quiet_hours_enabled: true,
+        quiet_hours_ranges: vec![
+            QuietHoursRange { start: 22, end: 7 },
+            QuietHoursRange { start: 13, end: 15 },
+        ],
+        ..Default::default()
+    });
+    sub.day_messages.insert(
+        "old".into(),
+        DayMessageState {
+            message_id: 33,
+            ..Default::default()
+        },
+    );
+    state
+        .borrow_mut()
+        .persistent
+        .subscriptions
+        .insert(sub.subscription_id.clone(), sub.clone());
+    dispatch_manage_cb(
+        &state,
+        &ports,
+        &config,
+        uid,
+        uid,
+        55,
+        "moving",
+        "manage:move:S7314|0",
+    )
+    .await?;
+    let code = state
+        .borrow()
+        .persistent
+        .setup_sessions
+        .get(&uid.to_string())
+        .ok_or("moving session")?
+        .channel_link_code
+        .clone();
+    assert!(!code.is_empty());
+    let link = TelegramMessageDto {
+        message_id: 73,
+        chat: Some(TelegramChatDto {
+            id: -100225,
+            chat_type: Some("channel".into()),
+            ..Default::default()
+        }),
+        text: Some(format!("/link {code}")),
+        ..Default::default()
+    };
+    assert!(handle_channel_link_code(&state, &ports, &config, &link).await?);
+    let s = state.borrow();
+    assert_eq!(s.persistent.subscriptions.len(), 1);
+    let live = &s.persistent.subscriptions[&sub.subscription_id];
+    assert_eq!(live.channel_chat_id, "-100225");
+    assert!(live.enabled && live.day_messages.is_empty() && live.last_sync_error.is_none());
+    let pa = live.post_appearance_settings.as_ref().ok_or("appearance")?;
+    assert!(pa.quiet_hours_enabled);
+    assert_eq!(pa.quiet_ranges().collect::<Vec<_>>(), [(22, 7), (13, 15)]);
+    assert!(crate::publication::public_address_label(live).is_empty());
+    assert_eq!(harness.ops_store.sync_queue.lock().len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn group_setup_matches_region_across_chat_and_mini_app() -> TestResult {
+    for (stored_city, new_city) in [("", "Бровари"), ("Бровари", "")] {
+        let (state, harness, ports, config) = make_harness();
+        let uid = 7342;
+        let mut old = make_subscription(
+            "S7342",
+            uid,
+            "7342",
+            "kyiv_obl",
+            stored_city,
+            "",
+            "",
+            "GPV3.1",
+        );
+        old.manual_group_key = old.group_key.clone();
+        old.enabled = false;
+        old.notify_on_schedule_changes = false;
+        let mut other_thread = old.clone();
+        other_thread.message_thread_id = Some(17);
+        other_thread.subscription_id = "S010".into();
+        {
+            let mut s = state.borrow_mut();
+            for sub in [old, other_thread] {
+                s.persistent
+                    .subscriptions
+                    .insert(sub.subscription_id.clone(), sub);
+            }
+            s.upsert_setup_session(SetupSessionState {
+                user_id: uid,
+                chat_id: uid,
+                step: SetupStep::AwaitChannel,
+                region_id: Some("kyiv_obl".into()),
+                city: Some(new_city.into()),
+                street: Some(String::new()),
+                house: Some(String::new()),
+                setup_manual_group_key: "GPV3.1".into(),
+                group_only_setup: new_city.is_empty(),
+                ..Default::default()
+            });
+        }
+        let msg = TelegramMessageDto {
+            sender_chat: Some(TelegramChatDto {
+                id: uid,
+                chat_type: Some("private".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(
+            super::setup_wizard::finalize_subscription(
+                &state, &ports, &config, uid, &msg, false, true, None
+            )
+            .await?
+        );
+        let s = state.borrow();
+        assert_eq!(s.persistent.subscriptions.len(), 2);
+        let current = &s.persistent.subscriptions["S7342"];
+        assert!(!current.enabled && !current.notify_on_schedule_changes);
+        assert_eq!(
+            s.persistent.subscriptions["S010"].message_thread_id,
+            Some(17)
+        );
+        assert!(harness.ops_store.sync_queue.lock().is_empty());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn private_webapp_retry_keeps_private_destination() -> TestResult {
+    let (state, harness, ports, config) = make_harness();
+    let uid = 7400;
+    state.borrow_mut().upsert_setup_session(SetupSessionState {
+        user_id: uid,
+        chat_id: uid,
+        region_id: Some("kyiv".into()),
+        setup_manual_group_key: "GPV3.1".into(),
+        web_app_preferences: Some(dtek_core::models::SetupWebAppPreferences {
+            destination: "private".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    harness
+        .telegram
+        .chats
+        .lock()
+        .insert(uid.to_string(), TelegramChatInfo::default());
+    super::setup_wizard::move_to_await_channel_step(&state, &ports, &config, uid).await?;
+    let (_, prompt, rows) = latest_inline_rows(&harness).ok_or("missing retry")?;
+    assert_eq!(*harness.telegram.get_chat_calls.lock(), [uid.to_string()]);
+    assert!(!prompt.contains("/link") && prompt.contains("Повторіть"));
+    assert!(find_callback_matching(&rows, "setup:channel:private").is_some());
+    assert!(state.borrow().persistent.setup_sessions[&uid.to_string()]
+        .channel_link_code
+        .is_empty());
+    let forwarded = TelegramMessageDto {
+        forward_from_chat: Some(TelegramChatDto {
+            id: -1001234,
+            chat_type: Some("channel".into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    assert!(
+        !super::setup_wizard::finalize_subscription(
+            &state, &ports, &config, uid, &forwarded, false, false, None
+        )
+        .await?
+    );
+    assert!(state.borrow().persistent.subscriptions.is_empty());
+    harness.telegram.chats.lock().clear();
+    assert!(super::setup_wizard::try_complete_private_setup(&state, &ports, &config, uid).await?);
+    assert_eq!(
+        state
+            .borrow()
+            .persistent
+            .subscriptions
+            .values()
+            .next()
+            .ok_or("no sub")?
+            .channel_chat_id,
+        uid.to_string()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn mini_app_chat_destination_does_not_ask_for_a_second_choice() -> TestResult {
+    let (state, harness, ports, config) = make_harness();
+    let uid = 7427;
+    state.borrow_mut().upsert_setup_session(SetupSessionState {
+        user_id: uid,
+        chat_id: uid,
+        region_id: Some("kyiv".into()),
+        setup_manual_group_key: "GPV3.1".into(),
+        web_app_preferences: Some(dtek_core::models::SetupWebAppPreferences {
+            destination: "chat".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    super::setup_wizard::move_to_await_channel_step(&state, &ports, &config, uid).await?;
+    let (_, prompt, rows) = latest_inline_rows(&harness).ok_or("missing destination")?;
+    assert!(prompt.contains("/link") && !prompt.contains("Куди надсилати"));
+    assert!(find_callback_matching(&rows, "setup:channel:private").is_none());
+    assert!(find_callback_matching(&rows, "setup:back").is_some());
+    assert!(find_callback_matching(&rows, "setup:cancel").is_some());
     Ok(())
 }

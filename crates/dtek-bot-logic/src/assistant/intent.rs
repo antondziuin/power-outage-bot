@@ -95,6 +95,9 @@ pub async fn try_handle_assistant_free_text(
     user_id: i64,
     text: &str,
 ) -> BotResult<FreeTextRoutingOutcome> {
+    if user_id <= 0 || chat_id != user_id {
+        return Ok(FreeTextRoutingOutcome::NotHandled);
+    }
     let trimmed = text.trim();
     let ctx = crate::assistant::AssistantContext {
         state,
@@ -102,7 +105,23 @@ pub async fn try_handle_assistant_free_text(
         ports,
         config,
     };
-    if state.borrow().is_assistant_mode_enabled(user_id) && !trimmed.is_empty() {
+    let in_mode = state.borrow().is_assistant_mode_enabled(user_id);
+    let auto = config.bot.open_ai_assistant_auto_reply_on_free_text
+        && !trimmed.starts_with('/')
+        && resolve_assistant_availability_issue(&config.bot).is_none();
+    let detail = if (in_mode || auto) && !trimmed.is_empty() && !trimmed.starts_with('/') {
+        use super::selection::Detail;
+        match super::selection::route_detail(ctx, user_id, trimmed).await? {
+            Detail::Answered => return Ok(FreeTextRoutingOutcome::HandledByAssistant),
+            Detail::Forward => true,
+            Detail::Other => false,
+        }
+    } else {
+        false
+    };
+    if !trimmed.is_empty()
+        && (in_mode || (auto && (detail || super::mode::tracking_request(trimmed))))
+    {
         let handled = handle_assistant_command(
             ctx,
             crate::assistant::AssistantCommandInput::simple(chat_id, user_id, trimmed),
@@ -125,21 +144,31 @@ pub async fn try_handle_assistant_free_text(
     let assistant_auto_reply_enabled = config.bot.open_ai_assistant_auto_reply_on_free_text;
     let address_wizard_enabled = config.bot.open_ai_address_wizard_enabled;
 
-    if !intent_routing_enabled && !assistant_auto_reply_enabled && !address_wizard_enabled {
-        return Ok(FreeTextRoutingOutcome::NotHandled);
-    }
     if trimmed.is_empty() || trimmed.starts_with('/') {
         return Ok(FreeTextRoutingOutcome::NotHandled);
     }
+    // Schedule history is a local lookup even when all model features are disabled.
+    if dtek_ai::AssistantReplyEvidence::is_changes_request(trimmed)
+        || ((intent_routing_enabled || assistant_auto_reply_enabled)
+            && dtek_ai::AssistantReplyEvidence::is_unrelated_task(trimmed))
+    {
+        handle_assistant_command(
+            ctx,
+            crate::assistant::AssistantCommandInput::simple(chat_id, user_id, trimmed),
+        )
+        .await?;
+        return Ok(FreeTextRoutingOutcome::HandledByAssistant);
+    }
 
+    if !intent_routing_enabled && !assistant_auto_reply_enabled && !address_wizard_enabled {
+        return Ok(FreeTextRoutingOutcome::NotHandled);
+    }
     if address_wizard_enabled
         && config.is_admin(user_id)
         && looks_like_standalone_address_candidate(trimmed)
         && resolve_openai_availability_issue(&config.bot).is_none()
     {
         info!(
-            user_id,
-            chat_id,
             input_chars = trimmed.chars().count(),
             "Address wizard free-form setup candidate detected"
         );
@@ -207,6 +236,9 @@ pub async fn try_handle_intent_routing(
     user_id: i64,
     normalized_text: &str,
 ) -> BotResult<Option<IntentRoutingResult>> {
+    if user_id <= 0 || chat_id != user_id {
+        return Ok(None);
+    }
     if !config.bot.open_ai_intent_routing_enabled || !config.is_admin(user_id) {
         return Ok(None);
     }
@@ -244,8 +276,6 @@ pub async fn try_handle_intent_routing(
 
     let Some(mut parsed) = try_parse_intent_routing_result(&normalized_resp) else {
         debug!(
-            user_id,
-            chat_id,
             response_chars = normalized_resp.chars().count(),
             "Intent routing response could not be parsed"
         );
@@ -260,8 +290,6 @@ pub async fn try_handle_intent_routing(
     }
 
     info!(
-        user_id,
-        chat_id,
         command = %parsed.command,
         args_chars = parsed.args.chars().count(),
         "Intent routing matched command"
@@ -316,11 +344,7 @@ pub async fn try_handle_address_wizard(
     };
 
     let Some(parsed) = try_parse_address_wizard_result(&normalized_resp) else {
-        debug!(
-            user_id = session.user_id,
-            chat_id = session.chat_id,
-            "Address wizard response could not be parsed"
-        );
+        debug!("Address wizard response could not be parsed");
         return Ok(None);
     };
 
@@ -362,7 +386,7 @@ pub async fn try_handle_address_wizard(
 
 #[must_use]
 pub fn build_intent_routing_system_prompt() -> &'static str {
-    "Ти маршрутизатор інтенцій Telegram-бота. Потрібно перетворити людську фразу на одну команду бота. Дозволені команди: /setup, /manage, /status, /sync, /help, /cancel, /edit, /setgroup, /menu_advanced_on, /menu_advanced_off, /admin, /ask, /none. Поверни ЛИШЕ JSON-об'єкт: {\"command\":\"...\",\"args\":\"...\",\"reason\":\"...\"}. Якщо не впевнений або це випадковий текст - command=/none. Для аналітичних питань про адреси/графік обирай /ask. Не вигадуй id чи групу: якщо їх немає у фразі, передай порожній args."
+    "Перетвори фразу на одну команду бота про відключення. Для перегляду графіка обирай /schedule, для додавання графіка /add, для нової адреси /setup, для відомої групи відключень /group, для збережених адрес /manage, для меню «Ще» /settings. Інші дозволені команди — /status, /sync, /help, /cancel, /edit, /setgroup, /admin, /ask, /none. Для аналітичних питань про графік чи адреси обирай /ask. Якщо не впевнений або текст сторонній, обирай /none. Поверни тільки JSON {\"command\":\"...\",\"args\":\"...\",\"reason\":\"...\"}. Якщо користувач не вказав id чи групу, передай порожній args."
 }
 
 #[must_use]

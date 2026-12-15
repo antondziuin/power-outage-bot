@@ -861,6 +861,7 @@ async fn auth_middleware_enforces_hmac_scopes_and_live_sqlite_binary_ownership()
     assert_eq!(resp.status(), StatusCode::OK);
     let settings_json = read_json(resp).await.unwrap();
     assert_eq!(settings_json["subscriptionId"], "SubAlpha");
+    assert_eq!(settings_json["isGroupOnlySubscription"], false);
 
     // Case-alias subscriptionId (COLLATE BINARY) -> 404
     let resp = app

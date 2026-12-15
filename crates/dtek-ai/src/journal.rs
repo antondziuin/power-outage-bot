@@ -1,10 +1,7 @@
 //! Private rolling JSONL conversation and funnel telemetry journal.
 //!
-//! Ported from `DTEK.TelegramChannelOutageBotWorker/Services/AssistantConversationJournal.cs`.
-//! Stores conversation messages (`Role`=`user`/`assistant` paired by `ExchangeId`) and
-//! privacy-preserving funnel events (`actions_shown`, `action_clicked`, `setup_saved`,
-//! `reply_delivered`, `first_delivery` joined by `FunnelId`) in a dedicated rolling JSONL
-//! file separate from the host's general, HTTP audit, and console logs.
+//! Metadata and optional raw transcripts use independent paths and retention.
+//! Telegram IDs remain in memory only. Only random exchange and action IDs are serialized.
 //!
 //! File I/O runs exclusively on a dedicated background writer thread (spawned lazily on
 //! first write) so Tokio async worker threads are never blocked.
@@ -17,7 +14,6 @@ use std::thread::{self, JoinHandle};
 
 use chrono::{DateTime, Local, Utc};
 use parking_lot::Mutex;
-use serde::Serialize;
 use uuid::Uuid;
 
 /// Funnel telemetry stage logged to the private assistant journal.
@@ -112,6 +108,8 @@ impl JournalRollingInterval {
 #[derive(Debug, Clone)]
 pub struct AssistantConversationJournalConfig {
     pub enabled: bool,
+    pub full_text_enabled: bool,
+    pub full_text_retained_limit: usize,
     pub path: Option<PathBuf>,
     pub data_directory: Option<PathBuf>,
     pub rolling_interval: JournalRollingInterval,
@@ -122,6 +120,8 @@ impl Default for AssistantConversationJournalConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            full_text_enabled: false,
+            full_text_retained_limit: 3,
             path: None,
             data_directory: None,
             rolling_interval: JournalRollingInterval::Day,
@@ -222,10 +222,8 @@ impl<'a> AssistantFunnelEvent<'a> {
 /// Private rolling JSONL journal storing assistant conversation exchanges and funnel events.
 pub struct AssistantConversationJournal {
     enabled: bool,
-    base_path: PathBuf,
-    rolling_interval: JournalRollingInterval,
-    retained_limit: usize,
-    writer: Mutex<Option<WriterHandle>>,
+    metadata: JournalSink,
+    transcript: Option<JournalSink>,
     /// Latest `ExchangeId` per user, used to join funnel events to the conversation exchange
     /// they belong to (bot-logic emits funnel events without knowing the exchange id).
     last_exchange: Mutex<std::collections::HashMap<i64, Uuid>>,
@@ -234,13 +232,27 @@ pub struct AssistantConversationJournal {
 impl AssistantConversationJournal {
     pub fn new(config: AssistantConversationJournalConfig) -> Self {
         let base_path = config.resolved_path();
-        let retained_limit = config.retained_file_count_limit.max(1);
+        // Never mix new output with old transcripts or prune legacy archives.
+        let sink = |folder: &str, rolling_interval, count: usize| JournalSink {
+            base_path: sink_path(&base_path, folder),
+            rolling_interval,
+            retained_limit: count.max(1),
+            writer: Mutex::new(None),
+        };
         Self {
             enabled: config.enabled,
-            base_path,
-            rolling_interval: config.rolling_interval,
-            retained_limit,
-            writer: Mutex::new(None),
+            metadata: sink(
+                "assistant-metadata",
+                config.rolling_interval,
+                config.retained_file_count_limit,
+            ),
+            transcript: (config.enabled && config.full_text_enabled).then(|| {
+                sink(
+                    "assistant-text",
+                    JournalRollingInterval::Day,
+                    config.full_text_retained_limit,
+                )
+            }),
             last_exchange: Mutex::new(std::collections::HashMap::new()),
         }
     }
@@ -254,12 +266,12 @@ impl AssistantConversationJournal {
         &self,
         exchange_id: Uuid,
         user_id: i64,
-        chat_id: i64,
-        is_admin: bool,
+        _chat_id: i64,
+        _is_admin: bool,
         role: &str,
         text: &str,
     ) {
-        if !self.enabled {
+        if !self.enabled || !matches!(role, "user" | "assistant") {
             return;
         }
         {
@@ -269,48 +281,47 @@ impl AssistantConversationJournal {
             }
             last.insert(user_id, exchange_id);
         }
-        #[derive(Serialize)]
-        struct MessageProps<'a> {
-            #[serde(rename = "ExchangeId")]
-            exchange_id: Uuid,
-            #[serde(rename = "UserId")]
-            user_id: i64,
-            #[serde(rename = "ChatId")]
-            chat_id: i64,
-            #[serde(rename = "IsAdmin")]
-            is_admin: bool,
-            #[serde(rename = "Role")]
-            role: &'a str,
-            #[serde(rename = "Text")]
-            text: &'a str,
+        let timestamp = format_timestamp_o(Utc::now());
+        self.metadata.enqueue_line(
+            serde_json::json!({
+                "Timestamp": timestamp, "Level": "Information",
+                "Properties": { "ExchangeId": exchange_id, "Role": role }
+            })
+            .to_string(),
+        );
+        if let Some(sink) = &self.transcript {
+            sink.enqueue_line(
+                serde_json::json!({
+                    "Timestamp": timestamp, "Level": "Information",
+                    "Properties": { "ExchangeId": exchange_id, "Role": role, "Text": text }
+                })
+                .to_string(),
+            );
         }
-        #[derive(Serialize)]
-        struct Envelope<'a> {
-            #[serde(rename = "Timestamp")]
-            timestamp: String,
-            #[serde(rename = "Level")]
-            level: &'static str,
-            #[serde(rename = "MessageTemplate")]
-            message_template: &'static str,
-            #[serde(rename = "Properties")]
-            properties: MessageProps<'a>,
+    }
+
+    pub fn log_result(
+        &self,
+        exchange_id: Uuid,
+        kind: &'static str,
+        outcome: &'static str,
+        elapsed: std::time::Duration,
+    ) {
+        if !self.enabled {
+            return;
         }
-        let record = Envelope {
-            timestamp: format_timestamp_o(Utc::now()),
-            level: "Information",
-            message_template: "Assistant conversation message. ExchangeId={ExchangeId}, UserId={UserId}, ChatId={ChatId}, IsAdmin={IsAdmin}, Role={Role}, Text={Text}",
-            properties: MessageProps {
-                exchange_id,
-                user_id,
-                chat_id,
-                is_admin,
-                role,
-                text,
-            },
-        };
-        if let Ok(line) = serde_json::to_string(&record) {
-            self.enqueue_line(line);
-        }
+        self.metadata.enqueue_line(
+            serde_json::json!({
+                "Timestamp": format_timestamp_o(Utc::now()), "Level": "Information",
+                "Properties": { "ExchangeId": exchange_id, "RequestKind": kind, "Outcome": outcome,
+                    "ElapsedMs": elapsed.as_millis() }
+            })
+            .to_string(),
+        );
+    }
+
+    pub fn clear_exchange(&self, user_id: i64) {
+        self.last_exchange.lock().remove(&user_id);
     }
 
     /// Logs a funnel telemetry event containing ONLY identifiers and outcomes
@@ -322,59 +333,51 @@ impl AssistantConversationJournal {
         let exchange_id = event
             .exchange_id
             .or_else(|| self.last_exchange.lock().get(&event.user_id).copied());
-        #[derive(Serialize)]
-        struct EventProps<'a> {
-            #[serde(rename = "EventName")]
-            event_name: &'static str,
-            #[serde(rename = "FunnelId")]
-            funnel_id: Option<Uuid>,
-            #[serde(rename = "ExchangeId")]
-            exchange_id: Option<Uuid>,
-            #[serde(rename = "UserId")]
-            user_id: i64,
-            #[serde(rename = "ChatId")]
-            chat_id: i64,
-            #[serde(rename = "ActionKind")]
-            action_kind: Option<&'static str>,
-            #[serde(rename = "SubscriptionId")]
-            subscription_id: Option<&'a str>,
-            #[serde(rename = "MessageId")]
-            message_id: Option<i32>,
-            #[serde(rename = "Success")]
-            success: Option<bool>,
-        }
-        #[derive(Serialize)]
-        struct Envelope<'a> {
-            #[serde(rename = "Timestamp")]
-            timestamp: String,
-            #[serde(rename = "Level")]
-            level: &'static str,
-            #[serde(rename = "MessageTemplate")]
-            message_template: &'static str,
-            #[serde(rename = "Properties")]
-            properties: EventProps<'a>,
-        }
-        let record = Envelope {
-            timestamp: format_timestamp_o(Utc::now()),
-            level: "Information",
-            message_template: "Assistant funnel event. EventName={EventName}, FunnelId={FunnelId}, ExchangeId={ExchangeId}, UserId={UserId}, ChatId={ChatId}, ActionKind={ActionKind}, SubscriptionId={SubscriptionId}, MessageId={MessageId}, Success={Success}",
-            properties: EventProps {
-                event_name: event.stage.as_event_name(),
-                funnel_id: event.funnel_id,
-                exchange_id,
-                user_id: event.user_id,
-                chat_id: event.chat_id,
-                action_kind: event.action_kind.map(AssistantActionKind::as_str),
-                subscription_id: event.subscription_id,
-                message_id: event.message_id,
-                success: event.success,
-            },
-        };
-        if let Ok(line) = serde_json::to_string(&record) {
-            self.enqueue_line(line);
+        self.metadata.enqueue_line(
+            serde_json::json!({
+                "Timestamp": format_timestamp_o(Utc::now()), "Level": "Information",
+                "MessageTemplate": "Assistant funnel event.",
+                "Properties": {
+                    "EventName": event.stage.as_event_name(),
+                    "FunnelId": event.funnel_id, "ExchangeId": exchange_id,
+                    "ActionKind": event.action_kind.map(AssistantActionKind::as_str),
+                    "Success": event.success
+                }
+            })
+            .to_string(),
+        );
+    }
+
+    pub fn flush(&self) {
+        self.metadata.flush();
+        if let Some(sink) = &self.transcript {
+            sink.flush();
         }
     }
 
+    pub async fn flush_async(&self) {
+        self.metadata.flush_async().await;
+        if let Some(sink) = &self.transcript {
+            sink.flush_async().await;
+        }
+    }
+}
+
+fn sink_path(base: &Path, folder: &str) -> PathBuf {
+    let name = base
+        .file_name()
+        .unwrap_or_else(|| std::ffi::OsStr::new("assistant-.jsonl"));
+    base.with_file_name(folder).join(name)
+}
+
+struct JournalSink {
+    base_path: PathBuf,
+    rolling_interval: JournalRollingInterval,
+    retained_limit: usize,
+    writer: Mutex<Option<WriterHandle>>,
+}
+
+impl JournalSink {
     /// Flushes all previously enqueued journal lines synchronously on the writer thread.
     pub fn flush(&self) {
         let tx = {
@@ -431,7 +434,7 @@ impl AssistantConversationJournal {
     }
 }
 
-impl Drop for AssistantConversationJournal {
+impl Drop for JournalSink {
     fn drop(&mut self) {
         let handle = self.writer.lock().take();
         if let Some(mut handle) = handle {
@@ -594,7 +597,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn log_message_preserves_full_text_and_identity_in_one_jsonl_line_per_message() {
+    fn explicit_opt_in_separates_full_text_without_telegram_ids() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("custom").join("conversation.jsonl");
         let exchange_id = Uuid::new_v4();
@@ -606,16 +609,26 @@ mod tests {
         {
             let journal = AssistantConversationJournal::new(AssistantConversationJournalConfig {
                 enabled: true,
+                full_text_enabled: true,
                 path: Some(path.clone()),
                 data_directory: None,
                 rolling_interval: JournalRollingInterval::Infinite,
-                retained_file_count_limit: 14,
+                ..Default::default()
             });
             journal.log_message(exchange_id, user_id, chat_id, true, "user", prompt);
             journal.log_message(exchange_id, user_id, chat_id, true, "assistant", &answer);
         }
 
-        let content = fs::read_to_string(&path).unwrap();
+        let metadata = fs::read_to_string(sink_path(&path, "assistant-metadata")).unwrap();
+        assert!(!metadata.contains("Запитання") && !metadata.contains("світло"));
+        assert!(!metadata.contains("UserId") && !metadata.contains("ChatId"));
+        let transcript = sink_path(&path, "assistant-text");
+        let content = fs::read_to_string(compute_target_path(
+            &transcript,
+            JournalRollingInterval::Day,
+            Local::now(),
+        ))
+        .unwrap();
         let lines: Vec<&str> = content.lines().collect();
         assert_eq!(2, lines.len());
 
@@ -630,12 +643,63 @@ mod tests {
                 exchange_id.to_string(),
                 props["ExchangeId"].as_str().unwrap()
             );
-            assert_eq!(user_id, props["UserId"].as_i64().unwrap());
-            assert_eq!(chat_id, props["ChatId"].as_i64().unwrap());
-            assert!(props["IsAdmin"].as_bool().unwrap());
+            assert!(props.get("UserId").is_none() && props.get("ChatId").is_none());
             assert_eq!(role, props["Role"].as_str().unwrap());
             assert_eq!(expected_text, props["Text"].as_str().unwrap());
         }
+    }
+
+    #[test]
+    fn text_retention_does_not_prune_metadata_or_legacy_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("conversation-.jsonl");
+        let legacy = dir.path().join("conversation-20010101.jsonl");
+        let old_metadata = dir
+            .path()
+            .join("assistant-metadata/conversation-20010101.jsonl");
+        let old_text = dir
+            .path()
+            .join("assistant-text/conversation-20010101.jsonl");
+        for path in [&legacy, &old_metadata, &old_text] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "old").unwrap();
+        }
+        let journal = AssistantConversationJournal::new(AssistantConversationJournalConfig {
+            path: Some(base.clone()),
+            retained_file_count_limit: 2,
+            full_text_enabled: true,
+            full_text_retained_limit: 1,
+            ..Default::default()
+        });
+        let exchange = Uuid::new_v4();
+        journal.log_message(exchange, 112233, 445566, false, "user", "private-message");
+        journal.log_result(
+            exchange,
+            "schedule",
+            "ok",
+            std::time::Duration::from_millis(7),
+        );
+        journal.clear_exchange(112233);
+        journal.log_event(AssistantFunnelEvent::new(
+            AssistantFunnelStage::ReplyDelivered,
+            112233,
+            445566,
+        ));
+        journal.flush();
+        assert!(legacy.exists() && old_metadata.exists() && !old_text.exists());
+        let path = compute_target_path(
+            &sink_path(&base, "assistant-metadata"),
+            JournalRollingInterval::Day,
+            Local::now(),
+        );
+        let contents = fs::read_to_string(path).unwrap();
+        assert!(!contents.contains("private-message"));
+        let rows: Vec<Value> = contents
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(rows[1]["Properties"]["ElapsedMs"], 7);
+        assert!(rows[2]["Properties"]["ExchangeId"].is_null());
     }
 
     #[test]
@@ -649,7 +713,7 @@ mod tests {
                 path: Some(path),
                 data_directory: None,
                 rolling_interval: JournalRollingInterval::Day,
-                retained_file_count_limit: 14,
+                ..Default::default()
             });
             journal.log_message(Uuid::new_v4(), 1, 2, false, "user", "Private prompt");
         }
@@ -665,11 +729,11 @@ mod tests {
                 path: None,
                 data_directory: Some(dir.path().to_path_buf()),
                 rolling_interval: JournalRollingInterval::Day,
-                retained_file_count_limit: 14,
+                ..Default::default()
             });
             journal.log_message(Uuid::new_v4(), 1, 2, false, "user", "Запитання");
         }
-        let logs_dir = dir.path().join("logs");
+        let logs_dir = dir.path().join("logs").join("assistant-metadata");
         let files: Vec<PathBuf> = fs::read_dir(&logs_dir)
             .unwrap()
             .filter_map(Result::ok)
@@ -697,7 +761,7 @@ mod tests {
                 path: Some(path.clone()),
                 data_directory: None,
                 rolling_interval: JournalRollingInterval::Infinite,
-                retained_file_count_limit: 14,
+                ..Default::default()
             });
             for stage in [
                 AssistantFunnelStage::ReplyDelivered,
@@ -718,7 +782,7 @@ mod tests {
             }
         }
 
-        let lines: Vec<String> = fs::read_to_string(&path)
+        let lines: Vec<String> = fs::read_to_string(sink_path(&path, "assistant-metadata"))
             .unwrap()
             .lines()
             .map(str::to_owned)
@@ -728,7 +792,9 @@ mod tests {
             .map(|l| {
                 let doc: Value = serde_json::from_str(l).unwrap();
                 let props = doc["Properties"].as_object().unwrap();
-                assert!(!props.contains_key("Text"));
+                for key in ["Text", "UserId", "ChatId", "SubscriptionId", "MessageId"] {
+                    assert!(!props.contains_key(key));
+                }
                 assert!(!props.contains_key("Role"));
                 assert_eq!(funnel_id.to_string(), props["FunnelId"].as_str().unwrap());
                 assert_eq!("Address", props["ActionKind"].as_str().unwrap());
@@ -759,7 +825,7 @@ mod tests {
                 path: Some(path.clone()),
                 data_directory: None,
                 rolling_interval: JournalRollingInterval::Infinite,
-                retained_file_count_limit: 14,
+                ..Default::default()
             });
             journal.log_message(exchange_id, 7, 7, false, "assistant", "ok");
             journal.log_event(AssistantFunnelEvent::new(
@@ -773,7 +839,7 @@ mod tests {
                 8,
             ));
         }
-        let content = fs::read_to_string(&path).unwrap();
+        let content = fs::read_to_string(sink_path(&path, "assistant-metadata")).unwrap();
         let lines: Vec<Value> = content
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
@@ -797,7 +863,7 @@ mod tests {
                     path: Some(path.clone()),
                     data_directory: None,
                     rolling_interval: JournalRollingInterval::Infinite,
-                    retained_file_count_limit: 14,
+                    ..Default::default()
                 },
             ));
             let mut handles = Vec::new();
@@ -820,25 +886,19 @@ mod tests {
                 h.join().unwrap();
             }
         }
-        let content = fs::read_to_string(&path).unwrap();
+        let content = fs::read_to_string(sink_path(&path, "assistant-metadata")).unwrap();
         let lines: Vec<&str> = content.lines().collect();
         assert_eq!(100, lines.len());
         let mut seen = HashSet::new();
         for line in lines {
             let doc: Value = serde_json::from_str(line).unwrap();
             let props = &doc["Properties"];
-            let uid = props["UserId"].as_i64().unwrap();
-            assert!(seen.insert(uid));
-            let expected_eid = exchanges[uid as usize].1;
-            assert_eq!(
-                expected_eid.to_string(),
-                props["ExchangeId"].as_str().unwrap()
-            );
-            assert_eq!(uid + 1000, props["ChatId"].as_i64().unwrap());
-            assert_eq!(
-                format!("Питання {uid}\nНаступний рядок"),
-                props["Text"].as_str().unwrap()
-            );
+            let exchange = Uuid::parse_str(props["ExchangeId"].as_str().unwrap()).unwrap();
+            assert!(seen.insert(exchange));
+            assert!(exchanges.iter().any(|(_, id)| *id == exchange));
+            assert!(props.get("UserId").is_none() && props.get("ChatId").is_none());
+            assert!(props.get("Text").is_none());
         }
+        assert!(!dir.path().join("assistant-text").exists());
     }
 }

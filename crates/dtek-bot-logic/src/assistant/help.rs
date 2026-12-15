@@ -22,11 +22,44 @@ use crate::error::BotResult;
 use crate::fingerprints::data_api_settlement;
 use crate::outage_text::build_manual_group_label;
 use crate::parsing::{
-    compact_manage_selector, sanitize_for_telegram_html, MAIN_MENU_MANAGE_BUTTON,
-    MAIN_MENU_SETTINGS_BUTTON,
+    build_manage_target_payload, sanitize_for_telegram_html, ASSISTANT_EXIT_BUTTON,
+    MAIN_MENU_ADD_BUTTON, MAIN_MENU_GROUP_BUTTON, MAIN_MENU_NEW_BUTTON, MAIN_MENU_SAVED_BUTTON,
+    MAIN_MENU_SCHEDULES_BUTTON, MAIN_MENU_SCHEDULE_BUTTON, MANAGE_CONFIGURE_BUTTON,
 };
 use crate::ports::{BotPorts, BotRuntimeConfig, FunnelStage, InlineButton, SendLane};
 use crate::state::BotRuntimeState;
+
+pub(super) fn schedule_count(state: &BotRuntimeState, user_id: i64) -> usize {
+    state
+        .persistent
+        .subscriptions
+        .values()
+        .filter(|sub| sub.owner_user_id == user_id)
+        .take(2)
+        .count()
+}
+
+/// Local help and the assistant fallback mirror the first actions on /start.
+pub(super) fn schedule_actions(count: usize) -> Vec<Vec<InlineButton>> {
+    if count == 0 {
+        return vec![
+            vec![InlineButton::callback(MAIN_MENU_ADD_BUTTON, "manage:add:0")],
+            vec![InlineButton::callback(
+                MAIN_MENU_GROUP_BUTTON,
+                "manage:known_group:0",
+            )],
+        ];
+    }
+    let label = if count == 1 {
+        MAIN_MENU_SCHEDULE_BUTTON
+    } else {
+        MAIN_MENU_SCHEDULES_BUTTON
+    };
+    vec![
+        vec![InlineButton::callback(label, "manage:schedules:0")],
+        vec![InlineButton::callback(MAIN_MENU_NEW_BUTTON, "manage:new:0")],
+    ]
+}
 
 /// Local deterministic help categories handled without invoking OpenAI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -35,6 +68,8 @@ pub enum LocalAssistantHelpKind {
     AddAddress,
     Channel,
     Notifications,
+    QuietHours,
+    Reminders,
     NextStep,
     BotUsage,
     Clarify,
@@ -138,6 +173,12 @@ pub fn classify_local_assistant_help(question: &str) -> Option<LocalAssistantHel
         return Some(LocalAssistantHelpKind::Clarify);
     }
 
+    static REMINDER_HELP: OnceLock<Option<Regex>> = OnceLock::new();
+    if char_len <= 120 && REMINDER_HELP.get_or_init(|| Regex::new(
+        r"(?i)^(?:як\s+|чи\s+можна\s+|можна\s+)?(?:налаштувати\s+|увімкнути\s+)?(?:нагадати|нагадай|нагадування|попередь|напомни|напомнить)(?:\s+про\s+(?:вимкнення|відключення))?(?:\s+за\s+\d+\s*(?:хв(?:илин(?:и|у)?)?|мин(?:ут)?))?[?.!]*$"
+    ).ok()).as_ref().is_some_and(|re| re.is_match(trimmed)) {
+        return Some(LocalAssistantHelpKind::Reminders);
+    }
     if char_len > 180 || trimmed.chars().any(|c| c.is_numeric()) {
         return None;
     }
@@ -216,6 +257,20 @@ pub fn classify_local_assistant_help(question: &str) -> Option<LocalAssistantHel
     if re_channel_action().is_some_and(|re| re.is_match(&action)) {
         return Some(LocalAssistantHelpKind::Channel);
     }
+    if matches!(
+        action.as_str(),
+        "налаштувати тихі години"
+            | "увімкнути тихі години"
+            | "ввімкнути тихі години"
+            | "вимкнути тихі години"
+            | "змінити тихі години"
+            | "додати тихі години"
+            | "настроить тихие часы"
+            | "включить тихие часы"
+            | "выключить тихие часы"
+    ) {
+        return Some(LocalAssistantHelpKind::QuietHours);
+    }
     if re_notifications_action().is_some_and(|re| re.is_match(&action)) {
         return Some(LocalAssistantHelpKind::Notifications);
     }
@@ -268,64 +323,69 @@ pub async fn try_handle_local_assistant_help(
         return Ok(true);
     }
 
-    if kind == LocalAssistantHelpKind::NextStep {
-        return Ok(false);
-    }
-
-    let data_api_enabled = config.data_api_configured();
-    let addresses_cb = if data_api_enabled {
-        "shared:list:0"
-    } else {
-        "manage:list:0"
-    };
-
+    let count = schedule_count(&state.borrow(), user_id);
+    let has_schedules = count > 0;
+    let mut rows = schedule_actions(count);
     let text = match kind {
-        LocalAssistantHelpKind::DeleteAddress if data_api_enabled => {
-            "Відкрийте «Мої адреси», оберіть потрібну адресу → «🗑 Видалити» та підтвердьте видалення адреси. Надсилання за цією адресою у пов’язані чати припиниться; уже надіслані повідомлення залишаться."
+        LocalAssistantHelpKind::DeleteAddress if config.data_api_configured() => {
+            rows = vec![vec![InlineButton::callback(MAIN_MENU_SAVED_BUTTON, "shared:list:0")]];
+            "Виберіть адресу й підтвердьте видалення. Графіки за цією адресою перестануть надходити в усі пов’язані чати."
         }
-        LocalAssistantHelpKind::DeleteAddress => {
-            "Відкрийте «Мої адреси», оберіть потрібне підключення → «Налаштування в чаті» або «Інші дії та налаштування» → «🗑 Прибрати надсилання» та підтвердьте дію. Інші підключення залишаться."
+        LocalAssistantHelpKind::DeleteAddress if has_schedules => {
+            rows.truncate(1);
+            "Відкрийте графік → «⚙️ Налаштувати» → «⚙️ Інші дії в боті» або «🔔 Сповіщення й вигляд» → «🗑 Припинити надсилання». Інші чати отримуватимуть графік і далі."
         }
+        LocalAssistantHelpKind::DeleteAddress => "У вас ще немає графіків для видалення.",
         LocalAssistantHelpKind::AddAddress => {
-            "Відкрийте «Налаштування» → «Нове підключення». Майстер допоможе обрати адресу, куди надсилати графіки та які сповіщення отримувати."
+            if has_schedules {
+                rows.remove(0);
+            } else {
+                rows.truncate(1);
+            }
+            "Вкажіть населений пункт, вулицю й будинок. Бот визначить вашу групу відключень."
         }
         LocalAssistantHelpKind::Channel => {
-            "Додайте бота до потрібного каналу або групи й надайте необхідні права. Потім відкрийте «Налаштування» → «Нове підключення», оберіть адресу та канал або групу. Майстер покаже код для підтвердження підключення в цьому чаті."
+            rows = vec![vec![InlineButton::callback(MAIN_MENU_NEW_BUTTON, "manage:new:0")]];
+            "Підключити чат може його адміністратор. У каналі дайте боту права адміністратора з дозволом на публікацію, у групі — право писати. Додайте графік і виберіть чат."
         }
-        LocalAssistantHelpKind::Notifications => {
-            "Щоб підключити сповіщення в цьому чаті, напишіть місто або область, вулицю й номер будинку або регіон і номер групи. Я перевірю вибір і покажу кнопку «🔔 Повідомляти тут». Якщо підключень кілька, оберіть потрібне в «Моїх адресах» нижче — там можна змінити його сповіщення."
+        LocalAssistantHelpKind::Reminders => {
+            if has_schedules {
+                rows.truncate(1);
+            }
+            "Для окремої адреси чи групи ДТЕК можна вибрати нагадування за 15 або 30 хвилин до планового вимкнення. Відкрийте графік → «⚙️ Налаштувати» → «🔔 Сповіщення й вигляд», виберіть час і збережіть."
+        }
+        LocalAssistantHelpKind::QuietHours if has_schedules => {
+            rows.truncate(1);
+            if config.bot.setup_web_app_enabled && !config.bot.setup_web_app_url.trim().is_empty() {
+                "Відкрийте графік → «⚙️ Налаштувати» → «🔔 Сповіщення й вигляд» → «Тихі години». Змініть діапазони або вимкніть перемикач і збережіть. У тихі години весь чат отримує сповіщення без звуку, навіть під час аварій."
+            } else {
+                "Тихі години можна змінити у вебформі налаштувань графіка. Зараз вона недоступна."
+            }
+        }
+        LocalAssistantHelpKind::QuietHours => {
+            "Спочатку додайте графік. Тихі години налаштовуються для всього чату."
+        }
+        LocalAssistantHelpKind::Notifications if has_schedules => {
+            rows.truncate(1);
+            "Виберіть графік і натисніть «⚙️ Налаштувати», щоб змінити сповіщення."
         }
         LocalAssistantHelpKind::Clarify => {
-            "Напишіть питання словами або вкажіть адресу. Наприклад: «Коли найближче відключення?» чи «Як видалити адресу?». Свої збережені адреси можна відкрити кнопкою нижче."
+            "Напишіть адресу або запитайте «Коли найближче відключення?»"
         }
         LocalAssistantHelpKind::PowerObservation => {
-            "Зрозумів, за вашим повідомленням світло вже з’явилося. Дані постачальника можуть оновлюватися із затримкою."
+            "Дякую за повідомлення. Дані оператора можуть оновлюватися із затримкою."
         }
-        LocalAssistantHelpKind::BotUsage | LocalAssistantHelpKind::NextStep => {
-            "Бот показує графіки відключень і надсилає сповіщення в особистий чат, канали та групи. Адреси відкриваються через «Мої адреси», нове підключення — через «Налаштування». Помічнику можна написати адресу або питання про світло звичайним повідомленням."
+        LocalAssistantHelpKind::BotUsage | LocalAssistantHelpKind::NextStep if has_schedules => {
+            "Відкрийте графік, щоб перевірити години відключень. Сповіщення й оформлення можна змінити кнопкою «⚙️ Налаштувати»."
+        }
+        LocalAssistantHelpKind::BotUsage
+        | LocalAssistantHelpKind::NextStep
+        | LocalAssistantHelpKind::Notifications => {
+            "Додайте адресу або виберіть групу відключень. Далі вкажіть, куди надсилати графік і сповіщення."
         }
     };
-
-    let mut rows = Vec::new();
-    if matches!(
-        kind,
-        LocalAssistantHelpKind::AddAddress | LocalAssistantHelpKind::Channel
-    ) {
-        rows.push(vec![InlineButton::callback(
-            "✨ Нове підключення",
-            "manage:add:0",
-        )]);
-    }
     rows.push(vec![InlineButton::callback(
-        MAIN_MENU_MANAGE_BUTTON,
-        addresses_cb,
-    )]);
-    rows.push(vec![InlineButton::callback(
-        MAIN_MENU_SETTINGS_BUTTON,
-        "manage:settings:0",
-    )]);
-    rows.push(vec![InlineButton::callback(
-        "🏠 Головне меню",
+        ASSISTANT_EXIT_BUTTON,
         "manage:menu:0",
     )]);
 
@@ -371,6 +431,9 @@ pub async fn try_handle_assistant_subscription_help(
     user_id: i64,
     kind: LocalAssistantHelpKind,
 ) -> BotResult<bool> {
+    if user_id <= 0 || chat_id != user_id {
+        return Ok(false);
+    }
     let now = Utc::now();
     let (address, group) = {
         let rt = assistant.borrow();
@@ -455,57 +518,30 @@ pub async fn try_handle_assistant_subscription_help(
 
         let status = if let Some(ref live) = paused_live {
             if !live.enabled {
-                "Адресу призупинено. Увімкніть її в «Моїх адресах», щоб отримувати оновлення."
+                "Адреса на паузі. Відкрийте її, щоб відновити сповіщення."
             } else {
-                "Збір даних адреси призупинено адміністратором. Оновлення надійдуть після відновлення збору."
+                "Адміністратор призупинив збір даних за адресою."
             }
         } else if !connection.enabled {
-            "Надсилання на паузі. Відкрийте налаштування цього підключення, щоб відновити його."
+            "Надсилання на паузі. Відновіть його в налаштуваннях графіка."
         } else if connection.notify_on_schedule_changes {
-            "Сповіщення про зміни графіка увімкнено. Коли надійде новий графік, бот повідомить автоматично."
+            "Окремі сповіщення про зміни графіка увімкнено."
         } else {
-            "Надсилання графіків увімкнено, але сповіщення про зміни графіка вимкнено. Їх можна увімкнути в налаштуваннях цього підключення."
+            "Окремі сповіщення про зміни вимкнено. Оновлені графіки надходитимуть і далі."
         };
-
-        let where_text = if here {
-            "Це підключення вже збережено для цього чату. "
+        let destination = if here {
+            "для цього чату"
         } else {
-            "Це підключення вже збережено для вашого каналу або групи. "
+            "для каналу чи групи"
         };
-        let text = format!("{label}\n{where_text}{status}\nДодавати його повторно не потрібно.");
-
-        let mut rows = Vec::new();
-        if let Some(live) = paused_live {
-            rows.push(vec![InlineButton::callback(
-                "📋 Відкрити цю адресу",
-                format!("shared:open:{}|0", live.id),
-            )]);
-        } else if !connection.enabled {
-            rows.push(vec![InlineButton::callback(
-                "▶️ Відновити надсилання",
-                crate::fsm::manage::manage_state_callback(&connection, "toggle", true, 0),
-            )]);
-        } else if !connection.notify_on_schedule_changes {
-            rows.push(vec![InlineButton::callback(
-                "🔔 Увімкнути зміни графіка",
-                crate::fsm::manage::manage_state_callback(&connection, "notify_schedule", true, 0),
-            )]);
-        }
-        rows.push(vec![InlineButton::callback(
-            "⚙️ Налаштування цього підключення",
-            format!(
-                "manage:details:{}|0",
-                compact_manage_selector(&connection.subscription_id)
-            ),
-        )]);
-        rows.push(vec![InlineButton::callback(
-            MAIN_MENU_MANAGE_BUTTON,
-            if config.data_api_configured() {
-                "shared:list:0"
-            } else {
-                "manage:list:0"
-            },
-        )]);
+        let text = format!("{label}\nГрафік уже додано {destination}. {status}");
+        let action = if let Some(live) = paused_live {
+            InlineButton::callback("📍 Відкрити адресу", format!("shared:open:{}|0", live.id))
+        } else {
+            let target = build_manage_target_payload(&connection.subscription_id, 0);
+            InlineButton::callback(MANAGE_CONFIGURE_BUTTON, format!("manage:open:{target}"))
+        };
+        let rows = vec![vec![action]];
 
         ports
             .telegram
@@ -537,7 +573,7 @@ pub async fn try_handle_assistant_subscription_help(
         };
 
         let text = format!(
-            "{}\nЩоб отримувати сповіщення в цьому чаті, натисніть «🔔 Повідомляти тут» нижче. Вибір уже заповнено; залишиться перевірити й підтвердити його.",
+            "{}\nВиберіть, куди надсилати графік, і підтвердьте вибір.",
             sanitize_for_telegram_html(&label)
         );
         let synthetic_reply = AssistantAddressReply {
@@ -599,36 +635,22 @@ pub async fn try_handle_setup_help(
     };
 
     let step_hint = describe_setup_step_hint(session.step);
-    let reply = match kind {
-        LocalAssistantHelpKind::NextStep | LocalAssistantHelpKind::Notifications => {
-            format!(
-                "Ви зараз у майстрі підключення ({step_hint}).\nПродовжіть цей крок або натисніть /cancel, щоб скасувати налаштування."
-            )
-        }
-        LocalAssistantHelpKind::Channel => {
-            format!(
-                "Щоб підключити канал або групу, додайте бота адміністратором до потрібного чату та продовжіть майстер.\nПоточний крок: {step_hint}."
-            )
+    let guidance = match kind {
+        LocalAssistantHelpKind::Channel => "Ви маєте бути адміністратором чату. У каналі боту потрібні права адміністратора з дозволом на публікацію, у групі — право писати. ",
+        LocalAssistantHelpKind::DeleteAddress if config.data_api_configured() => {
+            "Після завершення видаліть адресу в розділі «📍 Збережені адреси». "
         }
         LocalAssistantHelpKind::DeleteAddress => {
-            format!(
-                "Видалити збережену адресу можна у «Мої адреси» після завершення поточного налаштування (або натисніть /cancel).\nПоточний крок: {step_hint}."
-            )
+            "Після завершення відкрийте графік і натисніть «⚙️ Налаштувати». "
         }
-        LocalAssistantHelpKind::Clarify | LocalAssistantHelpKind::BotUsage => {
-            format!(
-                "Зараз відкрито майстер підключення: {step_hint}.\nНадішліть дані для цього кроку або /cancel для виходу."
-            )
+        LocalAssistantHelpKind::QuietHours => {
+            "Після підключення відкрийте налаштування графіка → «🔔 Сповіщення й вигляд» → «Тихі години». "
         }
-        LocalAssistantHelpKind::AddAddress => {
-            format!("Майстер додавання адреси вже відкрито: {step_hint}.")
-        }
-        LocalAssistantHelpKind::PowerObservation => {
-            format!(
-                "Зрозумів, світло вже з’явилося. Ваше налаштування збережено — поточний крок: {step_hint}."
-            )
-        }
+        LocalAssistantHelpKind::Reminders => "Після підключення відкрийте налаштування сповіщень і виберіть час нагадування. ",
+        LocalAssistantHelpKind::PowerObservation => "Дякую за повідомлення. ",
+        _ => "",
     };
+    let reply = format!("{guidance}Щоб продовжити, {step_hint}.\nСкасувати — /cancel.");
 
     let delivered = send_private_text_safe(ports, config, session.chat_id, &reply)
         .await?
@@ -666,4 +688,16 @@ fn describe_setup_step_hint(step: SetupStep) -> &'static str {
         SetupStep::AwaitGroupOnly => "підтвердіть групу для сповіщень",
         SetupStep::AwaitChannel => "оберіть чат/канал або надішліть код підтвердження",
     }
+}
+
+#[test]
+fn reminder_help_does_not_swallow_schedule_questions() {
+    assert_eq!(
+        classify_local_assistant_help("Чи можна нагадати за 15 хвилин?"),
+        Some(LocalAssistantHelpKind::Reminders)
+    );
+    assert_eq!(
+        classify_local_assistant_help("Коли відключення для групи 1.1?"),
+        None
+    );
 }

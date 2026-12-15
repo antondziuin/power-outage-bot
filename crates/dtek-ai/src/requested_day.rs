@@ -4,14 +4,16 @@
 //! A requested calendar day is fixed as an absolute Kyiv date when spoken, so a
 //! clarification arriving after Kyiv midnight cannot move it.
 
-use std::collections::HashSet;
+use std::collections::BTreeSet;
 use std::sync::LazyLock;
 
-use chrono::{DateTime, Duration, NaiveDate, Utc};
+use chrono::{DateTime, Datelike, Duration, NaiveDate, Utc};
 use chrono_tz::Europe::Kyiv;
 
 use crate::regex_util::{StaticFancyRegex, StaticRegex};
 
+static YESTERDAY_RE: LazyLock<StaticFancyRegex> =
+    LazyLock::new(|| StaticFancyRegex::new(r"(?i)(?<!\p{L})(?:вчора|учора|вчера)(?!\p{L})"));
 static TODAY_RE: LazyLock<StaticFancyRegex> = LazyLock::new(|| {
     StaticFancyRegex::new(r"(?i)(?<!\p{L})(?:сьогодні|насьогодні|сегодня)(?!\p{L})")
 });
@@ -22,9 +24,19 @@ static AFTER_TOMORROW_RE: LazyLock<StaticFancyRegex> =
 static DATED_RE: LazyLock<StaticFancyRegex> = LazyLock::new(|| {
     StaticFancyRegex::new(r"(?<!\d)(?:\d{4}-\d{2}-\d{2}|\d{1,2}\.\d{1,2}\.\d{4})(?!\d)")
 });
+static GROUP_NUMBER_RE: LazyLock<Option<regex::Regex>> =
+    LazyLock::new(|| regex::Regex::new(r"(?i)\b(?:gpv)?[0-9]+\.[0-9]+\b").ok());
+static MONTH_DATE_RE: LazyLock<Option<regex::Regex>> = LazyLock::new(|| {
+    regex::Regex::new(r"(?i)\b([0-9]{1,2})\s+(січня|января|лютого|февраля|березня|марта|квітня|апреля|травня|мая|червня|июня|липня|июля|серпня|августа|вересня|сентября|жовтня|октября|листопада|ноября|грудня|декабря)\b(?:\s+([0-9]{4})\b)?").ok()
+});
+static CONFLICTING_DAYS_RE: LazyLock<StaticRegex> = LazyLock::new(|| {
+    StaticRegex::new(
+        r"(?i)\b(?:(?:вчора|учора|вчера)\s+(?:сьогодні|сегодня|завтра|післязавтра|послезавтра)|(?:сьогодні|сегодня|завтра|післязавтра|послезавтра)\s+(?:вчора|учора|вчера))\b",
+    )
+});
 static GROUP_ONLY_RE: LazyLock<StaticRegex> = LazyLock::new(|| {
     StaticRegex::new(
-        r"(?i)\A\s*(?:(?:ні|нет)\s*[.!,:]?\s*)?(?:(?:а|і|и|тепер|теперь|у\s+нас|в\s+нас|у\s+мене|у\s+меня)\s+)*(?:(?:черга|чергу|черзі|група|групу|групи|групі|очередь|группа|группу|group)\s*[:№]?\s*)?(?P<group>(?:GPV)?[1-9]\d*\.[1-9]\d*)(?:\s*(?:група|черга|группа))?\s*[.!?]?\s*\z",
+        r"(?i)\A\s*(?:(?:ні|нет)\s*[.!,:]?\s*)?(?:(?:а|і|и|тепер|теперь|у\s+нас|в\s+нас|у\s+мене|у\s+меня)\s+)*(?:(?:підключи|підключіть|додай|додайте|підпиши|підпишіть|подключи|добавь|подпиши)(?:\s+(?:мене|мені|меня|мне))?(?:\s+(?:на|до|к))?\s+)?(?:(?:черга|чергу|черзі|група|групу|групи|групі|очередь|группа|группу|группы|group)\s*[:№]?\s*)?(?P<group>(?:GPV)?[1-9]\d*\.[1-9]\d*)(?:\s*(?:група|черга|группа))?\s*[.!?]?\s*\z",
     )
 });
 static SCHEDULE_RE: LazyLock<StaticFancyRegex> = LazyLock::new(|| {
@@ -59,7 +71,7 @@ static LOCATION_EXCLUDED_RE: LazyLock<StaticFancyRegex> = LazyLock::new(|| {
 });
 static SCHEDULE_REMAINDER_RE: LazyLock<StaticRegex> = LazyLock::new(|| {
     StaticRegex::new(
-        r"(?i)\A\s*(?:(?:а|і|на|за|для|буде|є|есть|покажи|покажіть|будь\s+ласка)\s*)*[.!?]*\s*\z",
+        r"(?i)\A\s*(?:(?:а|і|й|та|и|на|за|для|буде|є|есть|покажи|покажіть|будь\s+ласка)\s*)*[.!?]*\s*\z",
     )
 });
 
@@ -84,25 +96,7 @@ impl AssistantRequestedDay {
     ) -> Option<Self> {
         let text = question.trim();
         let today = now.with_timezone(&Kyiv).date_naive();
-        let mut dates: HashSet<NaiveDate> = HashSet::new();
-        if TODAY_RE.is_match(text) {
-            dates.insert(today);
-        }
-        if TOMORROW_RE.is_match(text) {
-            if let Some(d) = today.checked_add_signed(Duration::days(1)) {
-                dates.insert(d);
-            }
-        }
-        if AFTER_TOMORROW_RE.is_match(text) {
-            if let Some(d) = today.checked_add_signed(Duration::days(2)) {
-                dates.insert(d);
-            }
-        }
-        for m in DATED_RE.find_all(text) {
-            if let Some(day) = parse_explicit_date(m.as_str()) {
-                dates.insert(day);
-            }
-        }
+        let dates = Self::explicit_dates(text, today)?;
 
         // A comparison needs both days. A single-day guard must not erase one half of it.
         if dates.len() > 1 {
@@ -127,9 +121,143 @@ impl AssistantRequestedDay {
         }
     }
 
+    /// Keep all requested days for a verified group reply, even when no single
+    /// date can be used to filter the data supplied to the model.
+    pub(crate) fn explicit_dates(text: &str, today: NaiveDate) -> Option<BTreeSet<NaiveDate>> {
+        let mut dates = BTreeSet::new();
+        for (matcher, offset) in [
+            (&YESTERDAY_RE, -1),
+            (&TODAY_RE, 0),
+            (&TOMORROW_RE, 1),
+            (&AFTER_TOMORROW_RE, 2),
+        ] {
+            if matcher.is_match(text) {
+                dates.insert(today.checked_add_signed(Duration::days(offset))?);
+            }
+        }
+        dates.extend(calendar_dates(text, today)?);
+        Some(dates)
+    }
+
+    pub(crate) fn needs_date_clarification(question: &str, now: DateTime<Utc>) -> bool {
+        if CONFLICTING_DAYS_RE.is_match(question) {
+            return true;
+        }
+        let today = now.with_timezone(&Kyiv).date_naive();
+        let Some(dates) = calendar_dates(question, today) else {
+            return true;
+        };
+        // A date immediately following a relative day is an apposition. Preserve
+        // comparisons and ranges ("сьогодні і завтра", "з ... до ...").
+        if dates.len() != 1
+            || [
+                YESTERDAY_RE.is_match(question),
+                TODAY_RE.is_match(question),
+                TOMORROW_RE.is_match(question),
+                AFTER_TOMORROW_RE.is_match(question),
+            ]
+            .into_iter()
+            .filter(|v| *v)
+            .count()
+                != 1
+        {
+            return false;
+        }
+        let relative = if YESTERDAY_RE.is_match(question) {
+            today.pred_opt()
+        } else if TODAY_RE.is_match(question) {
+            Some(today)
+        } else if TOMORROW_RE.is_match(question) {
+            today.succ_opt()
+        } else if AFTER_TOMORROW_RE.is_match(question) {
+            today.succ_opt().and_then(|date| date.succ_opt())
+        } else {
+            None
+        };
+        static ADJACENT: LazyLock<StaticRegex> = LazyLock::new(|| {
+            StaticRegex::new(
+                r"(?i)\b(?:вчора|учора|вчера|сьогодні|сегодня|завтра|післязавтра|послезавтра)[ ,(]+[0-9]",
+            )
+        });
+        ADJACENT.is_match(question) && relative.is_some_and(|day| !dates.contains(&day))
+    }
+
+    pub(crate) fn multiple_group_numbers(question: &str) -> bool {
+        let rest = DATED_RE.replace_all(question, " ");
+        let Some(numbers) = GROUP_NUMBER_RE.as_ref() else {
+            return false;
+        };
+        let mut found = numbers.find_iter(&rest).filter_map(|m| {
+            let before = rest[..m.start()]
+                .split_whitespace()
+                .next_back()
+                .unwrap_or("");
+            if matches!(
+                before.to_lowercase().as_str(),
+                "на" | "за" | "до" | "від" | "з"
+            ) {
+                return None;
+            }
+            let raw = m.as_str();
+            Some(if raw.starts_with(['g', 'G']) {
+                &raw[3..]
+            } else {
+                raw
+            })
+        });
+        let Some(first) = found.next() else {
+            return false;
+        };
+        found.any(|next| next != first)
+    }
+
     pub fn read_group_choice(question: &str) -> Option<String> {
-        let caps = GROUP_ONLY_RE.captures(question.trim())?;
-        caps.name("group").map(|m| m.as_str().to_owned())
+        GROUP_ONLY_RE
+            .captures(question.trim())
+            .and_then(|caps| caps.name("group").map(|m| m.as_str().to_owned()))
+            .or_else(|| crate::spoken::queue_only(question))
+    }
+
+    /// A named queue can be part of a longer question whose next turn is just
+    /// a region. Do not mistake a date, comparison or house number for a queue.
+    pub(crate) fn single_named_group(question: &str) -> Option<String> {
+        static NAMED: LazyLock<StaticRegex> = LazyLock::new(|| {
+            StaticRegex::new(
+                r"(?i)\b(?:груп(?:а|у|і|и|ою|па|пу|пы|пе)|черг(?:а|у|і|и|ою)|черзі|очеред[ьи]|group)\s*[:№]?\s*(?:gpv)?(?P<number>[1-9]\d*\.[1-9]\d*)\b",
+            )
+        });
+        let rest = DATED_RE.replace_all(question, " ");
+        if Self::multiple_group_numbers(question) {
+            return None;
+        }
+        NAMED
+            .captures(&rest)?
+            .name("number")
+            .map(|m| m.as_str().to_owned())
+    }
+
+    /// Short city + number requests need no extra "група" keyword. Keep
+    /// dates, time ranges and unrelated decimal values out of this shortcut.
+    pub(crate) fn city_group(question: &str) -> Option<(&'static str, String)> {
+        static PAIR: LazyLock<StaticRegex> = LazyLock::new(|| {
+            StaticRegex::new(
+                r"(?i)\b(?P<city>київ|киев|дніпро|днепр|одеса|одесса|миколаїв|николаев)[ ,:]+(?:gpv)?(?P<number>[1-9][0-9]*\.[1-9][0-9]?)\b",
+            )
+        });
+        let rest = DATED_RE.replace_all(question, " ");
+        if let Some(number) = crate::spoken::queue(&rest) {
+            return Some((crate::spoken::source(&rest)?, number));
+        }
+        let matched = PAIR.captures(&rest)?;
+        let source = match matched.name("city")?.as_str().to_lowercase().as_str() {
+            "київ" | "киев" => "dtek-kyiv",
+            "дніпро" | "днепр" => "dtek-dnipro",
+            "одеса" | "одесса" => "dtek-odesa",
+            "миколаїв" | "николаев" => "mykolaiv",
+            _ => return None,
+        };
+        let number = matched.name("number")?.as_str();
+        Some((source, number.to_owned()))
     }
 
     pub fn is_clarification(question: &str) -> bool {
@@ -145,6 +273,7 @@ impl AssistantRequestedDay {
         let text = question.trim();
         let len = text.chars().count();
         (2..=100).contains(&len)
+            && !Self::has_explicit_day(text)
             && LOCATION_CHARS_RE.is_match(text)
             && !LOCATION_EXCLUDED_RE.is_match(text)
     }
@@ -154,10 +283,14 @@ impl AssistantRequestedDay {
     }
 
     pub fn has_explicit_day(question: &str) -> bool {
-        TODAY_RE.is_match(question)
+        YESTERDAY_RE.is_match(question)
+            || TODAY_RE.is_match(question)
             || TOMORROW_RE.is_match(question)
             || AFTER_TOMORROW_RE.is_match(question)
             || DATED_RE.is_match(question)
+            || MONTH_DATE_RE
+                .as_ref()
+                .is_some_and(|re| re.is_match(question))
     }
 
     pub fn build_context(&self) -> String {
@@ -171,18 +304,58 @@ impl AssistantRequestedDay {
 
     pub fn looks_like_schedule_request(question: &str) -> bool {
         let text = question.trim();
-        if SCHEDULE_RE.is_match(text) || GROUP_ONLY_RE.is_match(text) {
-            return true;
-        }
+        SCHEDULE_RE.is_match(text) || GROUP_ONLY_RE.is_match(text) || Self::is_day_only(text)
+    }
+
+    pub(crate) fn is_day_only(text: &str) -> bool {
         if text.chars().count() > 64 {
             return false;
         }
-        let s1 = TODAY_RE.replace_all(text, "");
+        let without_yesterday = YESTERDAY_RE.replace_all(text, "");
+        let s1 = TODAY_RE.replace_all(&without_yesterday, "");
         let s2 = TOMORROW_RE.replace_all(&s1, "");
         let s3 = AFTER_TOMORROW_RE.replace_all(&s2, "");
         let without_date = DATED_RE.replace_all(&s3, "");
-        without_date.as_ref() != text && SCHEDULE_REMAINDER_RE.is_match(&without_date)
+        let Some(months) = MONTH_DATE_RE.as_ref() else {
+            return false;
+        };
+        let remainder = months.replace_all(&without_date, "");
+        remainder.as_ref() != text && SCHEDULE_REMAINDER_RE.is_match(&remainder)
     }
+}
+
+fn calendar_dates(question: &str, today: NaiveDate) -> Option<Vec<NaiveDate>> {
+    let mut dates = Vec::new();
+    for date in DATED_RE.find_all(question) {
+        dates.push(parse_explicit_date(date.as_str())?);
+    }
+    for date in MONTH_DATE_RE.as_ref()?.captures_iter(question) {
+        let day = date.get(1)?.as_str().parse().ok()?;
+        let month = match date.get(2)?.as_str().to_lowercase().as_str() {
+            "січня" | "января" => 1,
+            "лютого" | "февраля" => 2,
+            "березня" | "марта" => 3,
+            "квітня" | "апреля" => 4,
+            "травня" | "мая" => 5,
+            "червня" | "июня" => 6,
+            "липня" | "июля" => 7,
+            "серпня" | "августа" => 8,
+            "вересня" | "сентября" => 9,
+            "жовтня" | "октября" => 10,
+            "листопада" | "ноября" => 11,
+            "грудня" | "декабря" => 12,
+            _ => return None,
+        };
+        let year = if let Some(year) = date.get(3) {
+            year.as_str().parse().ok()?
+        } else if today.month() == 12 && month == 1 {
+            today.year() + 1
+        } else {
+            today.year()
+        };
+        dates.push(NaiveDate::from_ymd_opt(year, month, day)?);
+    }
+    Some(dates)
 }
 
 fn parse_explicit_date(raw: &str) -> Option<NaiveDate> {
@@ -224,6 +397,7 @@ mod tests {
 
     #[test]
     fn all_static_regexes_compile() {
+        assert!(YESTERDAY_RE.is_compiled());
         assert!(TODAY_RE.is_compiled());
         assert!(TOMORROW_RE.is_compiled());
         assert!(AFTER_TOMORROW_RE.is_compiled());
@@ -240,8 +414,51 @@ mod tests {
     }
 
     #[test]
+    fn named_months_and_multi_day_schedules_keep_their_calendar_meaning() {
+        let now = utc("2026-12-31T21:55:00Z");
+        for valid in [
+            "Сьогодні і завтра",
+            "Сьогодні й завтра 1 січня",
+            "Графік з 23:00 до 02:00",
+            "Вчора і завтра",
+            "Завтра 1 січня",
+            "Сегодня 31 декабря",
+            "На 29 лютого 2028",
+        ] {
+            assert!(
+                !AssistantRequestedDay::needs_date_clarification(valid, now),
+                "{valid}"
+            );
+        }
+        for invalid in [
+            "Завтра 31 грудня",
+            "Сегодня 32 декабря",
+            "31 квітня",
+            "29 лютого 2027",
+        ] {
+            assert!(
+                AssistantRequestedDay::needs_date_clarification(invalid, now),
+                "{invalid}"
+            );
+        }
+        assert_eq!(
+            AssistantRequestedDay::resolve("Графік на 1 січня", None, now, false)
+                .unwrap()
+                .date,
+            NaiveDate::from_ymd_opt(2027, 1, 1).unwrap()
+        );
+        assert!(!AssistantRequestedDay::multiple_group_numbers(
+            "Група 3.2 на 12.12.2026"
+        ));
+        assert!(!AssistantRequestedDay::multiple_group_numbers(
+            "Група 3.2, GPV3.2"
+        ));
+    }
+
+    #[test]
     fn resolves_requested_kyiv_calendar_date() {
         let cases = [
+            ("Графік на вчора", "2026-11-03"),
             ("Графік на завтра", "2026-11-05"),
             ("є графік назавтра?", "2026-11-05"),
             ("сегодня", "2026-11-04"),

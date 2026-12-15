@@ -456,6 +456,22 @@ async fn owner_and_post_settings_collate_binary_and_rolling_upgrade() {
         panic!("expected success");
     };
     assert_eq!(info.address_label, "вул. Тестова, 1");
+    assert!(!info.is_group_only_subscription);
+    {
+        let conn = open_rw_create(&db, 5_000, true).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE subscriptions ADD COLUMN manual_group_key TEXT;
+             INSERT INTO subscriptions VALUES(
+                'queue', 42, 'dnipro', 'Дніпропетровська обл., Група 18.1', '', '', NULL, 'GPV18.1'
+             );",
+        )
+        .unwrap();
+    }
+    let PostSettingsLoadResult::Success(queue) = settings_store.load(&db, "queue").await.unwrap()
+    else {
+        panic!("expected a manually selected queue");
+    };
+    assert!(queue.is_group_only_subscription);
     assert_eq!(info.destination_label, "Підключений чат");
     assert_eq!(info.settings.image_template_id, "dark");
     assert_eq!(info.settings.header_text.as_deref(), Some("Hello"));

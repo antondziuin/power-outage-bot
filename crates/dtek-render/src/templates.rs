@@ -63,12 +63,31 @@ impl ScheduleImageTemplates {
             "contrast" => "contrast",
             "compact" => "compact",
             "bolt" => "bolt",
+            "clean" => "clean",
             "timeline" => "timeline",
             "agenda" => "agenda",
             "radial" | "splitday" => "radial",
             "mosaic" => "mosaic",
             _ => "standard",
         }
+    }
+
+    /// Native and shipped personal layouts show a group heading. For a custom
+    /// layout, ignore markers in comments, attributes and the document head.
+    #[must_use]
+    pub fn has_group_heading(id: &str, html: Option<&str>) -> bool {
+        if Self::normalize_id(Some(id)) != "custom" {
+            return true;
+        }
+        let Some(html) = html.filter(|s| s.contains("{{group}}")) else {
+            return false;
+        };
+        let document = scraper::Html::parse_document(html);
+        let body = document
+            .root_element()
+            .child_elements()
+            .find(|el| el.value().name() == "body");
+        body.is_some_and(|element| element.text().any(|text| text.contains("{{group}}")))
     }
 
     pub fn validate_and_normalize_custom_html(html: &str) -> Result<String> {
@@ -253,6 +272,7 @@ static ALL_PRESETS: LazyLock<Vec<ScheduleImageTemplatePreset>> = LazyLock::new(|
         ),
         create_bolt_preset(),
         create_intervals_preset(),
+        create_clean_preset(),
         create_timeline_preset(),
         create_agenda_preset(),
         create_radial_preset(),
@@ -691,6 +711,45 @@ h1{{overflow-wrap:anywhere}}\n\
         label: label.to_owned(),
         description: description.to_owned(),
         html: normalize_builtin(&html),
+    }
+}
+
+fn create_clean_preset() -> ScheduleImageTemplatePreset {
+    let html = r#"<!doctype html><html lang="uk"><head><meta charset="utf-8"><title>Графік відключень</title><style>
+body,.sheet,.schedule-segment{box-sizing:border-box}
+body{margin:0;color:#192d42;background:#fff;font-family:"Segoe UI",Arial,sans-serif;font-variant-numeric:tabular-nums}
+.sheet{width:1120px;padding:32px 38px;background:#fff}
+.hero{display:flex;align-items:flex-start;justify-content:space-between;gap:22px}
+h1{font-size:41px;line-height:1.15;margin:0 0 10px}
+.meta{font-size:24px;color:#50647a}.stamp{font-size:20px;text-align:right;color:#50647a}.stamp strong{display:block;font-size:24px;color:#192d42}
+.legend{display:flex;gap:32px;align-items:center;flex-wrap:wrap;font-size:22px;margin:22px 0 26px}
+.legend-item{display:flex;gap:10px;align-items:center}.legend-swatch{width:30px;height:18px;border-radius:4px}
+.schedule-group-card,.clean-head{display:grid;grid-template-columns:105px minmax(0,1fr);align-items:center}
+.clean-head{color:#50647a;font-size:22px;padding-bottom:12px}
+.timeline-axis{display:flex;justify-content:space-between}
+.schedule-group-card{border-top:1px solid #d6e0eb;padding:14px 0}
+.schedule-group-title{font-size:31px;margin:0}
+.timeline-track{display:grid;grid-template-columns:repeat(48,minmax(0,1fr));overflow:hidden;border-radius:7px}
+.schedule-segment{height:28px;min-width:0}.segment-label{display:none}
+.schedule-state-yes,.legend-yes{background:#e6edf5}
+.schedule-state-no,.legend-no{background:#253f60}
+.schedule-state-maybe,.legend-maybe{background:#e9ba60}
+.schedule-state-unknown,.legend-unknown{background:#fff;border:1px dashed #8396a8}
+.schedule-state-yes{border-right:1px solid #c8d5e2}
+.clean-times{display:flex;gap:5px 28px;flex-wrap:wrap;font-size:24px;font-weight:600;margin-top:7px}
+.clean-times span{white-space:nowrap}.clean-times .maybe{color:#855800}.clean-times .unknown{color:#526579}
+.schedule-individual .schedule-group-card{padding:26px 0 6px}.schedule-individual .schedule-segment{height:46px}
+.schedule-individual .clean-times{font-size:29px;margin-top:16px}
+</style></head><body data-schedule-layout="clean"><main class="sheet" data-schedule-container>
+<header class="hero"><div><h1>{{group}} · {{date}}</h1><div class="meta">{{region}} · {{weekday}}</div><div class="meta">{{address}}</div></div><div class="stamp">Оновлено<strong>{{updatedAt}}</strong></div></header>
+<div class="legend"><span class="legend-item"><span class="legend-swatch legend-no"></span>Без світла</span><span class="legend-item"><span class="legend-swatch legend-yes"></span>Без відключень</span><span class="legend-item"><span class="legend-swatch legend-maybe"></span>Можливі</span></div>
+<div class="clean-head"><span>Черга</span><div class="timeline-axis"><span>00</span><span>03</span><span>06</span><span>09</span><span>12</span><span>15</span><span>18</span><span>21</span><span>24</span></div></div>
+<section class="graph">{{schedule}}</section></main></body></html>"#;
+    ScheduleImageTemplatePreset {
+        id: "clean".to_owned(),
+        label: "Шкала доби з інтервалами".to_owned(),
+        description: "Шкала доби й точні години під кожною чергою.".to_owned(),
+        html: normalize_builtin(html),
     }
 }
 

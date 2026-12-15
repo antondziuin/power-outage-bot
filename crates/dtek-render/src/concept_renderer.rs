@@ -17,6 +17,7 @@ impl ScheduleConceptHtmlRenderer {
         halves: &HashMap<String, Vec<String>>,
         regional: bool,
         changes: Option<&BTreeMap<String, ScheduleDayChanges>>,
+        show_change_intervals: bool,
     ) -> String {
         if groups.is_empty() {
             return "<p class=\"schedule-empty\">Немає даних графіка на обрану дату.</p>"
@@ -30,7 +31,7 @@ impl ScheduleConceptHtmlRenderer {
         } else {
             " schedule-individual\">"
         });
-        if !regional {
+        if !regional && layout != "clean" {
             if let Some(first_group) = groups.first() {
                 if let Some(group_halves) = halves.get(first_group) {
                     append_summary(&mut result, group_halves);
@@ -43,8 +44,11 @@ impl ScheduleConceptHtmlRenderer {
         for group in groups {
             let label = group.strip_prefix("GPV").unwrap_or(group.as_str());
             result.push_str(
-                "<section class=\"schedule-group-card\"><h2 class=\"schedule-group-title\">Група ",
+                "<section class=\"schedule-group-card\"><h2 class=\"schedule-group-title\">",
             );
+            if layout != "clean" {
+                result.push_str("Група ");
+            }
             result.push_str(&html_encode(label));
             result.push_str("</h2>");
 
@@ -58,6 +62,12 @@ impl ScheduleConceptHtmlRenderer {
             let changes_slice = day_changes.map(|c| c.changes.as_slice());
 
             match layout {
+                "clean" => append_clean(
+                    &mut result,
+                    group_halves,
+                    changes_slice,
+                    show_change_intervals,
+                ),
                 "timeline" => append_timeline(&mut result, group_halves, !regional, changes_slice),
                 "agenda" => append_intervals(&mut result, group_halves, changes_slice),
                 "splitday" => append_dayparts(&mut result, group_hours, group_halves, day_changes),
@@ -92,6 +102,59 @@ fn append_summary(result: &mut String, halves: &[String]) {
         result.push_str("</span></div>");
     }
     result.push_str("</div>");
+}
+
+fn append_clean(
+    out: &mut String,
+    halves: &[String],
+    changes: Option<&[String]>,
+    show_change_intervals: bool,
+) {
+    out.push_str("<div><div class=\"timeline-track\">");
+    for (i, state) in halves.iter().take(48).enumerate() {
+        append_segment(
+            out,
+            i,
+            state,
+            changes.and_then(|d| d.get(i)).map(String::as_str),
+        );
+    }
+    out.push_str("</div><div class=\"clean-times\">");
+    let diff = changes
+        .filter(|_| show_change_intervals)
+        .map(crate::changes::change_ranges)
+        .unwrap_or_default();
+    if diff.is_empty() {
+        let mut start = 0;
+        let mut empty = true;
+        while start < 48 {
+            let state = halves.get(start).map_or("unknown", String::as_str);
+            let mut end = start + 1;
+            while end < 48 && halves.get(end).map_or("unknown", String::as_str) == state {
+                end += 1;
+            }
+            if state != "yes" {
+                empty = false;
+                let (class, label) = match state {
+                    "no" => ("off", ""),
+                    "maybe" => ("maybe", "Можливо "),
+                    _ => ("unknown", "Немає даних "),
+                };
+                out.push_str(&format!(
+                    "<span class=\"{class}\">{label}{}–{}</span>",
+                    time_hm(start * 30),
+                    time_hm(end * 30)
+                ));
+            }
+            start = end;
+        }
+        if empty {
+            out.push_str("Без відключень");
+        }
+    } else {
+        out.push_str(&diff);
+    }
+    out.push_str("</div></div>");
 }
 
 fn append_timeline(

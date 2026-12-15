@@ -14,7 +14,7 @@ use dtek_core::display::ScheduleCaptionBuilder;
 use dtek_core::models::{
     DataApiSnapshotObservation, DtekAddressLookupDisposition, DtekAddressLookupRequest,
     DtekAddressLookupResult, DtekDataApiRegionSchedule, DtekDataApiSubscription,
-    DtekRegionSnapshot,
+    DtekRegionSnapshot, HourState,
 };
 use dtek_core::regions::source_id_for_region;
 use dtek_core::time::KYIV_TZ;
@@ -440,7 +440,10 @@ pub fn to_legacy_lookup(
             .as_ref()
             .is_some_and(|c| c.version == 1 && c.verified)
     {
-        return failed_lookup("Додаткові дані цієї адреси ще перевіряються.");
+        return waiting_lookup(
+            subscription,
+            DtekAddressLookupResult::PENDING_ADDRESS_DETAILS,
+        );
     }
     if sub_type.is_none() {
         if let Some(compat) = &subscription.telegram_compat {
@@ -455,7 +458,7 @@ pub fn to_legacy_lookup(
         }
     }
     let start = trimmed_json_text_obj(outage, "start_text");
-    let end = trimmed_json_text_obj(outage, "end_text");
+    let end = crate::outage_text::current_estimate(subscription, now_utc);
     let updated = trimmed_json_text_obj(outage, "source_update")
         .or_else(|| trimmed_json_text_obj(state, "source_update"));
     let outage_info = format_outage_info(
@@ -679,7 +682,11 @@ pub fn with_address_schedule_cow<'a>(
         let Some(dt) = DateTime::<Utc>::from_timestamp(epoch, 0) else {
             continue;
         };
-        let date = dt.with_timezone(&KYIV_TZ).date_naive();
+        let local = dt.with_timezone(&KYIV_TZ);
+        if local.time() != chrono::NaiveTime::MIN {
+            continue;
+        }
+        let date = local.date_naive();
         if date != today && Some(date) != tomorrow {
             continue;
         }
@@ -885,6 +892,8 @@ pub fn to_legacy_region_snapshot(
         region_id: &'a str,
         #[serde(rename = "regionAffiliation")]
         region_affiliation: &'a str,
+        #[serde(rename = "referenceOnly", skip_serializing_if = "Option::is_none")]
+        reference_only: Option<bool>,
         fact: &'a Value,
         preset: &'a Value,
     }
@@ -900,19 +909,25 @@ pub fn to_legacy_region_snapshot(
         Cow::Borrowed(region)
     };
 
+    // Scope this marker to the address-specific copy. Regional history must never
+    // inherit an individual address's trust state, even for an unpatched schedule.
+    let reference_only = matches!(requests, [request] if results.get(&request.subscription_key)
+        .is_some_and(|lookup| lookup.disposition == DtekAddressLookupDisposition::ReferenceOnly));
     let affiliation = hints.region_affiliation.unwrap_or(&region.affiliation);
     let schedule_json = serde_json::to_string(&LegacySchedulePayload {
         region_id,
         region_affiliation: affiliation,
+        reference_only: reference_only.then_some(true),
         fact: &effective.fact,
         preset: &effective.preset,
     })
     .unwrap_or_default();
     let source_schedule_json = match &effective {
-        Cow::Borrowed(_) => schedule_json.clone(),
-        Cow::Owned(_) => serde_json::to_string(&LegacySchedulePayload {
+        Cow::Borrowed(_) if !reference_only => schedule_json.clone(),
+        _ => serde_json::to_string(&LegacySchedulePayload {
             region_id,
             region_affiliation: affiliation,
+            reference_only: None,
             fact: &region.fact,
             preset: &region.preset,
         })
@@ -954,16 +969,14 @@ fn has_current_selected_line_schedule(line: &Value, now_utc: DateTime<Utc>) -> b
     let Some(days) = schedule.get("days").and_then(Value::as_object) else {
         return false;
     };
-    let today = now_utc
-        .with_timezone(&KYIV_TZ)
-        .format("%Y-%m-%d")
-        .to_string();
-    days.values().any(|day| {
-        json_text(day, "date").as_deref() == Some(today.as_str())
+    let today = now_utc.with_timezone(&KYIV_TZ).date_naive();
+    let epoch = dtek_core::time::local_day_epoch(today, KYIV_TZ).to_string();
+    days.get(&epoch).is_some_and(|day| {
+        json_text(day, "date").as_deref() == Some(today.format("%Y-%m-%d").to_string().as_str())
             && day
                 .get("hours")
                 .and_then(Value::as_object)
-                .is_some_and(|h| !h.is_empty())
+                .is_some_and(is_valid_24h_address_hours)
     })
 }
 
@@ -981,10 +994,7 @@ fn is_valid_24h_address_hours(hours: &Map<String, Value>) -> bool {
         let Some(state) = v.as_str() else {
             return false;
         };
-        if !matches!(
-            state,
-            "yes" | "no" | "first" | "second" | "maybe" | "mfirst" | "msecond"
-        ) {
+        if HourState::from_token(state) == HourState::Unknown {
             return false;
         }
     }
@@ -1026,7 +1036,11 @@ fn reference_lookup(
         line_id: line_id.map(str::to_string),
         requires_line_selection,
         group_key: Some(group.to_string()),
-        group_label: Some(format!("{} (довідковий графік)", legacy_group_label(group))),
+        group_label: Some(format!(
+            "{}{}",
+            legacy_group_label(group),
+            ScheduleCaptionBuilder::REFERENCE_GROUP_SUFFIX
+        )),
         ..DtekAddressLookupResult::default()
     }
 }

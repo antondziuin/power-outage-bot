@@ -139,3 +139,95 @@ test('Resizing an unchanged inspectable document notifies the editor without nav
   assert.equal(page.canvas.children.length, 1);
   assert.equal(page.current().srcdoc, 'A');
 });
+
+test('Post preview fits the worker capture bounds without the viewport background or a clipped last column', () => {
+  const page = preview();
+  const sizing = { ...page.sizing, height: 2400, crop: 'native' };
+  page.core.updatePreview(page.current(), 'table', sizing);
+  const next = page.canvas.children[1];
+  const rect = { left: 22, top: 22, width: 1200, height: 1400 };
+  next.contentDocument = { body: {}, querySelector(selector) {
+    assert.equal(selector, '.day-groups-container, .day-container');
+    return { getBoundingClientRect: () => rect };
+  } };
+  page.ready(next);
+  assert.equal(next.attributes.sandbox, 'allow-same-origin');
+  assert.equal(next.attributes.scrolling, 'no');
+  assert.equal(next.style.width, '1222px');
+  assert.equal(next.style.left, '-5.5px');
+  assert.equal(next.style.top, '-5.5px');
+  assert.equal(page.canvas.style.width, '300px');
+  assert.equal(page.canvas.style.height, '350px');
+  page.core.updatePreview(page.current(), 'table', { ...sizing, availableWidth: 600 });
+  assert.equal(page.canvas.style.height, '700px');
+  assert.equal(page.canvas.children.length, 1);
+});
+
+test('Custom preview crops to the marked element or the body and keeps tall content at full zoom', () => {
+  const page = preview();
+  const sizing = { ...page.sizing, crop: 'custom', scale: 1 };
+  page.core.updatePreview(page.current(), 'card', sizing);
+  const next = page.canvas.children[1];
+  const element = (width, height) => ({ getBoundingClientRect: () => ({ left: 0, top: 0, width, height }) });
+  let target = element(750, 380);
+  next.contentDocument = { body: element(860, 3100), querySelector(selector) {
+    assert.equal(selector, '[data-schedule-container]');
+    return target;
+  } };
+  page.ready(next);
+  assert.equal(page.canvas.style.width, '750px');
+  assert.equal(page.canvas.style.height, '380px');
+  target = null;
+  page.core.updatePreview(page.current(), 'card', sizing);
+  assert.equal(next.style.height, '3100px');
+  assert.equal(page.canvas.style.height, '3100px');
+  next.contentDocument = null;
+  page.core.updatePreview(page.current(), 'card', sizing);
+  assert.equal(page.canvas.style.height, '900px');
+});
+
+test('A saved numeric template uses one column per published group and keeps each hour intact', () => {
+  for (const count of [6, 18]) {
+    const page = preview();
+    const keys = Array.from({ length: count }, (_, i) => 'GPV' + (i + 1) + '.1');
+    page.core.updatePreview(page.current(), 'numeric', { ...page.sizing, crop: 'native', nativeGroupKeys: keys });
+    const next = page.canvas.children[1];
+    const makeRow = hour => ({
+      cells: Array.from({ length: 12 }, () => ({ hour, cloneNode() { return { hour }; } })),
+      querySelector(selector) { return selector === 'th[scope="col"]' ? this.cells[0] : null; },
+      replaceChildren(...cells) { this.cells = cells; }
+    });
+    const header = makeRow();
+    const body = { parentElement: { tHead: { rows: [header] } },
+      rows: Array.from({ length: 24 }, (_, hour) => makeRow(hour)) };
+    next.contentDocument = { body, querySelector(selector) {
+      if (selector.endsWith('tbody')) return body;
+      return { getBoundingClientRect: () => ({ left: 0, top: 0, width: header.cells.length * 100, height: 1200 }) };
+    } };
+    page.ready(next);
+    assert.deepEqual(header.cells.map(cell => cell.textContent), keys.map(key => key.slice(3)));
+    assert.equal(body.rows.length, 24);
+    body.rows.forEach((row, hour) => {
+      assert.equal(row.cells.length, count);
+      assert.ok(row.cells.every(cell => cell.hour === hour));
+    });
+    assert.equal(parseFloat(page.canvas.style.height), 1200 * 300 / (count * 100));
+  }
+});
+
+test('Native regional preview uses the region groups before calculating its capture height', () => {
+  const page = preview();
+  const keys = Array.from({ length: 60 }, (_, i) => 'GPV' + (i + 1) + '.1');
+  page.core.updatePreview(page.current(), 'region', { ...page.sizing, crop: 'native', nativeGroupKeys: [...keys, 'bad'] });
+  const next = page.canvas.children[1];
+  const makeRow = () => ({ label: {}, querySelector() { return this.label; }, cloneNode: makeRow });
+  const body = { rows: [makeRow()], replaceChildren(...rows) { this.rows = rows; } };
+  next.contentDocument = { body, querySelector(selector) {
+    if (selector.endsWith('tbody')) return body;
+    return { getBoundingClientRect: () => ({ left: 0, top: 0, width: 600, height: body.rows.length * 40 }) };
+  } };
+  page.ready(next);
+  assert.equal(body.rows.length, 60);
+  assert.equal(body.rows[59].label.textContent, 'Група 60.1');
+  assert.equal(page.canvas.style.height, '1200px');
+});

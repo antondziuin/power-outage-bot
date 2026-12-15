@@ -36,6 +36,47 @@ const BROWSER_USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36";
 const ADDRESS_CACHE_TTL_SECS: i64 = 20 * 60;
 const OUTAGE_CACHE_TTL_SECS: i64 = 2 * 60;
+
+// A single SURE_OFF row can temporarily introduce an entire future day.
+// Track the provider's observation time, never the time a cached profile was read.
+pub const MYKOLAIV_CONFIRM_SECS: i64 = 60;
+#[derive(Clone, Copy, Debug)]
+struct TomorrowObservation {
+    epoch: i64,
+    present: bool,
+    first: DateTime<Utc>,
+    latest: DateTime<Utc>,
+}
+
+impl TomorrowObservation {
+    fn observe(
+        previous: &mut Option<Self>,
+        epoch: i64,
+        present: bool,
+        at: DateTime<Utc>,
+    ) -> Option<bool> {
+        if let Some(old) = previous {
+            if at < old.latest {
+                return None;
+            }
+            if old.epoch == epoch && old.present == present {
+                let confirmed = (at - old.first).num_seconds() >= MYKOLAIV_CONFIRM_SECS;
+                if confirmed && (old.latest - old.first).num_seconds() < MYKOLAIV_CONFIRM_SECS {
+                    tracing::info!(epoch, present, first = %old.first, checked = %at, "Mykolaiv tomorrow confirmed");
+                }
+                old.latest = at;
+                return confirmed.then_some(present);
+            }
+        }
+        *previous = Some(Self {
+            epoch,
+            present,
+            first: at,
+            latest: at,
+        });
+        None
+    }
+}
 const MAX_SOURCE_CACHE_ENTRIES: usize = 64;
 const MAX_STREET_CACHE_ENTRIES: usize = 512;
 const MAX_HOUSE_CACHE_ENTRIES: usize = 2048;
@@ -176,6 +217,7 @@ struct MykolaivOutageBinding {
 
 #[derive(Debug, Clone)]
 struct MykolaivActiveProfile {
+    checked_at_utc: DateTime<Utc>,
     active_schedules: Vec<MykolaivActiveScheduleDto>,
     queue_by_id: HashMap<i32, MykolaivOutageBinding>,
     active_queue_ids: HashSet<i32>,
@@ -254,6 +296,7 @@ pub struct MykolaivWorkerLookup {
 
 #[derive(Default)]
 struct MykolaivCaches {
+    tomorrow: Option<TomorrowObservation>,
     city_index_by_source: HashMap<String, CachedEntry<HashMap<String, Vec<MykolaivNsRef>>>>,
     street_catalog_by_city: HashMap<String, CachedEntry<Vec<MykolaivStreetRef>>>,
     house_catalog_by_street: HashMap<String, CachedEntry<Vec<MykolaivHouseRef>>>,
@@ -277,6 +320,7 @@ struct MykolaivCaches {
 /// Routed through `ProviderProxy` (`no_proxy()` + explicit loopback proxy).
 #[derive(Clone)]
 pub struct MykolaivClient {
+    confirm_tomorrow: bool,
     http: reqwest::Client,
     clock: Arc<dyn Clock>,
     coordinator: Option<Arc<DtekRequestCoordinator>>,
@@ -334,8 +378,16 @@ impl MykolaivClient {
             http,
             clock,
             coordinator,
+            confirm_tomorrow: false,
             caches: Arc::new(parking_lot::Mutex::new(MykolaivCaches::default())),
         }
+    }
+
+    /// Enable for the long-running notification worker, not one-shot exports.
+    #[must_use]
+    pub fn with_tomorrow_confirmation(mut self) -> Self {
+        self.confirm_tomorrow = true;
+        self
     }
 
     /// Fetches and normalizes the Mykolaiv schedule into DTEK `DisconSchedule` JSON format.
@@ -381,10 +433,11 @@ impl MykolaivClient {
             ));
         }
 
-        let mut sorted_slots: Vec<MykolaivTimeSeriesDto> =
-            time_series.into_iter().filter(|x| x.id > 0).collect();
+        let mut sorted_slots = time_series;
         sorted_slots.sort_by_key(|x| x.id);
-        if sorted_slots.is_empty() {
+        if sorted_slots.iter().any(|slot| slot.id <= 0)
+            || sorted_slots.windows(2).any(|pair| pair[0].id == pair[1].id)
+        {
             return Err(CollectorError::Mykolaiv(
                 "Mykolaiv API time series IDs are invalid.".to_string(),
             ));
@@ -416,12 +469,20 @@ impl MykolaivClient {
             if cancel.is_cancelled() {
                 return Err(CollectorError::Canceled);
             }
-            let Some(from_utc) = schedule.from.as_deref().and_then(parse_mykolaiv_timestamp) else {
-                continue;
-            };
+            // An empty list means no active schedule. Unreadable rows must never
+            // fall through to the empty-list path and fabricate two clear days.
+            let from_utc = schedule
+                .from
+                .as_deref()
+                .and_then(parse_mykolaiv_timestamp)
+                .ok_or_else(|| CollectorError::Mykolaiv("Invalid schedule start.".into()))?;
             let day_epoch = to_kyiv_day_epoch(from_utc);
-            if day_epoch <= 0 {
-                continue;
+            if day_epoch <= 0
+                || schedule.to.as_deref().is_some_and(|to| {
+                    parse_mykolaiv_timestamp(to).is_none_or(|end| end <= from_utc)
+                })
+            {
+                return Err(CollectorError::Mykolaiv("Invalid schedule dates.".into()));
             }
 
             let day_by_group = day_schedules.entry(day_epoch).or_default();
@@ -429,10 +490,20 @@ impl MykolaivClient {
             if let Some(series_list) = &schedule.series {
                 for series in series_list {
                     let Some(queue_name) = queue_name_by_id.get(&series.outage_queue_id) else {
-                        continue;
+                        if active_profile
+                            .queue_by_id
+                            .get(&series.outage_queue_id)
+                            .is_some_and(|queue| matches!(queue.outage_type_id, 1 | 2))
+                        {
+                            continue;
+                        }
+                        return Err(CollectorError::Mykolaiv("Unknown schedule queue.".into()));
                     };
-                    if queue_name.trim().is_empty() {
-                        continue;
+                    if sorted_slots
+                        .binary_search_by_key(&series.time_series_id, |slot| slot.id)
+                        .is_err()
+                    {
+                        return Err(CollectorError::Mykolaiv("Unknown schedule slot.".into()));
                     }
                     let group_key = normalize_group_key(&format!("GPV{}", queue_name.trim()));
                     let slot_states = day_by_group
@@ -459,12 +530,14 @@ impl MykolaivClient {
                         }
                     }
                 }
+            } else {
+                return Err(CollectorError::Mykolaiv("Missing schedule series.".into()));
             }
         }
 
         let now_utc = self.clock.now_utc();
-        if day_schedules.is_empty() {
-            let today_date = utc_to_local_date(now_utc, KYIV_TZ);
+        if active_profile.active_schedules.is_empty() {
+            let today_date = utc_to_local_date(active_profile.checked_at_utc, KYIV_TZ);
             let now_epoch = local_day_epoch(today_date, KYIV_TZ);
             let tomorrow_epoch = local_day_epoch(today_date + chrono::Duration::days(1), KYIV_TZ);
             if now_epoch > 0 && tomorrow_epoch > now_epoch {
@@ -480,6 +553,11 @@ impl MykolaivClient {
         }
 
         for day_by_group in day_schedules.values_mut() {
+            if day_by_group.is_empty() {
+                return Err(CollectorError::Mykolaiv(
+                    "No hourly schedule for the active outage type.".into(),
+                ));
+            }
             for group_key in &all_group_keys {
                 let slot_states = day_by_group
                     .entry(group_key.clone())
@@ -492,6 +570,33 @@ impl MykolaivClient {
             }
         }
 
+        let mut withdrawn = None;
+        if self.confirm_tomorrow {
+            let checked = active_profile.checked_at_utc;
+            let date = utc_to_local_date(checked, KYIV_TZ);
+            let tomorrow = local_day_epoch(date + chrono::Duration::days(1), KYIV_TZ);
+            // Empty API arrays produce synthetic clear days for legacy consumers.
+            // They are not a publication of tomorrow's schedule.
+            let present = !active_profile.active_schedules.is_empty()
+                && day_schedules.contains_key(&tomorrow);
+            if utc_to_local_date(now_utc, KYIV_TZ) != date {
+                return Err(CollectorError::Mykolaiv(
+                    "Schedule crossed local midnight.".into(),
+                ));
+            }
+            let verdict = TomorrowObservation::observe(
+                &mut self.caches.lock().tomorrow,
+                tomorrow,
+                present,
+                checked,
+            );
+            if verdict != Some(true) {
+                day_schedules.remove(&tomorrow);
+            }
+            if verdict == Some(false) {
+                withdrawn = Some(tomorrow);
+            }
+        }
         let day_epochs: Vec<i64> = day_schedules.keys().copied().collect();
         let today_epoch = resolve_today_epoch(&day_epochs, now_utc)
             .or_else(|| day_epochs.first().copied())
@@ -517,32 +622,35 @@ impl MykolaivClient {
 
         let mut time_zone_slots = Map::new();
         for slot in &sorted_slots {
-            let start = normalize_time_label(slot.start.as_deref());
-            let end = normalize_time_label(slot.end.as_deref());
+            let start = normalize_time_label(slot.start.as_deref())?;
+            let end = normalize_time_label(slot.end.as_deref())?;
             let range = format!("{start}-{end}");
             time_zone_slots.insert(slot.id.to_string(), json!([range, start, end]));
         }
 
-        let update_dt = update_timestamp_utc
+        let update_text = update_timestamp_utc
             .or(active_profile.update_timestamp_utc)
-            .unwrap_or(now_utc);
-        let update_text = update_dt
-            .with_timezone(&KYIV_TZ)
-            .format("%d.%m.%Y %H:%M")
-            .to_string();
-        let active_updated_text = active_profile
-            .update_timestamp_utc
-            .map(|dt| dt.with_timezone(&KYIV_TZ).format("%d.%m.%Y %H:%M").to_string());
+            .map(|dt| {
+                dt.with_timezone(&KYIV_TZ)
+                    .format("%d.%m.%Y %H:%M")
+                    .to_string()
+            });
+        let active_updated_text = active_profile.update_timestamp_utc.map(|dt| {
+            dt.with_timezone(&KYIV_TZ)
+                .format("%d.%m.%Y %H:%M")
+                .to_string()
+        });
         let affiliation = region_affiliation
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
         let type_mismatch = active_profile.active_type_id.is_some_and(|id| id != 3);
 
-        let payload = json!({
+        let mut payload = json!({
             "regionId": region_id,
             "regionAffiliation": affiliation,
             "updateTimestamp": update_text,
+            "checkedAt": active_profile.checked_at_utc.to_rfc3339(),
             "activeOutageTypeId": active_profile.active_type_id,
             "activeOutageType": active_profile.active_type_label,
             "activeOutageUpdatedAt": active_updated_text,
@@ -576,6 +684,9 @@ impl MykolaivClient {
             }
         });
 
+        if let Some(day) = withdrawn {
+            payload["mykolaivWithdrawnDay"] = json!(day);
+        }
         serde_json::to_string(&payload).map_err(|e| {
             CollectorError::Mykolaiv(format!("Failed to serialize schedule JSON: {e}"))
         })
@@ -1627,7 +1738,12 @@ impl MykolaivClient {
             let mut guard = self.caches.lock();
             if let Some(entry) = guard.active_profile_by_source.get(&source_key) {
                 if entry.generation == gen
+                    && utc_to_local_date(entry.value.checked_at_utc, KYIV_TZ)
+                        == utc_to_local_date(now, KYIV_TZ)
+                    && now >= entry.updated_at_utc
                     && (now - entry.updated_at_utc).num_seconds() <= OUTAGE_CACHE_TTL_SECS
+                    && (!self.confirm_tomorrow
+                        || (now - entry.value.checked_at_utc).num_seconds() < MYKOLAIV_CONFIRM_SECS)
                 {
                     return Ok(entry.value.clone());
                 }
@@ -1692,6 +1808,7 @@ impl MykolaivClient {
         }
 
         let profile = MykolaivActiveProfile {
+            checked_at_utc: now_utc,
             active_schedules,
             queue_by_id: all_queues,
             active_queue_ids,
@@ -1701,6 +1818,9 @@ impl MykolaivClient {
         };
 
         let gen_after = self.current_generation(source_url);
+        if gen_after != gen {
+            return Ok(profile);
+        }
         let mut guard = self.caches.lock();
         insert_bounded_cache(
             &mut guard.active_profile_by_source,
@@ -2065,7 +2185,7 @@ fn init_slot_states(slots: &[MykolaivTimeSeriesDto]) -> BTreeMap<String, String>
 
 fn map_series_state(source_state: Option<&str>) -> &'static str {
     let Some(raw) = source_state.map(str::trim).filter(|s| !s.is_empty()) else {
-        return "yes";
+        return "unknown";
     };
     let normalized = raw.replace(['-', ' '], "_").to_uppercase();
     match normalized.as_str() {
@@ -2087,22 +2207,17 @@ fn map_series_state(source_state: Option<&str>) -> &'static str {
     if lowered.contains("можлив") {
         return "maybe";
     }
-    if lowered.contains("є світло") || lowered.contains("світло є") {
+    if matches!(lowered.as_str(), "є світло" | "світло є") {
         return "yes";
     }
-    if normalized.contains("OFF") {
-        return "no";
-    }
-    if normalized.contains("PROBABLY") || normalized.contains("POSSIBLE") {
-        return "maybe";
-    }
-    "yes"
+    "unknown"
 }
 
 fn state_priority(state: &str) -> i32 {
     match state {
-        "no" => 3,
-        "maybe" => 2,
+        "no" => 4,
+        "maybe" => 3,
+        "unknown" => 2,
         "yes" => 1,
         _ => 0,
     }
@@ -2135,24 +2250,25 @@ fn parse_mykolaiv_timestamp(raw: &str) -> Option<DateTime<Utc>> {
     None
 }
 
-fn normalize_time_label(value: Option<&str>) -> String {
-    let Some(raw) = value.map(str::trim).filter(|s| !s.is_empty()) else {
-        return "00:00".to_string();
-    };
-    if raw.len() >= 5 && raw.is_char_boundary(5) {
-        return raw[..5].to_string();
+fn normalize_time_label(value: Option<&str>) -> Result<String, CollectorError> {
+    let invalid = || CollectorError::Mykolaiv("Invalid schedule time.".into());
+    let raw = value.ok_or_else(invalid)?.trim();
+    let clock = raw
+        .strip_suffix(":00")
+        .filter(|s| s.contains(':'))
+        .unwrap_or(raw);
+    let (h, m) = clock.split_once(':').ok_or_else(invalid)?;
+    if !(1..=2).contains(&h.len())
+        || !h.bytes().all(|b| b.is_ascii_digit())
+        || !matches!(m, "00" | "30")
+    {
+        return Err(invalid());
     }
-    let parts: Vec<&str> = raw
-        .split(':')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
-    if let [h_str, m_str, ..] = parts.as_slice() {
-        if let (Ok(h), Ok(m)) = (h_str.parse::<i32>(), m_str.parse::<i32>()) {
-            return format!("{:02}:{:02}", h.clamp(0, 23), m.clamp(0, 59));
-        }
+    let hour = h.parse::<u8>().map_err(|_| invalid())?;
+    if hour > 24 || (hour == 24 && m != "00") {
+        return Err(invalid());
     }
-    "00:00".to_string()
+    Ok(format!("{hour:02}:{m}"))
 }
 
 fn to_kyiv_day_epoch(timestamp_utc: DateTime<Utc>) -> i64 {
@@ -2320,8 +2436,7 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn empty_active_schedules_emits_all_yes_today_and_tomorrow() -> anyhow::Result<()> {
+    async fn mock_single_slot_schedule(active: Value) -> MockServer {
         let server = MockServer::start().await;
 
         Mock::given(method("GET"))
@@ -2350,9 +2465,128 @@ mod tests {
             .await;
         Mock::given(method("GET"))
             .and(path("/api/v2/schedule/active"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .respond_with(ResponseTemplate::new(200).set_body_json(active))
             .mount(&server)
             .await;
+        server
+    }
+
+    #[tokio::test]
+    async fn damaged_schedule_never_becomes_an_empty_all_clear() -> anyhow::Result<()> {
+        let now = DateTime::parse_from_rfc3339("2026-03-29T10:00:00Z")?.with_timezone(&Utc);
+        let cancel = CancellationToken::new();
+        for row in [
+            json!({"from": "garbage", "series": []}),
+            json!({"from": "2026-03-29T00:00:00Z"}),
+            json!({"from": "2026-03-29T00:00:00Z", "series": [
+                {"time_series_id": 999, "outage_queue_id": 31, "type": "OFF"}
+            ]}),
+        ] {
+            let server = mock_single_slot_schedule(json!([row])).await;
+            let client = MykolaivClient::with_http_client(test_http()?, MockClock::new(now), None);
+            let result = client
+                .fetch_schedule_json("mykolaiv_obl", &server.uri(), None, 15, &cancel)
+                .await;
+            assert!(matches!(result, Err(CollectorError::Mykolaiv(_))));
+        }
+        assert_eq!(map_series_state(Some("NEW_TYPE")), "unknown");
+        assert_eq!(map_series_state(Some("Невідомо, чи є світло")), "unknown");
+        assert_eq!(map_series_state(None), "unknown");
+        assert!(state_priority("unknown") > state_priority("yes"));
+        assert!(normalize_time_label(Some("99:99")).is_err());
+        assert!(normalize_time_label(None).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn worker_confirms_tomorrow_only_on_independent_reads() -> anyhow::Result<()> {
+        let today = json!({"from":"2026-03-29T00:00:00Z","series":[{"time_series_id":1,"outage_queue_id":31,"type":"OFF"}]});
+        let tomorrow = json!({"from":"2026-03-29T21:00:00Z","series":[{"time_series_id":1,"outage_queue_id":31,"type":"SURE_OFF"}]});
+        let server = mock_single_slot_schedule(json!([today])).await;
+        // One response per network call. Reading the cached profile at 59s
+        // must not consume another observation.
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        Mock::given(method("GET"))
+            .and(path("/api/v2/schedule/active"))
+            .respond_with(move |_: &wiremock::Request| {
+                let n = reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let active = if matches!(n, 1 | 4 | 5) {
+                    json!([today])
+                } else {
+                    json!([today, tomorrow])
+                };
+                ResponseTemplate::new(200).set_body_json(active)
+            })
+            .with_priority(1)
+            .expect(8)
+            .mount(&server)
+            .await;
+        let now = DateTime::parse_from_rfc3339("2026-03-29T10:00:00Z")?.with_timezone(&Utc);
+        let clock = MockClock::new(now);
+        let client = MykolaivClient::with_http_client(test_http()?, clock.clone(), None)
+            .with_tomorrow_confirmation();
+        let uri = server.uri();
+        let cancel = CancellationToken::new();
+        let read = || async {
+            let json = client
+                .fetch_schedule_json("mykolaiv_obl", &uri, None, 15, &cancel)
+                .await
+                .unwrap();
+            serde_json::from_str::<Value>(&json).unwrap()
+        };
+        let key = local_day_epoch(now.date_naive().succ_opt().unwrap(), KYIV_TZ);
+        let has = |v: &Value| v["fact"]["data"][key.to_string()]["GPV3.2"]["1"] == "no";
+        let first = read().await;
+        assert_eq!(first["fact"]["data"].as_object().unwrap().len(), 1);
+        assert!(!has(&first));
+        clock.advance(Duration::from_secs(59));
+        let cached = read().await;
+        assert_eq!(first["checkedAt"], cached["checkedAt"]);
+        assert!(!has(&cached));
+        clock.advance(Duration::from_secs(1));
+        let gone = read().await;
+        assert!(!has(&gone) && gone.get("mykolaivWithdrawnDay").is_none());
+        clock.advance(Duration::from_secs(60));
+        assert!(!has(&read().await));
+        clock.advance(Duration::from_secs(60));
+        assert!(has(&read().await), "a single queue is sufficient");
+        clock.advance(Duration::from_secs(60));
+        assert!(read().await.get("mykolaivWithdrawnDay").is_none());
+        clock.advance(Duration::from_secs(60));
+        assert_eq!(read().await["mykolaivWithdrawnDay"], key);
+        clock.advance(Duration::from_secs(60));
+        assert!(!has(&read().await));
+        clock.advance(Duration::from_secs(60));
+        assert!(has(&read().await));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn active_profile_expires_at_kyiv_midnight_even_within_ttl() -> anyhow::Result<()> {
+        let server = mock_single_slot_schedule(json!([])).await;
+        let before = DateTime::parse_from_rfc3339("2026-03-28T21:59:58Z")?.with_timezone(&Utc);
+        let clock = MockClock::new(before);
+        let client = MykolaivClient::with_http_client(test_http()?, clock.clone(), None);
+        let cancel = CancellationToken::new();
+        let first = client
+            .get_active_profile(&server.uri(), 15, &cancel)
+            .await?;
+        clock.advance(std::time::Duration::from_secs(1));
+        let cached = client
+            .get_active_profile(&server.uri(), 15, &cancel)
+            .await?;
+        assert_eq!(cached.checked_at_utc, first.checked_at_utc);
+        clock.advance(std::time::Duration::from_secs(1));
+        let fresh = client
+            .get_active_profile(&server.uri(), 15, &cancel)
+            .await?;
+        assert_eq!(fresh.checked_at_utc, before + chrono::Duration::seconds(2));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn empty_active_schedules_emits_all_yes_today_and_tomorrow() -> anyhow::Result<()> {
+        let server = mock_single_slot_schedule(json!([])).await;
 
         // Use Kyiv spring-forward DST transition day (2026-03-29 is 23h = 82_800s) to verify
         // tomorrow's epoch aligns to true Europe/Kyiv midnight rather than +86_400s.
@@ -2365,6 +2599,8 @@ mod tests {
             .fetch_schedule_json("mykolaiv_obl", &server.uri(), None, 15, &cancel)
             .await?;
         let parsed: Value = serde_json::from_str(&json_str)?;
+        assert!(parsed["fact"]["update"].is_null());
+        assert_eq!(parsed["checkedAt"], fixed_now.to_rfc3339());
         let data = parsed["fact"]["data"]
             .as_object()
             .ok_or_else(|| anyhow::anyhow!("missing fact.data"))?;

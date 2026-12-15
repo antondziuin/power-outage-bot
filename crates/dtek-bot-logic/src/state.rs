@@ -23,8 +23,9 @@ use uuid::Uuid;
 use dtek_core::models::{
     BotDataApiBinding, BotDataApiBindingCutoverState, BotDataApiBootstrapCheckpoint,
     BotPersistentState, ChannelSubscriptionState, DayMessageState, DtekDataApiSubscription,
-    SetupSessionState, SetupStep, SourceSyncRegionState, SubscriptionChangeHistoryItem,
-    TelegramChatDto, TelegramMessageDto, TelegramUpdateDto, WebAppSubmissionReceipt,
+    PostAppearanceSettings, QuietHoursRange, SetupSessionState, SetupStep, SourceSyncRegionState,
+    SubscriptionChangeHistoryItem, TelegramChatDto, TelegramMessageDto, TelegramUpdateDto,
+    WebAppSubmissionReceipt,
 };
 
 use crate::error::{BotLogicError, BotResult};
@@ -36,6 +37,8 @@ use crate::ports::BotRuntimeConfig;
 pub const BLOCKED_BY_USER_PAUSE_ERROR: &str = "Telegram: bot was blocked by the user.";
 
 /// Pause error recorded when Telegram returns 400/403 "chat not found".
+pub const TELEGRAM_CHAT_RIGHTS_PAUSE_ERROR: &str =
+    "Публікацію призупинено. Боту бракує прав на надсилання повідомлень у цей чат.";
 pub const MISSING_TELEGRAM_CHAT_PAUSE_ERROR: &str = "Telegram: chat not found. Publication paused.";
 
 /// Refresh cadence for the quiet-hours chat window snapshot (`QuietHours.cs:12`).
@@ -153,10 +156,17 @@ pub enum StateCommand {
     /// Pause a subscription because Telegram reported the destination chat is missing.
     PauseMissingChat {
         subscription_id: String,
+        expected_chat: String,
+        expected_thread: Option<i32>,
+        reason: &'static str,
         reply: Option<oneshot::Sender<bool>>,
     },
     /// Record that the missing-chat notice was delivered (or owner was blocked).
-    MarkMissingChatNotified { subscription_id: String },
+    MarkMissingChatNotified {
+        subscription_id: String,
+        expected_chat: String,
+        reason: &'static str,
+    },
     /// Mark a private recipient as blocked/unblocked and pause/resume their publications.
     ApplyBlockedTransition {
         user_id: i64,
@@ -202,6 +212,36 @@ struct LivePublicationOverlay {
 }
 
 impl LivePublicationOverlay {
+    fn apply(&self, sub: &mut ChannelSubscriptionState, owner_rev: i64) {
+        if let Some((_, patch)) = self.sync_patches.get(&sub.subscription_id) {
+            if crate::publication::flow::interactive_sync_target(sub) == patch.expected_target
+                && owner_rev == patch.expected_owner_revision
+            {
+                sub.group_key = patch.group_key.clone();
+                sub.group_label = patch.group_label.clone();
+                sub.last_confirmed_group_key = patch.last_confirmed_group_key.clone();
+                sub.last_confirmed_line_count = patch.last_confirmed_line_count;
+                sub.line_selection_needs_confirmation = patch.line_selection_needs_confirmation;
+                sub.selected_line_id = patch.selected_line_id.clone();
+                sub.last_outage_info_text = patch.last_outage_info_text.clone();
+                sub.last_outage_info_change_key = patch.last_outage_info_change_key.clone();
+                sub.updated_at_utc = patch.updated_at_utc;
+            }
+        }
+        if let Some(days) = self.day_messages.get(&sub.subscription_id) {
+            for (day_key, (_, state_opt)) in days {
+                match state_opt {
+                    Some(ds) => {
+                        sub.day_messages.insert(day_key.clone(), ds.clone());
+                    }
+                    None => {
+                        sub.day_messages.remove(day_key);
+                    }
+                }
+            }
+        }
+    }
+
     fn prune_through(&mut self, watermark: u64) {
         if watermark == 0 {
             return;
@@ -490,33 +530,7 @@ impl StateHandle {
     pub fn apply_live_publication_overlay(&self, sub: &mut ChannelSubscriptionState) {
         let owner_rev = self.data_api_user_revision(sub.owner_user_id);
         let overlay = self.live_overlay.read();
-        if let Some((_, patch)) = overlay.sync_patches.get(&sub.subscription_id) {
-            if crate::publication::flow::interactive_sync_target(sub) == patch.expected_target
-                && owner_rev == patch.expected_owner_revision
-            {
-                sub.group_key = patch.group_key.clone();
-                sub.group_label = patch.group_label.clone();
-                sub.last_confirmed_group_key = patch.last_confirmed_group_key.clone();
-                sub.last_confirmed_line_count = patch.last_confirmed_line_count;
-                sub.line_selection_needs_confirmation = patch.line_selection_needs_confirmation;
-                sub.selected_line_id = patch.selected_line_id.clone();
-                sub.last_outage_info_text = patch.last_outage_info_text.clone();
-                sub.last_outage_info_change_key = patch.last_outage_info_change_key.clone();
-                sub.updated_at_utc = patch.updated_at_utc;
-            }
-        }
-        if let Some(days) = overlay.day_messages.get(&sub.subscription_id) {
-            for (day_key, (_, state_opt)) in days {
-                match state_opt {
-                    Some(ds) => {
-                        sub.day_messages.insert(day_key.clone(), ds.clone());
-                    }
-                    None => {
-                        sub.day_messages.remove(day_key);
-                    }
-                }
-            }
-        }
+        overlay.apply(sub, owner_rev);
     }
 
     /// Returns the latest `ChannelSubscriptionState` for `subscription_id` with any not-yet-drained
@@ -553,7 +567,9 @@ impl StateHandle {
     /// Returns `true` if `chat_id` is currently within its configured Kyiv quiet-hours window.
     #[must_use]
     pub fn is_quiet_chat(&self, chat_id: &str, now_utc: DateTime<Utc>) -> bool {
-        let state = self.snapshot();
+        // Publishers invalidate the table under the corresponding watch write lock.
+        // Keep the read guard through a rebuild so an older scan cannot refill it later.
+        let state = self.snapshots.borrow();
         self.quiet_hours.is_quiet_chat(chat_id, &state, now_utc)
     }
 
@@ -594,7 +610,18 @@ impl StateHandle {
     }
 }
 
-/// Lock-free-on-read cached quiet-hours window table per chat ID (`QuietHours.cs`).
+/// A chat shares its sound policy across all active subscriptions and topics.
+/// Fold adjacent, overlapping and overnight periods into the same 24 local hours
+/// for the sender and the settings screen.
+pub(crate) fn merge_quiet_hours(hours: &mut [bool; 24], settings: &PostAppearanceSettings) {
+    for (start, end) in settings.quiet_ranges().take(QuietHoursRange::MAX_RANGES) {
+        for (hour, quiet) in hours.iter_mut().enumerate() {
+            *quiet |= is_within_quiet_hours(hour as u32, start, end);
+        }
+    }
+}
+
+/// Cached quiet-hours table per chat ID (`QuietHours.cs`).
 #[derive(Default)]
 pub struct QuietHoursCache {
     inner: RwLock<Option<QuietHoursSnapshot>>,
@@ -602,7 +629,7 @@ pub struct QuietHoursCache {
 
 struct QuietHoursSnapshot {
     built_at: Instant,
-    windows: HashMap<String, Vec<(i32, i32)>>,
+    windows: HashMap<String, [bool; 24]>,
 }
 
 impl QuietHoursCache {
@@ -615,54 +642,45 @@ impl QuietHoursCache {
         now_utc: DateTime<Utc>,
     ) -> bool {
         let now_inst = Instant::now();
-        let needs_refresh = {
-            let guard = self.inner.read();
-            match guard.as_ref() {
-                None => true,
-                Some(snap) => {
-                    now_inst.saturating_duration_since(snap.built_at) >= QUIET_HOURS_REFRESH
-                }
-            }
+        let hour = now_utc.with_timezone(&dtek_core::time::KYIV_TZ).hour() as usize;
+        let lookup = |snapshot: &QuietHoursSnapshot| {
+            snapshot
+                .windows
+                .get(chat_id.trim())
+                .is_some_and(|hours| hours[hour])
         };
-        if needs_refresh {
-            let mut windows: HashMap<String, Vec<(i32, i32)>> = HashMap::new();
-            for sub in state.subscriptions.values() {
-                if !sub.enabled {
-                    continue;
-                }
-                let Some(pa) = &sub.post_appearance_settings else {
-                    continue;
-                };
-                if !pa.quiet_hours_enabled {
-                    continue;
-                }
-                let cid = sub.channel_chat_id.trim();
-                if cid.is_empty() {
-                    continue;
-                }
-                let entry = windows.entry(cid.to_string()).or_default();
-                let pair = (pa.quiet_hours_start, pa.quiet_hours_end);
-                if !entry.contains(&pair) {
-                    entry.push(pair);
-                }
-            }
-            *self.inner.write() = Some(QuietHoursSnapshot {
-                built_at: now_inst,
-                windows,
-            });
+        let fresh = |snapshot: &&QuietHoursSnapshot| {
+            now_inst.saturating_duration_since(snapshot.built_at) < QUIET_HOURS_REFRESH
+        };
+        if let Some(snapshot) = self.inner.read().as_ref().filter(fresh) {
+            return lookup(snapshot);
         }
 
-        let guard = self.inner.read();
-        let Some(snap) = guard.as_ref() else {
-            return false;
+        // Only one sender rebuilds the table. An invalidation between two reads
+        // must never be mistaken for a chat with no quiet hours.
+        let mut guard = self.inner.write();
+        if let Some(snapshot) = guard.as_ref().filter(fresh) {
+            return lookup(snapshot);
+        }
+        let mut windows = HashMap::new();
+        for sub in state.subscriptions.values().filter(|s| s.enabled) {
+            let Some(pa) = sub
+                .post_appearance_settings
+                .as_ref()
+                .filter(|s| s.quiet_hours_enabled)
+            else {
+                continue;
+            };
+            let cid = sub.channel_chat_id.trim();
+            if !cid.is_empty() {
+                merge_quiet_hours(windows.entry(cid.to_string()).or_default(), pa);
+            }
+        }
+        let snapshot = QuietHoursSnapshot {
+            built_at: now_inst,
+            windows,
         };
-        let Some(chat_windows) = snap.windows.get(chat_id.trim()) else {
-            return false;
-        };
-        let hour = now_utc.with_timezone(&dtek_core::time::KYIV_TZ).hour();
-        chat_windows
-            .iter()
-            .any(|&(start, end)| is_within_quiet_hours(hour, start, end))
+        lookup(guard.insert(snapshot))
     }
 
     /// Invalidates the cached snapshot immediately (e.g. after editing post settings).
@@ -844,7 +862,39 @@ impl BotRuntimeState {
 
     /// Publishes an immutable snapshot to all background loops.
     pub fn publish_snapshot(&self) {
-        let _ = self.snapshot_tx.send(Arc::new(self.persistent.clone()));
+        let next = Arc::new(self.persistent.clone());
+        self.snapshot_tx.send_modify(|snapshot| {
+            *snapshot = next;
+            self.quiet_hours.invalidate();
+        });
+    }
+
+    /// A thread-safe reader for queued Telegram actions. Subscribe before the first
+    /// read and keep the overlay locked until both views have been combined.
+    pub fn publication_reader(
+        &self,
+    ) -> impl Fn(&str) -> Option<ChannelSubscriptionState> + Send + Sync + 'static {
+        let snapshots = self.snapshot_tx.subscribe();
+        if self.snapshot_tx.receiver_count() == 1 {
+            // An isolated runtime can have no background receiver yet.
+            self.publish_snapshot();
+        }
+        let revisions = Arc::clone(&self.data_api_revisions);
+        let overlay = Arc::clone(&self.live_overlay);
+        move |id| {
+            if snapshots.has_changed().is_err() {
+                return None;
+            }
+            let changes = overlay.read();
+            let mut sub = snapshots.borrow().subscriptions.get(id)?.clone();
+            let revision = revisions
+                .read()
+                .get(&sub.owner_user_id)
+                .copied()
+                .unwrap_or_default();
+            changes.apply(&mut sub, revision);
+            Some(sub)
+        }
     }
 
     /// Publishes an immutable Data API routing snapshot to all background loops.
@@ -1066,14 +1116,20 @@ impl BotRuntimeState {
                 }
                 StateCommand::PauseMissingChat {
                     subscription_id,
+                    expected_chat,
+                    expected_thread,
+                    reason,
                     reply,
                 } => {
                     let paused = if let Some(sub) =
                         self.persistent.subscriptions.get_mut(&subscription_id)
                     {
-                        if sub.enabled {
+                        if sub.enabled
+                            && sub.channel_chat_id == expected_chat
+                            && sub.message_thread_id == expected_thread
+                        {
                             sub.enabled = false;
-                            sub.last_sync_error = Some(MISSING_TELEGRAM_CHAT_PAUSE_ERROR.into());
+                            sub.last_sync_error = Some(reason.into());
                             sub.last_owner_notified_sync_error = None;
                             sub.updated_at_utc = Utc::now();
                             self.missing_chat_notice_retry_at.remove(&subscription_id);
@@ -1091,14 +1147,17 @@ impl BotRuntimeState {
                         let _ = tx.send(paused);
                     }
                 }
-                StateCommand::MarkMissingChatNotified { subscription_id } => {
+                StateCommand::MarkMissingChatNotified {
+                    subscription_id,
+                    expected_chat,
+                    reason,
+                } => {
                     if let Some(sub) = self.persistent.subscriptions.get_mut(&subscription_id) {
                         if !sub.enabled
-                            && sub.last_sync_error.as_deref()
-                                == Some(MISSING_TELEGRAM_CHAT_PAUSE_ERROR)
+                            && sub.channel_chat_id == expected_chat
+                            && sub.last_sync_error.as_deref() == Some(reason)
                         {
-                            sub.last_owner_notified_sync_error =
-                                Some(MISSING_TELEGRAM_CHAT_PAUSE_ERROR.into());
+                            sub.last_owner_notified_sync_error = Some(reason.into());
                             self.missing_chat_notice_retry_at.remove(&subscription_id);
                             self.state_dirty = true;
                             mutated = true;
@@ -1597,6 +1656,17 @@ impl BotRuntimeState {
     /// Upserts a setup session for `session.user_id` and marks state dirty.
     pub fn upsert_setup_session(&mut self, mut session: SetupSessionState) {
         session.updated_at_utc = Utc::now();
+        if session.setup_attempt.is_none() {
+            let mut attempt = dtek_core::models::SetupAttempt {
+                id: uuid::Uuid::new_v4().simple().to_string(),
+                started_ms: session.updated_at_utc.timestamp_millis(),
+                edited: !session.editing_subscription_id.is_empty(),
+                route: String::new(),
+                recorded: Default::default(),
+            };
+            attempt.via(&session);
+            session.setup_attempt = Some(attempt);
+        }
         self.persistent
             .setup_sessions
             .insert(session.user_id.to_string(), session);
@@ -1672,11 +1742,24 @@ impl BotRuntimeState {
             .and_then(|p| p.telegram_blocked_at_utc)
     }
 
-    /// Migrates legacy blocked-user pause reasons into `user_preferences.telegram_blocked_at_utc`.
     /// Prunes stale `source_sync_regions` entries for regions with zero enabled subscriptions
     /// and removes disabled/deleted/non-source-error subscription IDs from `failing_subscription_ids`.
     pub fn reconcile_source_sync_regions(&mut self) -> bool {
         let mut changed = false;
+        // Older workers promoted pending details of a single building to an outage
+        // of the whole region. An emergency may keep that stale marker indefinitely.
+        let pending = dtek_core::models::DtekAddressLookupResult::PENDING_ADDRESS_DETAILS;
+        let prefix = crate::outage_text::SOURCE_SYNC_ERROR_PREFIX;
+        let legacy = format!("{prefix}{pending}");
+        for sub in self.persistent.subscriptions.values_mut() {
+            if sub.last_sync_error.as_deref() == Some(legacy.as_str()) {
+                sub.last_sync_error = sub
+                    .last_owner_notified_sync_error
+                    .clone()
+                    .filter(|err| err != &legacy);
+                changed = true;
+            }
+        }
         self.persistent.source_sync_regions.retain(|region_id, _| {
             let has_enabled = self
                 .persistent
@@ -1698,6 +1781,40 @@ impl BotRuntimeState {
                 })
             });
             if region.failing_subscription_ids.len() != before {
+                changed = true;
+            }
+            // Do not flush an old pending-address warning after restart. Preserve
+            // the alert if a genuine failure is still affecting other subscriptions.
+            if region.last_error.as_deref() == Some(pending)
+                || region
+                    .pending_alerts
+                    .iter()
+                    .any(|a| !a.is_recovery && a.error == pending)
+            {
+                let remaining = region.failing_subscription_ids.iter().find_map(|id| {
+                    self.persistent
+                        .subscriptions
+                        .get(id)?
+                        .last_sync_error
+                        .as_deref()?
+                        .strip_prefix(prefix)
+                        .map(str::to_owned)
+                });
+                if region.last_error.as_deref() == Some(pending) {
+                    region.last_error = remaining.clone();
+                }
+                region.pending_alerts.retain_mut(|alert| {
+                    if alert.is_recovery || alert.error != pending {
+                        return true;
+                    }
+                    let Some(error) = &remaining else {
+                        return false;
+                    };
+                    alert.error.clone_from(error);
+                    alert.subscription_count = region.failing_subscription_ids.len() as i32;
+                    alert.message = None;
+                    true
+                });
                 changed = true;
             }
             if region.is_unavailable && region.failing_subscription_ids.is_empty() {
@@ -1792,6 +1909,41 @@ pub fn is_subscription_recipient_blocked_in_state(
         }
     }
     false
+}
+
+/// Only definite, chat-level send denials qualify. A failed edit/delete or a rate
+/// limit does not establish loss of permission to publish new messages.
+#[must_use]
+pub fn telegram_publication_pause_reason(
+    status: Option<u16>,
+    text: Option<&str>,
+) -> Option<&'static str> {
+    if is_missing_telegram_chat_error(status, text) {
+        return Some(MISSING_TELEGRAM_CHAT_PAUSE_ERROR);
+    }
+    if !matches!(status, Some(400 | 403)) {
+        return None;
+    }
+    let raw = text?.trim().trim_end_matches('.').to_ascii_lowercase();
+    let desc = raw
+        .strip_prefix("bad request: ")
+        .or_else(|| raw.strip_prefix("forbidden: "))
+        .unwrap_or(&raw);
+    matches!(
+        desc,
+        "need administrator rights in the channel chat"
+            | "need administrator rights in the channel"
+            | "need administrator rights in the chat"
+            | "not enough rights to send text messages to the chat"
+            | "not enough rights to send photos to the chat"
+            | "not enough rights to send messages to the chat"
+            | "bot is not a member of the channel chat"
+            | "bot was kicked from the channel chat"
+            | "bot was kicked from the supergroup chat"
+            | "bot was kicked from the group chat"
+            | "chat_write_forbidden"
+    )
+    .then_some(TELEGRAM_CHAT_RIGHTS_PAUSE_ERROR)
 }
 
 /// Checks if a Telegram API error indicates a missing chat (`400`/`403` `"chat not found"`).
@@ -1901,8 +2053,23 @@ pub fn normalize_bot_state(state: &mut BotPersistentState) {
             sub.message_thread_name = None;
         }
         if let Some(pa) = &mut sub.post_appearance_settings {
-            pa.quiet_hours_start = pa.quiet_hours_start.clamp(0, 23);
-            pa.quiet_hours_end = pa.quiet_hours_end.clamp(0, 23);
+            let had_ranges = !pa.quiet_hours_ranges.is_empty();
+            pa.quiet_hours_ranges.retain(|range| range.is_valid());
+            pa.quiet_hours_ranges.truncate(QuietHoursRange::MAX_RANGES);
+            pa.sync_quiet_hours_legacy();
+            if (had_ranges && pa.quiet_hours_ranges.is_empty())
+                || !(QuietHoursRange {
+                    start: pa.quiet_hours_start,
+                    end: pa.quiet_hours_end,
+                })
+                .is_valid()
+            {
+                // A corrupt record must not silently mute unrelated hours.
+                let defaults = PostAppearanceSettings::default();
+                pa.quiet_hours_enabled = false;
+                pa.quiet_hours_start = defaults.quiet_hours_start;
+                pa.quiet_hours_end = defaults.quiet_hours_end;
+            }
         }
     }
     state
@@ -1914,7 +2081,6 @@ pub fn normalize_bot_state(state: &mut BotPersistentState) {
 mod tests {
     use super::*;
     use chrono::TimeZone;
-    use dtek_core::models::PostAppearanceSettings;
 
     #[test]
     fn state_commands_mutate_and_publish_snapshot() {
@@ -2010,6 +2176,45 @@ mod tests {
         // 09:00 UTC = 12:00 Kyiv -> not quiet!
         let day_time = Utc.with_ymd_and_hms(2026, 6, 1, 9, 0, 0).unwrap();
         assert!(!handle.is_quiet_chat("-100123", day_time));
+    }
+
+    #[test]
+    fn quiet_hours_state_filters_invalid_periods_without_inventing_a_window() {
+        let mut state = BotPersistentState::default();
+        let invalid = QuietHoursRange { start: 14, end: 24 };
+        let valid = QuietHoursRange { start: 13, end: 15 };
+        for (id, ranges) in [
+            ("mixed", vec![invalid, valid]),
+            ("bad", vec![invalid]),
+            ("extra", vec![valid; QuietHoursRange::MAX_RANGES + 1]),
+        ] {
+            state.subscriptions.insert(
+                id.to_string(),
+                ChannelSubscriptionState {
+                    post_appearance_settings: Some(PostAppearanceSettings {
+                        quiet_hours_enabled: true,
+                        quiet_hours_ranges: ranges,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            );
+        }
+        normalize_bot_state(&mut state);
+        let settings = |id: &str| {
+            state.subscriptions[id]
+                .post_appearance_settings
+                .as_ref()
+                .unwrap()
+        };
+        assert_eq!(settings("mixed").quiet_hours_ranges, [valid]);
+        assert_eq!(settings("mixed").quiet_hours_start, valid.start);
+        assert_eq!(settings("mixed").quiet_hours_end, valid.end);
+        assert!(!settings("bad").quiet_hours_enabled);
+        assert_eq!(
+            settings("extra").quiet_hours_ranges.len(),
+            QuietHoursRange::MAX_RANGES
+        );
     }
 
     #[test]
