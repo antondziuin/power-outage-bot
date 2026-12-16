@@ -743,8 +743,8 @@ impl TelegramApiClient {
                 r#"{"remove_keyboard":true}"#.to_owned(),
             ));
         }
-        if let Some(reply_id) = options.reply_to_message_id.filter(|&id| id > 0) {
-            form.push(("reply_to_message_id".to_owned(), reply_id.to_string()));
+        if let Some(reply) = optional_reply_parameters(options.reply_to_message_id) {
+            form.push(("reply_parameters".to_owned(), reply));
         }
         if let Some(thread_id) = options.message_thread_id.filter(|&id| id > 0) {
             form.push(("message_thread_id".to_owned(), thread_id.to_string()));
@@ -3099,6 +3099,13 @@ fn build_plain_text_json_fallback(payload: &Value) -> Option<Value> {
     converted.then_some(Value::Object(plain))
 }
 
+// A previous schedule is only context. Let Telegram deliver the update in
+// the same chat/topic if that post disappeared, without a second send.
+fn optional_reply_parameters(message_id: Option<i32>) -> Option<String> {
+    let id = message_id.filter(|&id| id > 0)?;
+    Some(json!({"message_id": id, "allow_sending_without_reply": true}).to_string())
+}
+
 fn build_send_photo_form(
     request: SendPhotoRequest<'_>,
     disable_notif: bool,
@@ -3120,8 +3127,8 @@ fn build_send_photo_form(
         "disable_notification",
         if disable_notif { "true" } else { "false" }.to_owned(),
     );
-    if let Some(reply_id) = request.reply_to_message_id.filter(|&id| id > 0) {
-        form = form.text("reply_to_message_id", reply_id.to_string());
+    if let Some(reply) = optional_reply_parameters(request.reply_to_message_id) {
+        form = form.text("reply_parameters", reply);
     }
     if let Some(thread_id) = request.message_thread_id.filter(|&id| id > 0) {
         form = form.text("message_thread_id", thread_id.to_string());
@@ -3469,7 +3476,11 @@ mod tests {
                 "1:token",
                 "123",
                 "<b>🏠 Чат <Дім> &amp; Ко</b>",
-                SendTextOptions::default(),
+                SendTextOptions {
+                    reply_to_message_id: Some(321),
+                    message_thread_id: Some(7),
+                    ..Default::default()
+                },
                 SendLane::Interactive,
                 CancellationToken::new(),
             )
@@ -3484,6 +3495,16 @@ mod tests {
         assert_eq!(received.len(), 2);
         let first_body = String::from_utf8_lossy(&received[0].body);
         let second_body = String::from_utf8_lossy(&received[1].body);
+        for req in &received {
+            let fields = url::form_urlencoded::parse(&req.body)
+                .collect::<std::collections::HashMap<_, _>>();
+            assert_eq!(fields["message_thread_id"], "7");
+            assert!(!fields.contains_key("reply_to_message_id"));
+            assert_eq!(
+                serde_json::from_str::<Value>(&fields["reply_parameters"])?,
+                json!({"message_id": 321, "allow_sending_without_reply": true})
+            );
+        }
         assert!(first_body.contains("parse_mode=HTML"));
         assert!(!second_body.contains("parse_mode"));
         assert!(second_body.contains(
@@ -3553,8 +3574,8 @@ mod tests {
                     image_bytes: &[137, 80, 78, 71],
                     caption: "cap2",
                     file_name: "day.png",
-                    reply_to_message_id: None,
-                    message_thread_id: None,
+                    reply_to_message_id: Some(321),
+                    message_thread_id: Some(7),
                     disable_notification: None,
                 },
                 SendLane::Background,
@@ -3569,6 +3590,20 @@ mod tests {
             .ok_or_else(|| anyhow::anyhow!("missing requests"))?;
         assert_eq!(requests.len(), 3);
         assert!(String::from_utf8_lossy(&requests[0].body).contains("day.png"));
+        assert!(!String::from_utf8_lossy(&requests[0].body).contains("reply_parameters"));
+        for req in &requests[1..] {
+            let body = String::from_utf8_lossy(&req.body);
+            assert!(body.contains("name=\"message_thread_id\"\r\n\r\n7\r\n"));
+            assert!(!body.contains("reply_to_message_id"));
+            let reply = body
+                .split_once("name=\"reply_parameters\"\r\n\r\n")
+                .and_then(|(_, part)| part.lines().next())
+                .ok_or_else(|| anyhow::anyhow!("missing photo reply parameters"))?;
+            assert_eq!(
+                serde_json::from_str::<Value>(reply)?,
+                json!({"message_id": 321, "allow_sending_without_reply": true})
+            );
+        }
         let req1 = String::from_utf8_lossy(&requests[1].body);
         assert!(!req1.contains("day.png"));
         assert!(req1.contains("large-id"));

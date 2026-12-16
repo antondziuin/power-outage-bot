@@ -65,6 +65,8 @@ pub(super) fn issue_for(sub: &ChannelSubscriptionState) -> Option<&'static str> 
         Some("Підтвердьте лінію живлення в налаштуваннях графіка.")
     } else if is_obsolete_group_error(error) {
         Some("Група відсутня в оновленому графіку. Виберіть іншу групу.")
+    } else if let Some(notice) = error.and_then(crate::outage_text::publication_error_notice) {
+        Some(notice)
     } else if is_source_sync_error(error)
         || error.is_some_and(|e| e.ends_with("API returned an empty active schedule list."))
     {
@@ -477,6 +479,11 @@ fn schedule_choice(sub: &ChannelSubscriptionState, owned: &[ChannelSubscriptionS
         ""
     };
     let hint = publication_button_hint(sub, owned);
+    let mut suffix = String::new();
+    if !hint.is_empty() {
+        suffix.push_str(" · ");
+        suffix.push_str(&fit_button_label_keeping_end(Some(&hint), 8));
+    }
     let personal = is_chat_with_bot_subscription(sub);
     let chat = if personal {
         if owned.iter().all(is_chat_with_bot_subscription) {
@@ -487,16 +494,21 @@ fn schedule_choice(sub: &ChannelSubscriptionState, owned: &[ChannelSubscriptionS
         .to_string()
     } else {
         let topic = try_build_topic_display_text(sub);
-        fit_chat_button_label(
+        let chat_budget = BUTTON_LABEL_MAX_LENGTH
+            .saturating_sub(button_text_length(status) + button_text_length(&suffix) + 3 + 8)
+            .min(11);
+        let chat = fit_chat_button_label(
             Some(&build_manage_chat_display_name(sub)),
             topic.as_deref(),
             11,
-        )
+        );
+        if topic.is_some() {
+            fit_button_label_keeping_end(Some(&chat), chat_budget)
+        } else {
+            fit_button_label(Some(&chat), chat_budget)
+        }
     };
-    let mut suffix = String::new();
-    if !hint.is_empty() {
-        suffix.push_str(&format!(" · {hint}"));
-    } else if !chat.is_empty() {
+    if !chat.is_empty() {
         suffix.push_str(&format!(" → {chat}"));
     }
     let budget = BUTTON_LABEL_MAX_LENGTH
@@ -835,6 +847,54 @@ mod tests {
             assert!(body.contains("м. Київ"));
         }
         assert_eq!(sub.address_label, "м. Київ, всі групи");
+    }
+
+    #[test]
+    fn schedule_choices_keep_destinations_for_duplicate_connections_and_distinct_lines() {
+        let make = |id: &str, chat: &str| ChannelSubscriptionState {
+            subscription_id: id.into(),
+            owner_user_id: 7,
+            channel_chat_id: chat.into(),
+            channel_display_name: "Наш канал".into(),
+            enabled: true,
+            region_id: "kyiv".into(),
+            street: "вул. Тестова".into(),
+            house: "5".into(),
+            selected_line_id: "1".into(),
+            group_key: Some("GPV2.1".into()),
+            ..Default::default()
+        };
+        let mut owned = [
+            make("a", "7"),
+            make("b", "7"),
+            make("c", "-9"),
+            make("d", "-9"),
+        ];
+        let labels = owned.each_ref().map(|sub| schedule_choice(sub, &owned));
+        for (label, tail) in
+            labels
+                .iter()
+                .zip(["№1 → мені", "№2 → мені", "№1 → Наш канал", "№2 → Наш канал"])
+        {
+            assert!(label.ends_with(tail), "{label}");
+            assert!(button_text_length(label) <= BUTTON_LABEL_MAX_LENGTH);
+        }
+        owned[3].selected_line_id = "2".into();
+        for sub in &owned[2..] {
+            let label = schedule_choice(sub, &owned);
+            assert!(
+                label.contains(&format!("лінія {} → Наш", sub.selected_line_id)),
+                "{label}"
+            );
+            assert!(button_text_length(&label) <= BUTTON_LABEL_MAX_LENGTH);
+        }
+        let cleaned = [owned[0].clone(), owned[2].clone()];
+        assert!(schedule_choice(&cleaned[0], &cleaned).ends_with("5 → мені"));
+        assert!(schedule_choice(&cleaned[1], &cleaned).ends_with("5 → Наш канал"));
+        owned[3].selected_line_id = "1".into();
+        owned[3].message_thread_id = Some(42);
+        assert!(!schedule_choice(&owned[2], &owned).contains('№'));
+        assert!(schedule_choice(&owned[3], &owned).contains("42"));
     }
 
     #[test]

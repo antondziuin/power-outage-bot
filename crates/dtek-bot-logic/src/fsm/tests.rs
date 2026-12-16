@@ -1181,6 +1181,64 @@ async fn channel_link_code_owner_forum_topic_and_authorization_guards() -> TestR
 }
 
 #[tokio::test]
+async fn editing_address_cannot_duplicate_another_subscription_in_the_same_chat() -> TestResult {
+    let (state, harness, ports, config) = make_harness();
+    let uid = 3003;
+    let mut original = make_subscription(
+        "old",
+        uid,
+        "3003",
+        "kyiv",
+        "",
+        "вул. Тестова",
+        "1",
+        "GPV1.1",
+    );
+    original.selected_line_id = "1".into();
+    let mut existing = original.clone();
+    existing.subscription_id = "existing".into();
+    existing.house = "2".into();
+    existing.address_label = "вул. Тестова, 2".into();
+    existing.notify_on_schedule_changes = false;
+    {
+        let mut s = state.borrow_mut();
+        s.persistent.subscriptions.insert("old".into(), original);
+        s.persistent
+            .subscriptions
+            .insert("existing".into(), existing);
+        s.persistent.setup_sessions.insert(
+            uid.to_string(),
+            SetupSessionState {
+                user_id: uid,
+                chat_id: uid,
+                editing_subscription_id: "old".into(),
+                region_id: Some("kyiv".into()),
+                street: Some("вул. Тестова".into()),
+                house: Some("2".into()),
+                setup_line_id: "1".into(),
+                ..Default::default()
+            },
+        );
+    }
+    super::setup_wizard::apply_edited_address(&state, &ports, &config, uid, None).await?;
+    let s = state.borrow();
+    let subs = &s.persistent.subscriptions;
+    assert_eq!(subs.len(), 2);
+    assert_eq!(subs["old"].house, "1");
+    assert!(!subs["existing"].notify_on_schedule_changes);
+    assert!(s.persistent.setup_sessions.is_empty());
+    assert!(harness
+        .telegram
+        .recorded_calls()
+        .iter()
+        .any(|call| matches!(
+            call, RecordedTelegramCall::SendInlineKeyboard { text, .. }
+                if text.contains("Цей графік уже є в цьому чаті")
+        )));
+    Ok(())
+}
+
+#[tokio::test]
 async fn reselecting_an_address_keeps_existing_preferences_and_honors_the_first_choice(
 ) -> TestResult {
     use crate::fsm::setup_wizard::finalize_subscription;

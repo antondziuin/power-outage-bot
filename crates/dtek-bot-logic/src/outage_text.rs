@@ -542,13 +542,29 @@ pub fn is_source_sync_error(error: Option<&str>) -> bool {
         || trimmed.starts_with("Schedule data is unavailable for day")
 }
 
-/// Formats a source error for display to subscription owners.
+/// Keep API descriptions and Unix day keys in diagnostics only.
+pub(crate) fn publication_error_notice(error: &str) -> Option<&'static str> {
+    let detail = error
+        .trim()
+        .strip_prefix("Telegram publish failed for day ")?;
+    if detail.contains("message to be replied not found")
+        || detail.contains("message to be replied to not found")
+    {
+        Some("Попередній допис недоступний. Бот повторить спробу надіслати графік.")
+    } else {
+        Some("Telegram не підтвердив публікацію графіка. Перевірте, чи з’явився допис у чаті.")
+    }
+}
+
+/// Formats a sync error for display to subscription owners.
 #[must_use]
 pub fn describe_sync_error_for_owner(error: &str) -> String {
     if is_source_sync_error(Some(error)) || is_placeholder_scraper_error(Some(error)) {
         SOURCE_UNAVAILABLE_OWNER_NOTICE.to_string()
     } else if let Some(rest) = error.trim().strip_prefix(OBSOLETE_GROUP_ERROR_PREFIX) {
         rest.trim().to_string()
+    } else if let Some(notice) = publication_error_notice(error) {
+        notice.to_string()
     } else {
         error.trim().to_string()
     }
@@ -558,6 +574,18 @@ pub fn describe_sync_error_for_owner(error: &str) -> String {
 mod tests {
     use super::*;
     use chrono::TimeZone;
+
+    #[test]
+    fn publication_errors_do_not_expose_day_keys_or_raw_telegram_errors() {
+        for detail in ["message to be replied not found", "invalid photo"] {
+            let raw = format!("Telegram publish failed for day 1700000000. Bad Request: {detail}");
+            let notice = describe_sync_error_for_owner(&raw);
+            assert!(!notice.contains("1700000000"));
+            assert!(!notice.contains("Bad Request"));
+            assert!(!notice.contains(detail));
+            assert!(notice.contains("графік"));
+        }
+    }
 
     #[test]
     fn outage_info_key_extraction_and_change_detection() {

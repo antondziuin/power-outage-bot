@@ -971,32 +971,45 @@ pub fn find_existing_publication<'a>(
     )
 }
 
+fn same_house_destination(
+    other: &ChannelSubscriptionState,
+    publication: &ChannelSubscriptionState,
+) -> bool {
+    !publication.is_all_groups_subscription
+        && !publication.house.is_empty()
+        && !other.is_all_groups_subscription
+        && !other
+            .subscription_id
+            .eq_ignore_ascii_case(&publication.subscription_id)
+        && is_same_house_target(
+            other,
+            publication.owner_user_id,
+            &publication.channel_chat_id,
+            publication.message_thread_id,
+            &publication.region_id,
+            &publication.city,
+            &publication.street,
+            &publication.house,
+        )
+}
+
+pub(super) fn same_house_line(
+    other: &ChannelSubscriptionState,
+    publication: &ChannelSubscriptionState,
+) -> bool {
+    same_house_destination(other, publication)
+        && publication_line_identity(Some(&other.selected_line_id))
+            == publication_line_identity(Some(&publication.selected_line_id))
+}
+
 #[must_use]
 pub fn publication_button_hint(
     publication: &ChannelSubscriptionState,
     all_owned: &[ChannelSubscriptionState],
 ) -> String {
-    if publication.is_all_groups_subscription || publication.house.is_empty() {
-        return String::new();
-    }
     let siblings: Vec<&ChannelSubscriptionState> = all_owned
         .iter()
-        .filter(|other| {
-            !other.is_all_groups_subscription
-                && !other
-                    .subscription_id
-                    .eq_ignore_ascii_case(&publication.subscription_id)
-                && is_same_house_target(
-                    other,
-                    publication.owner_user_id,
-                    &publication.channel_chat_id,
-                    publication.message_thread_id,
-                    &publication.region_id,
-                    &publication.city,
-                    &publication.street,
-                    &publication.house,
-                )
-        })
+        .filter(|other| same_house_destination(other, publication))
         .collect();
     if siblings.is_empty() {
         return String::new();
@@ -1017,6 +1030,21 @@ pub fn publication_button_hint(
     };
     let group = group_hint(publication);
     let line = publication_line_identity(Some(&publication.selected_line_id));
+    // Older records may point to exactly the same line in the same chat.
+    // Number these connections consistently, even across pages.
+    if siblings
+        .iter()
+        .any(|other| same_house_line(other, publication) && group_hint(other) == group)
+    {
+        let earlier = siblings
+            .iter()
+            .filter(|other| {
+                (other.created_at_utc, &other.subscription_id)
+                    < (publication.created_at_utc, &publication.subscription_id)
+            })
+            .count();
+        return format!("№{}", earlier + 1);
+    }
     let hint = if !line.is_empty()
         && (group.is_empty() || siblings.iter().any(|other| group_hint(other) == group))
     {

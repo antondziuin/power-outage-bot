@@ -3313,16 +3313,6 @@ pub async fn apply_edited_address(
         return Ok(());
     };
 
-    let shared_address = match add_data_api_setup_address(state, ports, config, &session).await {
-        Ok(addr) => addr,
-        Err(err) if err.is_cancelled() => return Err(err),
-        Err(err) => {
-            show_address_edit_retry(state, ports, config, user_id, data_api_failure_text(&err))
-                .await?;
-            return Ok(());
-        }
-    };
-
     let region_name = config.region_display_name(region_id);
     let new_city = session.city.clone().unwrap_or_default();
     let new_street = session.street.clone().unwrap_or_default();
@@ -3352,6 +3342,44 @@ pub async fn apply_edited_address(
     subscription.house = house.to_string();
     let selected_line_changed = subscription.selected_line_id != session.setup_line_id;
     subscription.selected_line_id = session.setup_line_id.clone();
+    // Editing, unlike adding, must never move one connection on top of another.
+    // Resolve this before registering an address or replacing any saved settings.
+    let duplicate = state
+        .borrow()
+        .persistent
+        .subscriptions
+        .values()
+        .find(|other| super::helpers::same_house_line(other, &subscription))
+        .cloned();
+    if let Some(existing) = duplicate {
+        {
+            let mut s = state.borrow_mut();
+            s.persistent.setup_sessions.remove(&user_id.to_string());
+            s.mark_pending_webapp_submission_accepted();
+            s.state_dirty = true;
+        }
+        save_state_snapshot(state, ports, config).await?;
+        return render_manage_chat_actions(
+            state,
+            ports,
+            config,
+            session.chat_id,
+            &existing,
+            edit_message_id,
+            Some("Цей графік уже є в цьому чаті. Попередню адресу залишено без змін."),
+            session.manage_return_list_page,
+        )
+        .await;
+    }
+    let shared_address = match add_data_api_setup_address(state, ports, config, &session).await {
+        Ok(addr) => addr,
+        Err(err) if err.is_cancelled() => return Err(err),
+        Err(err) => {
+            show_address_edit_retry(state, ports, config, user_id, data_api_failure_text(&err))
+                .await?;
+            return Ok(());
+        }
+    };
     if address_changed || selected_line_changed || subscription.line_selection_needs_confirmation {
         subscription.last_confirmed_group_key = None;
         subscription.last_confirmed_line_count = 0;

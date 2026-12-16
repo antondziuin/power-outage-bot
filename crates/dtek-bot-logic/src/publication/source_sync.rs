@@ -1475,11 +1475,12 @@ async fn set_subscription_error(
 
     if changed && sub.owner_user_id > 0 {
         let owner_chat = sub.owner_user_id.to_string();
+        let notice = crate::outage_text::describe_sync_error_for_owner(&normalized);
         let text = format!(
-            "⚠️ Помилка синхронізації для адреси {} ({}): {}",
+            "⚠️ {} ({})\n{}",
             sanitize_for_telegram_html(&sub.address_label),
             sanitize_for_telegram_html(&sub.channel_display_name),
-            sanitize_for_telegram_html(&normalized)
+            sanitize_for_telegram_html(&notice)
         );
         let res = ctx
             .ports
