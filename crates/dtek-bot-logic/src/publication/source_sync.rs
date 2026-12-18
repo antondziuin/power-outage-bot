@@ -520,6 +520,13 @@ pub async fn sync_subscription_batch(
         }
 
         clear_region_no_schedule_info(ctx, &region_id);
+        if ctx.config.bot.status_dashboard_enabled
+            && schedule_root
+                .get("fact")
+                .is_some_and(|f| crate::status::has_groups(f, ctx.now_utc))
+        {
+            crate::status::recover_region(ctx.state, &region_id, ctx.now_utc);
+        }
 
         let mut manual_relevant_json_by_group: HashMap<String, String> = HashMap::new();
         let batch_started = std::time::Instant::now();
@@ -618,6 +625,12 @@ pub async fn sync_subscription_batch(
             }
 
             let lookup = snapshot.address_results.get(&sub.subscription_id);
+            if ctx.config.bot.status_dashboard_enabled
+                && use_api
+                && is_data_api_personal_address(sub)
+            {
+                ctx.state.dashboard.observe(sub, lookup, ctx.now_utc);
+            }
             let reference_schedule = use_api
                 && lookup.is_some_and(|l| {
                     l.success && l.disposition == DtekAddressLookupDisposition::ReferenceOnly
@@ -690,7 +703,9 @@ pub async fn sync_subscription_batch(
                     continue;
                 }
                 report.failed += 1;
-                set_subscription_source_error(ctx, &region_id, sub, err);
+                if !ctx.config.bot.status_dashboard_enabled {
+                    set_subscription_source_error(ctx, &region_id, sub, err);
+                }
                 continue;
             }
 
@@ -1170,6 +1185,7 @@ async fn fetch_routed_region_snapshot(
             match api.get_region(source_id).await {
                 Ok(region) => {
                     let mut by_legacy_key = HashMap::new();
+                    let mut deferred = Vec::new();
                     let mut preferred_groups: HashMap<String, Option<String>> = HashMap::new();
                     let mut preferred_line_ids: HashMap<String, Option<String>> = HashMap::new();
                     let mut previous_line_counts: HashMap<String, i32> = HashMap::new();
@@ -1284,6 +1300,11 @@ async fn fetch_routed_region_snapshot(
                                         status_code: Some(404),
                                         ..
                                     }) => {}
+                                    Err(_) if ctx.config.bot.status_dashboard_enabled => {
+                                        // The regional document is valid. Missing personal data
+                                        // stays local to this lookup; never fail the region.
+                                        deferred.push(sub.subscription_id.clone());
+                                    }
                                     Err(ref err) if is_data_api_rate_limited_error(err) => {
                                         if region_group.len() == 1 {
                                             return DtekRegionSnapshot::failed(format!(
@@ -1303,7 +1324,7 @@ async fn fetch_routed_region_snapshot(
                         }
                     }
 
-                    return crate::data_api::to_legacy_region_snapshot(
+                    let mut result = crate::data_api::to_legacy_region_snapshot(
                         region_id,
                         &region,
                         lookups,
@@ -1318,6 +1339,16 @@ async fn fetch_routed_region_snapshot(
                         },
                         ctx.now_utc,
                     );
+                    for id in deferred {
+                        result.address_results.insert(
+                            id,
+                            dtek_core::models::DtekAddressLookupResult {
+                                disposition: DtekAddressLookupDisposition::Waiting,
+                                ..Default::default()
+                            },
+                        );
+                    }
+                    return result;
                 }
                 Err(err) => {
                     return DtekRegionSnapshot::failed(format!("Data API error: {err}"));
@@ -2015,6 +2046,25 @@ fn seed_source_sync_region(
 ///
 /// Returns the number of admin messages delivered during this flush.
 pub async fn flush_source_sync_alerts(ctx: &PublishContext<'_>) -> BotResult<usize> {
+    if ctx.config.bot.status_dashboard_enabled {
+        if ctx
+            .state
+            .snapshot()
+            .source_sync_regions
+            .values()
+            .any(|r| !r.pending_alerts.is_empty())
+        {
+            let _ = ctx.state.post(StateCommand::MutateSourceSyncRegion {
+                mutate: Box::new(|state| {
+                    for r in state.source_sync_regions.values_mut() {
+                        r.pending_alerts.clear();
+                    }
+                    true
+                }),
+            });
+        }
+        return Ok(0);
+    }
     let admin_ids: Vec<i64> = {
         let mut seen = HashSet::new();
         ctx.config

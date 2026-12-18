@@ -572,6 +572,8 @@ pub struct TelegramChannelOutageBotOptions {
     pub dtek_protection_cooldown_minutes: i32,
     pub dtek_max_protection_cooldown_minutes: i32,
     pub source_sync_alert_delay_minutes: i32,
+    pub status_dashboard_enabled: bool,
+    pub publish_community_status: bool,
     pub session_timeout_minutes: i32,
     pub setup_web_app_enabled: bool,
     pub setup_web_app_url: String,
@@ -675,6 +677,8 @@ impl Default for TelegramChannelOutageBotOptions {
             dtek_protection_cooldown_minutes: 5,
             dtek_max_protection_cooldown_minutes: 30,
             source_sync_alert_delay_minutes: 60,
+            status_dashboard_enabled: false,
+            publish_community_status: false,
             session_timeout_minutes: 120,
             setup_web_app_enabled: false,
             setup_web_app_url: String::new(),
@@ -824,6 +828,8 @@ impl TelegramChannelOutageBotOptions {
             "SourceSyncAlertDelayMinutes",
             &mut opts.source_sync_alert_delay_minutes,
         )?;
+        section.bind_bool("StatusDashboardEnabled", &mut opts.status_dashboard_enabled)?;
+        section.bind_bool("PublishCommunityStatus", &mut opts.publish_community_status)?;
         section.bind_i32("SessionTimeoutMinutes", &mut opts.session_timeout_minutes)?;
         section.bind_bool("SetupWebAppEnabled", &mut opts.setup_web_app_enabled)?;
         section.bind_string("SetupWebAppUrl", &mut opts.setup_web_app_url);

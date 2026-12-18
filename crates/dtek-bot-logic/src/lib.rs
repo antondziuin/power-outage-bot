@@ -18,4 +18,5 @@ pub mod polling;
 pub mod ports;
 pub mod publication;
 pub mod state;
+mod status;
 pub mod test_doubles;

@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="uk"><meta charset="utf-8">
+<style>
+*{box-sizing:border-box}
+body{margin:0;width:1000px;background:#fff;color:#132b3c;font:600 32px/1.18 "Segoe UI",Arial,sans-serif;font-variant-numeric:tabular-nums}
+header{background:#102b3b;color:white;padding:32px 42px 33px}
+.top,.title,footer,.brand,.badge,.slot{display:flex;align-items:center}
+.top,.title,footer{justify-content:space-between}
+.top{font-size:25px;color:#d2e1e8;font-weight:500}
+.brand{font-weight:700;gap:14px;color:#fff}
+svg{width:43px;height:43px}
+.title{margin-top:18px;font-size:51px;letter-spacing:-1.4px;font-weight:700}
+.badge{font-size:27px;color:#84ebc4;letter-spacing:0;gap:12px}
+.badge:before{content:"";width:15px;height:15px;background:currentColor;border-radius:50%;box-shadow:0 0 0 6px #ffffff13}
+.badge.warn{color:#ffcd7f}
+main{padding:0 42px}
+.row{display:grid;align-items:center;grid-template-columns:45% 32% 23%;height:65px;border-bottom:2px solid #e6edf1}
+.row:last-child{border-bottom:0}
+.row.labels{height:64px;color:#567080;font-size:24px;font-weight:600}
+.row>:last-child{text-align:right}
+.slot{gap:11px;font-size:28px;font-weight:600;color:#097356}
+.slot:before{content:"";height:14px;width:14px;border-radius:50%;background:#15ab7e;flex:none}
+.slot.wait{color:#9c5706}
+.slot.wait:before{background:#ec9d2c;border-radius:3px;transform:rotate(45deg)}
+.slot.off{color:#b33443}
+.slot.off:before{border-radius:2px;background:#d14554}
+.time{font-weight:600;letter-spacing:.2px}
+.long{font-size:23px}
+footer{padding:25px 42px;background:#eef5f8;font-size:24px;font-weight:500;color:#385768}
+</style>
+<body>
+<header>
+<div class="top"><div class="brand"><svg viewBox="0 0 44 44"><rect width="44" height="44" rx="13" fill="#8ceccb"/><path d="M25 5 10 25h11l-2 14 15-22H23Z" fill="#102b3b"/></svg>Статус бота</div><span>{{stamp}} · Київ</span></div>
+<div class="title">Графіки за групами<div class="badge {{health}}">{{summary}}</div></div>
+</header>
+<main>
+<div class="row labels"><span>Регіон</span><span>Графік</span><span>Отримано</span></div>
+{{rows}}
+</main>
+<footer><span>Час останнього отримання графіка</span><span>Кожні 15 хв</span></footer>
+</body></html>

@@ -589,6 +589,17 @@ pub trait ScheduleCollectorPort: Send + Sync {
 /// Schedule PNG renderer port (`dtek-render` `chrome-headless-shell` CDP only, ADR-003).
 #[async_trait]
 pub trait DayRendererPort: Send + Sync {
+    async fn render_status(
+        &self,
+        _html: String,
+        _options: &TelegramChannelOutageBotOptions,
+        _base: &Path,
+    ) -> BotResult<Vec<u8>> {
+        Err(crate::error::BotLogicError::Render(
+            "No status renderer".into(),
+        ))
+    }
+
     /// None lets a text-only renderer fall back to a caption correction.
     async fn render_withdrawal(
         &self,

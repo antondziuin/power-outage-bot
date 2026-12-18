@@ -80,6 +80,7 @@ pub enum RecordedTelegramCall {
         message_id: i32,
     },
     SendPhoto {
+        thread_id: Option<i32>,
         chat_id: String,
         file_name: String,
         caption: String,
@@ -435,6 +436,7 @@ impl TelegramPort for MockTelegramPort {
             return Ok(fail);
         }
         self.calls.lock().push(RecordedTelegramCall::SendPhoto {
+            thread_id: request.message_thread_id,
             chat_id: request.chat_id,
             file_name: request.file_name,
             caption: request.caption,

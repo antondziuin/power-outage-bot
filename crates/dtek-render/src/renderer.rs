@@ -388,16 +388,6 @@ impl DayTemplateRenderer {
         base: &Path,
         cancel: CancellationToken,
     ) -> Result<Vec<u8>> {
-        let linked = self.linked_cancel(&cancel);
-        let token = linked.token();
-        let pool = self.get_browser_pool(options, base, token.clone()).await?;
-        let lease = pool.acquire_browser(token.clone()).await?;
-        let Some(browser) = lease.browser() else {
-            lease.close().await;
-            return Err(RenderError::TargetClosed(
-                "No browser for withdrawal notice".into(),
-            ));
-        };
         let html = format!(
             r#"<!doctype html><html lang="uk"><meta charset="utf-8">
 <style>
@@ -409,9 +399,31 @@ h1{{font-size:46px;line-height:1.25;margin:21px 0 12px}}p{{margin:0;color:#49617
 </style><main><header><i></i>Миколаївська область · {}</header><h1>Графік знято з публікації</h1><p>Попередні години відключень не підтверджені.</p></main></html>"#,
             day.format("%d.%m.%Y")
         );
+        self.render_card(html, 320, options, base, cancel).await
+    }
+
+    /// Render self-contained cards in the isolated sandbox.
+    pub async fn render_card(
+        &self,
+        html: String,
+        height: u32,
+        options: &DayRenderOptions,
+        base: &Path,
+        cancel: CancellationToken,
+    ) -> Result<Vec<u8>> {
+        let linked = self.linked_cancel(&cancel);
+        let token = linked.token();
+        let pool = self.get_browser_pool(options, base, token.clone()).await?;
+        let lease = pool.acquire_browser(token.clone()).await?;
+        let Some(browser) = lease.browser() else {
+            lease.close().await;
+            return Err(RenderError::TargetClosed(
+                "No browser for status card".into(),
+            ));
+        };
         let vp = ViewportParams {
             width: 1000,
-            height: 320,
+            height,
             scale: 1.0,
             timeout: Duration::from_secs(options.render_timeout_seconds.max(5)),
         };

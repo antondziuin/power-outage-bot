@@ -275,6 +275,7 @@ pub struct StateHandle {
     live_overlay: Arc<RwLock<LivePublicationOverlay>>,
     schedule_change_epoch: Arc<AtomicU64>,
     scoped_change_epochs: Arc<RwLock<ScopedChangeEpochs>>,
+    pub(crate) dashboard: Arc<crate::status::Observations>,
     confirmed_reference_addresses: Arc<parking_lot::Mutex<HashSet<(i64, i64)>>>,
 }
 
@@ -757,6 +758,7 @@ impl BotRuntimeState {
             live_overlay: Arc::clone(&live_overlay),
             schedule_change_epoch: Arc::new(AtomicU64::new(1)),
             scoped_change_epochs: Arc::new(RwLock::new(ScopedChangeEpochs::default())),
+            dashboard: Arc::default(),
             confirmed_reference_addresses: Arc::new(parking_lot::Mutex::new(HashSet::new())),
         };
 

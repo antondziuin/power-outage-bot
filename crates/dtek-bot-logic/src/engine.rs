@@ -376,6 +376,38 @@ impl BotEngine {
         let regional_coordinator = Arc::new(AsyncMutex::new(RegionalWatchCoordinator::new()));
         let shared_cooldowns = Arc::new(ChatCooldownTracker::new());
 
+        if self.config.bot.enabled
+            && self.config.bot.status_dashboard_enabled
+            && self.config.bot.publish_community_status
+        {
+            let ports = self.ports.clone();
+            let config = self.config.clone();
+            let state = self.state_handle.clone();
+            let token = cancel.clone();
+            tasks.spawn(async move {
+                let mut timer = tokio::time::interval(Duration::from_secs(900));
+                timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tokio::select! {
+                        () = token.cancelled() => break,
+                        _ = timer.tick() => {}
+                    }
+                    let result = tokio::time::timeout(
+                        Duration::from_secs(120),
+                        crate::status::publish(&ports, &config, &state),
+                    )
+                    .await;
+                    match result {
+                        Ok(Ok(())) => tracing::info!("Community status updated"),
+                        Ok(Err(e)) => {
+                            tracing::warn!(kind = e.kind_name(), "Community status update failed")
+                        }
+                        Err(_) => tracing::warn!("Community status update timed out"),
+                    }
+                }
+            });
+        }
+
         // 1. ScheduledSync loop
         {
             let ports = self.ports.clone();

@@ -45,6 +45,12 @@ Telegram Mini App:
 
 Operators can enable third-party voice transcription and address lookup. Audio may go to AssemblyAI or through OpenRouter, and the text of a query may contain an address. Review privacy and cost settings before enabling these features.
 
+### Public schedule status
+
+In `TelegramChannelOutageBot`, enable `StatusDashboardEnabled` to separate group schedules from building lookups and suppress private source failure and recovery alerts to administrators. Also enable `PublishCommunityStatus` to publish the dashboard. Both settings default to off.
+
+Configure the community Updates topic and grant the bot permission to post and pin photos. The worker needs access to its schedule sources and Chromium. It silently pins one post and replaces the image every 15 minutes. Times show the last successful schedule retrieval in Kyiv time. If Telegram does not confirm a send, check the topic and the `community_status_post` record before publishing again.
+
 ## Prerequisites
 
 - **Rust** (`rust-toolchain.toml` pins `1.100.0` with `clippy` and `rustfmt`)
