@@ -55,8 +55,6 @@
       "zhytomyr": "https://github.com/yaroslav2901/OE_OUTAGE_DATA/blob/main/data/Zhytomyroblenergo.json",
       "vinnytsia": "https://github.com/oldevnet/eos_ua/blob/main/data/Vinnytsiaoblenerho.json",
       "volyn": "https://github.com/oldevnet/eos_ua/blob/main/data/Volynoblenerho.json",
-      "kirovohrad": "https://github.com/oldevnet/eos_ua/blob/main/data/Kirovohradoblenerho.json",
-      "mykolaiv_eos": "https://github.com/oldevnet/eos_ua/blob/main/data/Mykolaivoblenerho.json",
       "sumy": "https://github.com/oldevnet/eos_ua/blob/main/data/Sumyoblenerho.json",
       "chernivtsi": "https://github.com/oldevnet/eos_ua/blob/main/data/Chernivtsioblenerho.json"
     },
@@ -81,8 +79,6 @@
       "zhytomyr": "Житомирська обл.",
       "vinnytsia": "Вінницька обл.",
       "volyn": "Волинська обл.",
-      "kirovohrad": "Кіровоградська обл.",
-      "mykolaiv_eos": "Миколаївська обл. (eos_ua)",
       "sumy": "Сумська обл.",
       "chernivtsi": "Чернівецька обл."
     },
