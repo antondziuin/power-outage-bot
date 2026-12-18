@@ -29,7 +29,7 @@ Telegram Mini App:
 
 ## Key Features
 
-- Enable Power API to select [eos_ua](https://github.com/oldevnet/eos_ua) schedules for Vinnytsia, Volyn, Sumy and Chernivtsi. Choose queue 1–12 for Chernivtsi. Keep only the direct mykolaiv_obl feed for Mykolaiv. Use eos-mykolaiv and eos-kirovohrad for comparison in the API and exclude them from the bot allowlist. An empty day in an aggregator does not confirm cancellation.
+- For Mykolaiv use mykolaiv_obl with https://off.energy.mk.ua/ in the bot and Mini App. The operator supplies the queue and address catalog. Keep all six [eos_ua](https://github.com/oldevnet/eos_ua) feeds in Power API for comparison and out of the bot configuration and allowlist until verified.
 - Track an address, a single queue, or selected queues in a region. Set an optional timer to remove emergency alerts.
 - Ask about an outage by text or voice in a private chat. The assistant checks the saved address or queue and offers a choice when several match.
 - Choose frames or underlines for schedule changes and optionally list the changed intervals below the schedule.

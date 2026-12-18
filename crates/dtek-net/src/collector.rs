@@ -520,11 +520,18 @@ impl ScheduleCollector for CompositeScheduleCollector {
     }
 }
 
-/// WebApp `AddressCollector` routing:
-/// 1. OE schedule-only regions -> Ukrainian schedule-only message (or Data API for groups).
-/// 2. `options.data_api_enabled == true` -> `DataApiAddressClient` (never touches suppliers).
-/// 3. `is_mykolaiv_source(source_url)` -> `MykolaivClient` (respecting `DtekRequestCoordinator`).
-/// 4. Otherwise -> pluggable `AddressCollector` (defaulting to `DirectDtekScraperPlaceholder`).
+// The central integration catalog serves DTEK and schedule-only feeds,
+// but not the native Mykolaiv adapter. Only the configured operator origin
+// may use the existing proxy-backed native path when Data API is enabled.
+fn use_catalog_api(enabled: bool, region: &str, source: &str) -> bool {
+    enabled
+        && !(region.eq_ignore_ascii_case("mykolaiv_obl")
+            && source
+                .trim_end_matches('/')
+                .eq_ignore_ascii_case("https://off.energy.mk.ua"))
+}
+
+/// Routes Mini App queries to the integration catalog or the native operator client.
 pub struct CompositeAddressCollector {
     data_api: DataApiAddressClient,
     mykolaiv: MykolaivClient,
@@ -573,7 +580,7 @@ impl AddressCollector for CompositeAddressCollector {
         if is_oe_region(Some(region_id)) {
             return Ok(StreetCatalogResult::failed(SCHEDULE_ONLY_WEBAPP_MESSAGE));
         }
-        if options.data_api_enabled {
+        if use_catalog_api(options.data_api_enabled, region_id, source_url) {
             return Ok(self
                 .data_api
                 .fetch_street_catalog(region_id, options, cancel)
@@ -606,7 +613,7 @@ impl AddressCollector for CompositeAddressCollector {
         if is_oe_region(Some(region_id)) {
             return Ok(ValueCandidatesResult::failed(SCHEDULE_ONLY_WEBAPP_MESSAGE));
         }
-        if options.data_api_enabled {
+        if use_catalog_api(options.data_api_enabled, region_id, source_url) {
             return Ok(self
                 .data_api
                 .fetch_city_candidates(region_id, options, cancel)
@@ -638,7 +645,7 @@ impl AddressCollector for CompositeAddressCollector {
         if is_oe_region(Some(query.region_id)) {
             return Ok(ValueCandidatesResult::failed(SCHEDULE_ONLY_WEBAPP_MESSAGE));
         }
-        if options.data_api_enabled {
+        if use_catalog_api(options.data_api_enabled, query.region_id, query.source_url) {
             return Ok(self
                 .data_api
                 .fetch_street_candidates(
@@ -683,7 +690,7 @@ impl AddressCollector for CompositeAddressCollector {
         if is_oe_region(Some(query.region_id)) {
             return Ok(HouseCandidatesResult::failed(SCHEDULE_ONLY_WEBAPP_MESSAGE));
         }
-        if options.data_api_enabled {
+        if use_catalog_api(options.data_api_enabled, query.region_id, query.source_url) {
             return Ok(self
                 .data_api
                 .fetch_house_candidates(
@@ -736,7 +743,7 @@ impl AddressCollector for CompositeAddressCollector {
                 OE_GROUP_REQUIRES_DATA_API_MESSAGE,
             ));
         }
-        if options.data_api_enabled {
+        if use_catalog_api(options.data_api_enabled, region_id, source_url) {
             return Ok(self
                 .data_api
                 .fetch_group_candidates(region_id, options, cancel)
@@ -769,7 +776,11 @@ impl AddressCollector for CompositeAddressCollector {
                 SCHEDULE_ONLY_WEBAPP_MESSAGE,
             )));
         }
-        if request.options.data_api_enabled {
+        if use_catalog_api(
+            request.options.data_api_enabled,
+            request.region_id,
+            request.source_url,
+        ) {
             return Ok(self
                 .data_api
                 .resolve_address_group(
@@ -891,6 +902,30 @@ mod tests {
             } if region_id == "kyiv"
         ));
         Ok(())
+    }
+
+    #[test]
+    fn only_native_mykolaiv_bypasses_the_central_catalog() {
+        let url = "https://off.energy.mk.ua/";
+        assert!(!use_catalog_api(true, "mykolaiv_obl", url));
+        assert!(!use_catalog_api(
+            true,
+            "MYKOLAIV_OBL",
+            "https://off.energy.mk.ua"
+        ));
+        assert!(use_catalog_api(true, "mykolaiv_eos", url));
+        assert!(use_catalog_api(true, "kyiv", url));
+        assert!(use_catalog_api(
+            true,
+            "mykolaiv_obl",
+            "https://off.energy.mk.ua.invalid/"
+        ));
+        assert!(use_catalog_api(
+            true,
+            "mykolaiv_obl",
+            "http://off.energy.mk.ua/"
+        ));
+        assert!(!use_catalog_api(false, "kyiv", url));
     }
 
     #[tokio::test]
