@@ -461,7 +461,7 @@ impl MykolaivClient {
             ));
         }
 
-        let mut day_schedules: BTreeMap<i64, BTreeMap<String, BTreeMap<String, String>>> =
+        let mut day_schedules: BTreeMap<i64, BTreeMap<String, BTreeMap<String, &'static str>>> =
             BTreeMap::new();
         let mut update_timestamp_utc: Option<DateTime<Utc>> = None;
 
@@ -506,18 +506,16 @@ impl MykolaivClient {
                         return Err(CollectorError::Mykolaiv("Unknown schedule slot.".into()));
                     }
                     let group_key = normalize_group_key(&format!("GPV{}", queue_name.trim()));
-                    let slot_states = day_by_group
-                        .entry(group_key)
-                        .or_insert_with(|| init_slot_states(&sorted_slots));
-
+                    // Leave gaps unset until all rows arrive. An explicit ENABLE must
+                    // override POSSIBLE_OUTAGE, while a missing row must not.
+                    let slot_states = day_by_group.entry(group_key).or_default();
                     let slot_key = series.time_series_id.to_string();
-                    let current_state = slot_states
-                        .get(&slot_key)
-                        .map(String::as_str)
-                        .unwrap_or("yes");
                     let next_state = map_series_state(series.r#type.as_deref());
-                    if state_priority(next_state) >= state_priority(current_state) {
-                        slot_states.insert(slot_key, next_state.to_string());
+                    if slot_states
+                        .get(&slot_key)
+                        .is_none_or(|current| state_priority(next_state) >= state_priority(current))
+                    {
+                        slot_states.insert(slot_key, next_state);
                     }
 
                     if let Some(updated) = series
@@ -563,9 +561,7 @@ impl MykolaivClient {
                     .entry(group_key.clone())
                     .or_insert_with(|| init_slot_states(&sorted_slots));
                 for slot in &sorted_slots {
-                    slot_states
-                        .entry(slot.id.to_string())
-                        .or_insert_with(|| "yes".to_string());
+                    slot_states.entry(slot.id.to_string()).or_insert("yes");
                 }
             }
         }
@@ -608,7 +604,12 @@ impl MykolaivClient {
             for (group_key, slots) in day_map {
                 let mut slots_obj = Map::new();
                 for (slot_id, state) in slots {
-                    slots_obj.insert(slot_id, Value::String(state));
+                    let token = if state == "possible_outage" {
+                        "maybe"
+                    } else {
+                        state
+                    };
+                    slots_obj.insert(slot_id, Value::String(token.to_string()));
                 }
                 groups_obj.insert(group_key, Value::Object(slots_obj));
             }
@@ -2176,10 +2177,10 @@ fn build_group_label(group_key: &str) -> String {
     group_key.to_string()
 }
 
-fn init_slot_states(slots: &[MykolaivTimeSeriesDto]) -> BTreeMap<String, String> {
+fn init_slot_states(slots: &[MykolaivTimeSeriesDto]) -> BTreeMap<String, &'static str> {
     slots
         .iter()
-        .map(|slot| (slot.id.to_string(), "yes".to_string()))
+        .map(|slot| (slot.id.to_string(), "yes"))
         .collect()
 }
 
@@ -2192,6 +2193,8 @@ fn map_series_state(source_state: Option<&str>) -> &'static str {
         "SURE_OFF" | "OFF" | "ACTUAL_OFF" | "CURRENT_OFF" | "PLANNED_OFF" | "ACTIVE_OUTAGE"
         | "CURRENT_OUTAGE" | "OUTAGE" => return "no",
         "PROBABLY_OFF" | "POSSIBLE_OFF" | "POSSIBLE_SUPPLY" => return "maybe",
+        // The operator publishes this underneath more specific entries for the same slot.
+        "POSSIBLE_OUTAGE" => return "possible_outage",
         "ENABLE" | "ON" | "POWER_ON" => return "yes",
         _ => {}
     }
@@ -2219,7 +2222,7 @@ fn state_priority(state: &str) -> i32 {
         "maybe" => 3,
         "unknown" => 2,
         "yes" => 1,
-        _ => 0,
+        _ => 0, // possible_outage
     }
 }
 
@@ -2437,6 +2440,14 @@ mod tests {
     }
 
     async fn mock_single_slot_schedule(active: Value) -> MockServer {
+        mock_schedule(
+            active,
+            json!([{ "id": 1, "start": "00:00", "end": "00:30" }]),
+        )
+        .await
+    }
+
+    async fn mock_schedule(active: Value, slots: Value) -> MockServer {
         let server = MockServer::start().await;
 
         Mock::given(method("GET"))
@@ -2458,9 +2469,7 @@ mod tests {
             .await;
         Mock::given(method("GET"))
             .and(path("/api/schedule/time-series"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
-                { "id": 1, "start": "00:00", "end": "00:30" }
-            ])))
+            .respond_with(ResponseTemplate::new(200).set_body_json(slots))
             .mount(&server)
             .await;
         Mock::given(method("GET"))
@@ -2469,6 +2478,63 @@ mod tests {
             .mount(&server)
             .await;
         server
+    }
+
+    #[tokio::test]
+    async fn possible_outage_is_a_fallback_and_keeps_the_day_readable() -> anyhow::Result<()> {
+        use dtek_core::display::ScheduleCaptionBuilder;
+
+        let now = DateTime::parse_from_rfc3339("2026-12-18T16:40:10Z")?.with_timezone(&Utc);
+        let day = to_kyiv_day_epoch(now);
+        let clock = |i: i32| format!("{:02}:{:02}:00", i / 2 % 24, i % 2 * 30);
+        let slots: Vec<_> = (1..=48)
+            .map(|i| json!({"id":i, "start":clock(i-1), "end":clock(i)}))
+            .collect();
+        let cell =
+            |slot, kind: &str| json!({"outage_queue_id":31, "time_series_id":slot, "type":kind});
+        // As in the 18 December feed, possible windows overlap the detailed plan.
+        let mut series = vec![
+            cell(1, "PROBABLY_OFF"),
+            cell(2, "OFF"),
+            cell(3, "SURE_OFF"),
+            cell(4, "ENABLE"),
+        ];
+        series.extend((1..=5).map(|i| cell(i, "POSSIBLE_OUTAGE")));
+        series.push(cell(48, "POSSIBLE_OUTAGE"));
+        for _ in 0..2 {
+            let active = json!([{"from":"2026-12-17T22:00:00Z", "series":series}]);
+            let server = mock_schedule(active, json!(slots)).await;
+            let client = MykolaivClient::with_http_client(test_http()?, MockClock::new(now), None);
+            let raw = client
+                .fetch_schedule_json(
+                    "mykolaiv_obl",
+                    &server.uri(),
+                    None,
+                    15,
+                    &CancellationToken::new(),
+                )
+                .await?;
+            let mut root: Value = serde_json::from_str(&raw)?;
+            let cells = ScheduleCaptionBuilder::build_half_hour_cells(&root, "GPV3.2", day);
+            assert_eq!(cells, format!("21102{}2", "0".repeat(42)));
+            let caption = |root: &Value| {
+                ScheduleCaptionBuilder::build_all_groups(
+                    root,
+                    day,
+                    None,
+                    "Миколаївська обл.",
+                    KYIV_TZ,
+                    None,
+                )
+            };
+            let built = caption(&root);
+            assert!(built.has_complete_schedule && built.has_scheduled_outages);
+            assert!(!built.caption.contains("Не вдалося прочитати"));
+            root["fact"]["data"][day.to_string()]["GPV3.2"]["5"] = json!("unknown");
+            assert!(caption(&root).caption.contains("Не вдалося прочитати"));
+            series.reverse();
+        }
+        Ok(())
     }
 
     #[tokio::test]
