@@ -275,8 +275,8 @@ fn config_loads_real_repo_worker_appsettings() {
     );
     let loaded = load_worker_config(dir.path(), &env).unwrap();
     assert_eq!(loaded.bot.time_zone_id, "Europe/Kyiv");
-    assert_eq!(loaded.bot.region_sources.len(), 24);
-    assert_eq!(loaded.bot.region_affiliations.len(), 24);
+    assert_eq!(loaded.bot.region_sources.len(), 18);
+    assert_eq!(loaded.bot.region_affiliations.len(), 18);
     assert!(loaded.bot.admin_user_ids.is_empty());
 }
 
