@@ -122,6 +122,22 @@ pub(crate) enum PowerQuestion {
 }
 
 impl PowerQuestion {
+    pub(crate) fn storage_key(self) -> Option<&'static str> {
+        match self {
+            Self::Next => Some("next"),
+            Self::Restore => Some("restore"),
+            Self::Current => None,
+        }
+    }
+
+    pub(crate) fn from_storage_key(key: Option<&str>) -> Self {
+        match key {
+            Some("next") => Self::Next,
+            Some("restore") => Self::Restore,
+            _ => Self::Current,
+        }
+    }
+
     pub(crate) fn parse(question: &str) -> Self {
         if OUTAGE_END_RE.is_match(question) {
             Self::Restore

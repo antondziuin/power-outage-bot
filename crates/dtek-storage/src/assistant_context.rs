@@ -24,6 +24,7 @@ pub struct AssistantStoredContext {
     pub requested_date: Option<NaiveDate>,
     pub schedule_intent: bool,
     pub power_status_intent: bool,
+    pub power_focus: Option<String>,
     pub pending_group: Option<String>,
     pub pending_address_query: Option<String>,
 }
@@ -58,6 +59,8 @@ struct AssistantStoredContextWire {
     requested_date: Option<NaiveDate>,
     schedule_intent: bool,
     power_status_intent: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    power_focus: Option<String>,
     pending_group: Option<String>,
     #[serde(default)]
     pending_address_query: Option<String>,
@@ -84,6 +87,7 @@ impl From<&AssistantStoredContext> for AssistantStoredContextWire {
             requested_date: v.requested_date,
             schedule_intent: v.schedule_intent,
             power_status_intent: v.power_status_intent,
+            power_focus: v.power_focus.clone(),
             pending_group: v.pending_group.clone(),
             pending_address_query: v.pending_address_query.clone(),
         }
@@ -111,6 +115,7 @@ impl From<AssistantStoredContextWire> for AssistantStoredContext {
             requested_date: w.requested_date,
             schedule_intent: w.schedule_intent,
             power_status_intent: w.power_status_intent,
+            power_focus: w.power_focus,
             pending_group: w.pending_group,
             pending_address_query: w.pending_address_query,
         }

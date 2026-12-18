@@ -2429,6 +2429,10 @@ impl PowerMcpAssistantClient {
                 session.requested_day = stored.requested_date.map(AssistantRequestedDay::new);
                 session.schedule_intent = stored.schedule_intent;
                 session.power_status_intent = stored.power_status_intent;
+                if session.power_status_intent {
+                    session.power_focus =
+                        PowerQuestion::from_storage_key(stored.power_focus.as_deref());
+                }
                 session.pending_group = stored.pending_group;
                 session.pending_address_query = stored.pending_address_query;
                 session.last_used = stored.updated_at;
@@ -2471,6 +2475,11 @@ impl PowerMcpAssistantClient {
             requested_date: session.requested_day.map(|d| d.date),
             schedule_intent: session.schedule_intent,
             power_status_intent: session.power_status_intent,
+            power_focus: if session.power_status_intent {
+                session.power_focus.storage_key().map(str::to_owned)
+            } else {
+                None
+            },
             pending_group: session.pending_group.clone(),
             pending_address_query: session.pending_address_query.clone(),
         };

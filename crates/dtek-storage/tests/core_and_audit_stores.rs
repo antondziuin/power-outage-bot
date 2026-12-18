@@ -1629,7 +1629,8 @@ async fn house_outage_reminders_metrics_and_assistant_context() {
         source_label: Some("ДТЕК Київ".to_owned()),
         requested_date: NaiveDate::from_ymd_opt(2026, 11, 8),
         schedule_intent: true,
-        power_status_intent: false,
+        power_status_intent: true,
+        power_focus: Some("next".to_owned()),
         pending_group: None,
         pending_address_query: None,
     };

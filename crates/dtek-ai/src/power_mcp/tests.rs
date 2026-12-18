@@ -1212,6 +1212,63 @@ async fn operator_contacts_guardrail_replaces_fabricated_phone_with_verified_dir
 }
 
 #[tokio::test]
+async fn durable_power_focus_survives_client_restart() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("context.db");
+    let now = Utc.with_ymd_and_hms(2026, 4, 20, 8, 0, 0).unwrap();
+    let make_client = || {
+        PowerMcpAssistantClient::for_wiremock_tests(
+            TestClock::new(now),
+            Arc::new(AssistantConversationContextStore),
+        )
+        .unwrap()
+    };
+
+    let client = make_client();
+    let mut before = Conversation::new(now);
+    before.scope = Some("test-scope".to_owned());
+    before.power_status_intent = true;
+    before.power_focus = PowerQuestion::Restore;
+    client
+        .persist_stored_context(&before, &path, 555, Duration::from_secs(3600))
+        .await;
+
+    let mut after = Conversation::new(now);
+    make_client()
+        .restore_stored_context(
+            &mut after,
+            &path,
+            555,
+            "test-scope",
+            now,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(after.power_status_intent);
+    assert_eq!(after.power_focus, PowerQuestion::Restore);
+
+    // Legacy readers/writers may omit the new field. Restore the old default.
+    before.power_focus = PowerQuestion::Current;
+    client
+        .persist_stored_context(&before, &path, 555, Duration::from_secs(3600))
+        .await;
+    make_client()
+        .restore_stored_context(
+            &mut after,
+            &path,
+            555,
+            "test-scope",
+            now,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(after.power_status_intent);
+    assert_eq!(after.power_focus, PowerQuestion::Current);
+}
+
+#[tokio::test]
 async fn durable_structured_context_survives_client_restart_and_respects_reset_and_scope() {
     let dir = TempDir::new().unwrap();
     let openai_server = MockServer::start().await;
