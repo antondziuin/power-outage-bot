@@ -497,7 +497,7 @@
 
     function groupLabels(groupKeys) {
         return Array.isArray(groupKeys)
-            ? groupKeys.filter(key => typeof key === 'string' && /^GPV\d{1,4}\.\d{1,4}$/.test(key)).slice(0, 240).map(key => key.slice(3)) : [];
+            ? groupKeys.filter(key => typeof key === 'string' && /^GPV(?:\d{1,4}\.\d{1,4}|[1-9]|1[0-2])$/.test(key)).slice(0, 240).map(key => key.slice(3)) : [];
     }
 
     // The native catalog contains twelve illustrative groups. Fill the protected

@@ -88,9 +88,11 @@ impl PostAppearanceWebAppUpdate {
             || settings.selected_group_keys.iter().any(|k| {
                 let valid =
                     |n: &str| (1..=4).contains(&n.len()) && n.bytes().all(|c| c.is_ascii_digit());
-                !k.strip_prefix("GPV")
-                    .and_then(|rest| rest.split_once('.'))
-                    .is_some_and(|(a, b)| valid(a) && valid(b))
+                !dtek_core::regions::is_whole_queue(k)
+                    && !k
+                        .strip_prefix("GPV")
+                        .and_then(|rest| rest.split_once('.'))
+                        .is_some_and(|(a, b)| valid(a) && valid(b))
             })
         {
             return None;
@@ -1136,7 +1138,8 @@ pub async fn apply_manage_appearance_preset(
                                 | "imgcon"
                                 | "imgcmp"
                                 | "imgbolt"
-                                | "imgcln" | "imgtim"
+                                | "imgcln"
+                                | "imgtim"
                                 | "imgagn"
                                 | "imgday"
                                 | "imgrad"

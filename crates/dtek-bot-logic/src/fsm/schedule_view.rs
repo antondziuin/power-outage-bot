@@ -355,6 +355,8 @@ fn add_source_and_history(
     let origin = source.and_then(|s| s.schedule_source.as_ref());
     let default_name = if supports_address_collection(Some(&sub.region_id)) {
         "ДТЕК"
+    } else if source_id_for_region(&sub.region_id).is_some_and(|id| id.starts_with("eos-")) {
+        "eos_ua"
     } else if is_oe_region(Some(&sub.region_id)) {
         "OE_OUTAGE_DATA"
     } else if sub.region_id == "mykolaiv_obl" {

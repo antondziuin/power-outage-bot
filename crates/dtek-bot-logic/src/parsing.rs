@@ -542,6 +542,22 @@ pub fn try_read_current_setup_view_payload(
 
 // ── Group, Channel Link, Address & Text helpers ──────────────────────────────
 
+/// Only Chernivtsi publishes whole queues. A bare number elsewhere remains a search prefix.
+#[must_use]
+pub fn normalize_region_group(region: &str, input: &str) -> Option<String> {
+    if !region.eq_ignore_ascii_case("chernivtsi") {
+        return try_normalize_manual_group_key(input);
+    }
+    let upper = input.trim().to_uppercase();
+    let number = ["GPV", "ГРУПА", "ЧЕРГА"]
+        .iter()
+        .find_map(|prefix| upper.strip_prefix(prefix))
+        .unwrap_or(&upper)
+        .trim();
+    let key = format!("GPV{number}");
+    dtek_core::regions::is_whole_queue(&key).then_some(key)
+}
+
 /// Normalizes a manual group input (`"3.2"`, `"GPV 3.2"`, `"Група 3.2"`, `"Черга 3.2"`) to `"GPV3.2"`.
 #[must_use]
 pub fn try_normalize_manual_group_key(input: &str) -> Option<String> {
@@ -950,6 +966,16 @@ mod tests {
             try_normalize_manual_group_key("Черга 1.1"),
             Some("GPV1.1".into())
         );
+        for input in ["12", "GPV12", "Черга 12"] {
+            assert_eq!(
+                normalize_region_group("chernivtsi", input).as_deref(),
+                Some("GPV12")
+            );
+            assert!(normalize_region_group("lviv", input).is_none());
+        }
+        for input in ["0", "13", "01", "1.2", "GPV"] {
+            assert!(normalize_region_group("chernivtsi", input).is_none());
+        }
         assert!(is_strict_gpv_key("GPV12.3"));
         assert!(!is_strict_gpv_key("GPV0.1"));
         assert_eq!(

@@ -1,4 +1,4 @@
-/// A schedule-only regional supplier collected centrally from `OE_OUTAGE_DATA`.
+/// A schedule-only regional supplier collected centrally from eos_ua or `OE_OUTAGE_DATA`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct OeOutageRegion {
     pub region_id: &'static str,
@@ -7,8 +7,8 @@ pub struct OeOutageRegion {
     pub source_url: &'static str,
 }
 
-/// All 12 OE_OUTAGE_DATA regions matching `Shared/OeOutageRegions.cs`.
-pub const OE_OUTAGE_REGIONS: [OeOutageRegion; 12] = [
+/// Central schedule feeds. Native Mykolaiv subscriptions keep their existing route.
+pub const OE_OUTAGE_REGIONS: [OeOutageRegion; 18] = [
     OeOutageRegion {
         region_id: "cherkasy",
         source_id: "oe-cherkasy",
@@ -81,9 +81,45 @@ pub const OE_OUTAGE_REGIONS: [OeOutageRegion; 12] = [
         display_name: "Житомирська обл.",
         source_url: "https://github.com/yaroslav2901/OE_OUTAGE_DATA/blob/main/data/Zhytomyroblenergo.json",
     },
+    OeOutageRegion {
+        region_id: "vinnytsia",
+        source_id: "eos-vinnytsia",
+        display_name: "Вінницька обл.",
+        source_url: "https://github.com/oldevnet/eos_ua/blob/main/data/Vinnytsiaoblenerho.json",
+    },
+    OeOutageRegion {
+        region_id: "volyn",
+        source_id: "eos-volyn",
+        display_name: "Волинська обл.",
+        source_url: "https://github.com/oldevnet/eos_ua/blob/main/data/Volynoblenerho.json",
+    },
+    OeOutageRegion {
+        region_id: "kirovohrad",
+        source_id: "eos-kirovohrad",
+        display_name: "Кіровоградська обл.",
+        source_url: "https://github.com/oldevnet/eos_ua/blob/main/data/Kirovohradoblenerho.json",
+    },
+    OeOutageRegion {
+        region_id: "mykolaiv_eos",
+        source_id: "eos-mykolaiv",
+        display_name: "Миколаївська обл. (eos_ua)",
+        source_url: "https://github.com/oldevnet/eos_ua/blob/main/data/Mykolaivoblenerho.json",
+    },
+    OeOutageRegion {
+        region_id: "sumy",
+        source_id: "eos-sumy",
+        display_name: "Сумська обл.",
+        source_url: "https://github.com/oldevnet/eos_ua/blob/main/data/Sumyoblenerho.json",
+    },
+    OeOutageRegion {
+        region_id: "chernivtsi",
+        source_id: "eos-chernivtsi",
+        display_name: "Чернівецька обл.",
+        source_url: "https://github.com/oldevnet/eos_ua/blob/main/data/Chernivtsioblenerho.json",
+    },
 ];
 
-/// Looks up an `OE_OUTAGE_DATA` region by its case-insensitive region identifier.
+/// Looks up a schedule-only region by its case-insensitive region identifier.
 pub fn try_get_oe_region(region_id: Option<&str>) -> Option<&'static OeOutageRegion> {
     let trimmed = region_id?.trim();
     if trimmed.is_empty() {
@@ -94,9 +130,18 @@ pub fn try_get_oe_region(region_id: Option<&str>) -> Option<&'static OeOutageReg
         .find(|region| region.region_id.eq_ignore_ascii_case(trimmed))
 }
 
-/// Returns `true` when `region_id` identifies one of the 12 OE_OUTAGE_DATA regions.
+/// Returns `true` when `region_id` identifies a schedule-only region.
 pub fn is_oe_region(region_id: Option<&str>) -> bool {
     try_get_oe_region(region_id).is_some()
+}
+
+/// Canonical keys for the twelve whole queues in the Chernivtsi feed.
+#[must_use]
+pub fn is_whole_queue(key: &str) -> bool {
+    matches!(
+        key.strip_prefix("GPV").map(str::as_bytes),
+        Some([b'1'..=b'9'] | [b'1', b'0'..=b'2'])
+    )
 }
 
 /// These operators keep retired queue numbers in the preset even after changing

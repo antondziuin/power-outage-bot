@@ -404,6 +404,9 @@ pub fn build_schedule_reminder_text(
 /// Extracts `"3.2"` from `"GPV3.2"` or `"Група 3.2"`.
 #[must_use]
 pub fn try_extract_group_number(value: Option<&str>) -> Option<String> {
+    if let Some(key) = value.filter(|key| dtek_core::regions::is_whole_queue(key)) {
+        return Some(key[3..].into());
+    }
     let normalized = try_normalize_manual_group_key(value?)?;
     normalized.strip_prefix("GPV").map(str::to_string)
 }

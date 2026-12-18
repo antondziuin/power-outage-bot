@@ -1177,7 +1177,7 @@
 
     function previewGroupLabel() {
         const label = subscriptionMeta?.groupLabel || subscriptionMeta?.groupKey || '';
-        return label.trim().replace(/^(?:(?:GPV|Група|Черга)\s*)?(\d+\.\d+)$/i, 'Група $1');
+        return label.trim().replace(/^(?:(?:GPV|Група|Черга)\s*)?(\d+\.\d+|[1-9]|1[0-2])$/i, 'Група $1');
     }
 
     function publicAddressLabel(groupShownSeparately = false) {

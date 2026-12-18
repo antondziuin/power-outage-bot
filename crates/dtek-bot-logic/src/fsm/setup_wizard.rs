@@ -2775,7 +2775,7 @@ async fn show_group_picker(
     let query = input.trim();
     if !query.is_empty() {
         // A complete number (8.1) must not also select 18.1, 28.1 and 38.1.
-        if let Some(key) = try_normalize_manual_group_key(query) {
+        if let Some(key) = crate::parsing::normalize_region_group(region_id, query) {
             groups.retain(|group| group.eq_ignore_ascii_case(&key));
         } else {
             groups.retain(|group| contains_ci(Some(group), query));
@@ -4493,7 +4493,7 @@ async fn handle_setup_step_internal(
                     ports,
                     config,
                     user_id,
-                    Some("Для редагування адреси оберіть регіон із пошуком будинку. Графік OE_OUTAGE_DATA можна додати окремо за групою."),
+                    Some("Для редагування адреси оберіть регіон із пошуком будинку. Регіональний графік можна додати окремо за групою."),
                 )
                 .await;
             }

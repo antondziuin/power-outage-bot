@@ -7,7 +7,7 @@ use serde_json::Value;
 /// Compiled regex matching valid GPV keys like `GPV1.1` or `GPV10.2`.
 static GPV_KEY_REGEX: LazyLock<Regex> = LazyLock::new(|| {
     // INFALLIBLE: static ASCII regex pattern is verified at compile/test time.
-    match Regex::new(r"(?i)^GPV\d+\.\d+$") {
+    match Regex::new(r"(?i)^GPV(?:\d+\.\d+|[1-9]|1[0-2])$") {
         Ok(re) => re,
         Err(_) => unreachable!("static GPV_KEY_REGEX failed to compile"),
     }

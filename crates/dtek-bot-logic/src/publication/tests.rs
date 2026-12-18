@@ -2112,6 +2112,13 @@ fn schedule_version_stamp_parses_oe_and_dtek_and_ignores_mykolaiv_and_future() {
         Some(Utc.with_ymd_and_hms(2026, 6, 1, 9, 45, 0).unwrap())
     );
 
+    let mut eos = oe_ok.clone();
+    eos["preset"]["schedule_source"]["name"] = json!("eos_ua");
+    assert_eq!(
+        read_schedule_version_stamp(&eos, None, KYIV_TZ, now),
+        Some(Utc.with_ymd_and_hms(2026, 6, 1, 9, 45, 0).unwrap())
+    );
+
     let oe_no_offset = json!({
         "preset": {
             "schedule_source": {

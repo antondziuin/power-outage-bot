@@ -921,7 +921,12 @@ fn plan_reminders(
     tz: Tz,
     now_utc: DateTime<Utc>,
 ) -> Vec<ScheduleReminderOccurrence> {
-    if !is_valid_gpv_group(group) {
+    let valid = if publication.region_id == "chernivtsi" {
+        crate::regions::is_whole_queue(group)
+    } else {
+        is_valid_gpv_group(group)
+    };
+    if !valid {
         return Vec::new();
     }
     let Some(slots_obj) = slot_definitions.as_object() else {
@@ -1106,11 +1111,18 @@ fn recent_timestamp(text: Option<&str>, now_utc: DateTime<Utc>) -> bool {
 /// dates and retain names from a previous numbering scheme.
 #[must_use]
 pub fn active_group_keys(source_id: &str, fact: &Value, preset: &Value) -> Vec<String> {
+    let valid = |key: &str| {
+        if source_id == "eos-chernivtsi" {
+            crate::regions::is_whole_queue(key)
+        } else {
+            is_valid_gpv_group(key)
+        }
+    };
     let mut groups = Vec::new();
     if let Some(days) = fact.get("data").and_then(Value::as_object) {
         for day in days.values().filter_map(Value::as_object) {
             for (key, hours) in day {
-                if is_valid_gpv_group(key) && hours.as_object().is_some_and(|h| !h.is_empty()) {
+                if valid(key) && hours.as_object().is_some_and(|h| !h.is_empty()) {
                     groups.push(key.clone());
                 }
             }
@@ -1118,7 +1130,7 @@ pub fn active_group_keys(source_id: &str, fact: &Value, preset: &Value) -> Vec<S
     }
     if groups.is_empty() && !crate::regions::needs_published_groups(source_id) {
         if let Some(names) = preset.get("sch_names").and_then(Value::as_object) {
-            groups.extend(names.keys().filter(|key| is_valid_gpv_group(key)).cloned());
+            groups.extend(names.keys().filter(|key| valid(key)).cloned());
         }
     }
     groups.sort_unstable_by(|a, b| crate::comparers::compare_outage_groups(a, b));

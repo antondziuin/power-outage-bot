@@ -992,7 +992,7 @@ fn normalize_state(state: &str) -> &'static str {
 
 fn is_gpv_key(name: &str) -> bool {
     static GPV_RE: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"\AGPV\d+\.\d+\z").ok());
-    GPV_RE.as_ref().is_some_and(|re| re.is_match(name))
+    dtek_core::regions::is_whole_queue(name) || GPV_RE.as_ref().is_some_and(|re| re.is_match(name))
 }
 
 fn group_major(group: &str) -> i32 {

@@ -773,15 +773,16 @@ async fn handle_setup_webapp_data(
                 .await?;
             return Ok(());
         }
-        let Some(normalized_group) =
-            try_normalize_manual_group_key(payload.group_key.as_deref().unwrap_or(""))
-        else {
+        let Some(normalized_group) = crate::parsing::normalize_region_group(
+            &region_id,
+            payload.group_key.as_deref().unwrap_or(""),
+        ) else {
             send_navigation_failure(
                 state,
                 ports,
                 config,
                 session.chat_id,
-                "Web App передав невірну групу. Оберіть групу зі списку або введіть у форматі 3.2.",
+                "Web App передав невірну групу. Оберіть групу зі списку для цього регіону.",
             )
             .await?;
             return Ok(());
@@ -1075,7 +1076,8 @@ async fn handle_subscription_settings_webapp_data(
         && has_post_appearance_changed(
             previous_appearance.as_ref(),
             subscription.post_appearance_settings.as_ref(),
-        ) {
+        )
+    {
         Some(queue_template_refresh(state, ports, config, &subscription).await)
     } else {
         None

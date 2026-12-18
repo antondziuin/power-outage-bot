@@ -31,7 +31,7 @@
     const keys = Object.keys(data?.preset?.data || {});
     const factKeys = Object.keys((data?.fact?.data && data?.fact?.today != null && data.fact.data[String(data.fact.today)]) || {});
     const merged = [...new Set([...factKeys, ...keys])];
-    const firstGpv = merged.find(k => /^GPV\d+\.\d+$/.test(k));
+    const firstGpv = merged.find(k => /^GPV(?:\d+\.\d+|[1-9]|1[0-2])$/.test(k));
     return firstGpv || 'GPV1.2';
   }
 
@@ -357,8 +357,8 @@
         if (label) {
           label = label.replace(/^(?:Черга|Група)\b\s*/i, 'Група: ');
         } else if (gpvKey) {
-          const m = String(gpvKey).match(/^GPV(\d+)\.(\d+)$/);
-          if (m) label = `Група: ${m[1]}.${m[2]}`;
+          const m = String(gpvKey).match(/^GPV(\d+\.\d+|[1-9]|1[0-2])$/);
+          if (m) label = `Група: ${m[1]}`;
         }
         if (label) {
           let badge = h1.querySelector('.group-badge');
@@ -588,7 +588,7 @@
     // Determine target epoch and the set of groups present
     const epochStr = (targetEpoch != null) ? String(targetEpoch) : ((fact && fact.today != null) ? String(fact.today) : null);
     const dayObj = (epochStr && fact && fact.data) ? fact.data[epochStr] : null;
-    const gpvKeys = dayObj ? Object.keys(dayObj).filter(k => /^GPV\d+\.\d+$/.test(k)).sort((a, b) => {
+    const gpvKeys = dayObj ? Object.keys(dayObj).filter(k => /^GPV(?:\d+\.\d+|[1-9]|1[0-2])$/.test(k)).sort((a, b) => {
       const pa = a.match(/\d+|\.|/g)?.join('') || '';
       const pb = b.match(/\d+|\.|/g)?.join('') || '';
       return pa.localeCompare(pb, 'en', { numeric: true });
@@ -720,7 +720,7 @@
     // Determine target epoch and the set of groups present
     const epochStr = (targetEpoch != null) ? String(targetEpoch) : ((fact && fact.today != null) ? String(fact.today) : null);
     const dayObj = (epochStr && fact && fact.data) ? fact.data[epochStr] : null;
-    const gpvKeys = dayObj ? Object.keys(dayObj).filter(k => /^GPV\d+\.\d+$/.test(k)).sort((a, b) => {
+    const gpvKeys = dayObj ? Object.keys(dayObj).filter(k => /^GPV(?:\d+\.\d+|[1-9]|1[0-2])$/.test(k)).sort((a, b) => {
       const pa = a.match(/\d+|\.|/g)?.join('') || '';
       const pb = b.match(/\d+|\.|/g)?.join('') || '';
       return pa.localeCompare(pb, 'en', { numeric: true });
@@ -986,7 +986,7 @@
     const schNames = preset?.sch_names || {};
     let groupLabel = String(schNames[gpvKey] || '').trim();
     if (!groupLabel && gpvKey) {
-      const m = String(gpvKey).match(/^GPV(\d+\.\d+)$/);
+      const m = String(gpvKey).match(/^GPV(\d+\.\d+|[1-9]|1[0-2])$/);
       groupLabel = m ? `Група ${m[1]}` : String(gpvKey);
     }
     if (!groupLabel) groupLabel = 'Група не визначена';
@@ -1392,8 +1392,8 @@
   function extractGroupNumber(gpvKey, names) {
     // Return string like "1.2" from GPV1.2 or from the sch_names label
     if (gpvKey) {
-      const m = String(gpvKey).match(/^GPV(\d+)\.(\d+)$/);
-      if (m) return `${m[1]}.${m[2]}`;
+      const m = String(gpvKey).match(/^GPV(\d+\.\d+|[1-9]|1[0-2])$/);
+      if (m) return `${m[1]}`;
     }
     const label = names && gpvKey ? names[gpvKey] : '';
     if (label) {

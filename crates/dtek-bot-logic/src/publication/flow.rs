@@ -1750,7 +1750,10 @@ fn parse_schedule_source_update(root: &Value, tz: Tz) -> Option<DateTime<Utc>> {
         .and_then(|p| p.get("schedule_source"))
         .and_then(Value::as_object)
     {
-        if source.get("name").and_then(Value::as_str) == Some("OE_OUTAGE_DATA") {
+        if matches!(
+            source.get("name").and_then(Value::as_str),
+            Some("OE_OUTAGE_DATA" | "eos_ua")
+        ) {
             let updated = source
                 .get("updated_at")
                 .and_then(Value::as_str)

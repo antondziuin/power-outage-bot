@@ -453,6 +453,7 @@ const extractGroupNumber = (value) => {
     .toUpperCase()
     .replace(/^(?:ГРУПА|ЧЕРГА)\s*/i, '')
     .replace(/^GPV\s*/i, '');
+  if (/^(?:[1-9]|1[0-2])$/.test(normalized)) return normalized;
   const match = normalized.match(/^(\d+)\.(\d+)$/);
   if (!match) {
     return '';
@@ -474,7 +475,8 @@ const formatGroupDropdownLabel = (value) => {
 
 const normalizeManualGroupKey = (value) => {
   const groupNumber = extractGroupNumber(value);
-  if (!groupNumber) {
+  const wholeQueue = state.regionId === 'chernivtsi';
+  if (!groupNumber || wholeQueue === groupNumber.includes('.')) {
     return '';
   }
 
@@ -1375,6 +1377,7 @@ const applyRegionSelection = (regionId) => {
   }
 
   state.regionId = region.id;
+  groupInput.placeholder = region.id === 'chernivtsi' ? 'Черга від 1 до 12' : 'Наприклад, 3.2';
   state.requiresCity = !!region.requiresCity;
   if (!supportsAddressSelection()) state.mode = 'group';
   modeSelect.value = state.mode;
@@ -2067,7 +2070,9 @@ const submitGroupModeSelection = async () => {
     setStatus(
       state.requiresCity && !state.city
         ? 'Спочатку оберіть населений пункт зі списку, потім групу.'
-        : 'Оберіть групу або введіть у форматі 3.2.',
+        : state.regionId === 'chernivtsi'
+          ? 'Оберіть чергу або введіть її номер від 1 до 12.'
+          : 'Оберіть групу або введіть у форматі 3.2.',
       true);
     return;
   }

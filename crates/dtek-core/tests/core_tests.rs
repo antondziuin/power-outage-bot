@@ -275,8 +275,8 @@ fn config_loads_real_repo_worker_appsettings() {
     );
     let loaded = load_worker_config(dir.path(), &env).unwrap();
     assert_eq!(loaded.bot.time_zone_id, "Europe/Kyiv");
-    assert_eq!(loaded.bot.region_sources.len(), 18);
-    assert_eq!(loaded.bot.region_affiliations.len(), 18);
+    assert_eq!(loaded.bot.region_sources.len(), 24);
+    assert_eq!(loaded.bot.region_affiliations.len(), 24);
     assert!(loaded.bot.admin_user_ids.is_empty());
 }
 
@@ -580,8 +580,29 @@ fn time_kyiv_dst_spring_gap_and_autumn_overlap() {
 // ============================================================================
 
 #[test]
+fn chernivtsi_uses_numbered_queues_in_both_pickers() {
+    let fact = serde_json::json!({"data":{"123":{"GPV12":{"1":"no"}, "GPV2":{"1":"yes"}, "GPV13":{"1":"no"}, "GPV1.1":{"1":"no"}}}});
+    let groups = |id| dtek_core::schedule::active_group_keys(id, &fact, &serde_json::Value::Null);
+    assert_eq!(groups("eos-chernivtsi"), ["GPV2", "GPV12"]);
+    assert_eq!(groups("eos-volyn"), ["GPV1.1"]);
+}
+
+#[test]
 fn regions_and_comparers_match_csharp() {
-    assert_eq!(OE_OUTAGE_REGIONS.len(), 12);
+    assert_eq!(OE_OUTAGE_REGIONS.len(), 18);
+    for region in OE_OUTAGE_REGIONS {
+        assert_eq!(
+            source_id_for_region(region.region_id),
+            Some(region.source_id)
+        );
+        assert_eq!(
+            webapp_source_id_for_region(region.region_id),
+            Some(region.source_id)
+        );
+        assert!(!supports_address_collection(Some(region.region_id)));
+    }
+    assert_eq!(source_id_for_region("mykolaiv_eos"), Some("eos-mykolaiv"));
+    assert_eq!(source_id_for_region("chernivtsi"), Some("eos-chernivtsi"));
     assert!(is_oe_region(Some("IVANO-FRANKIVSK")));
     assert_eq!(
         try_get_oe_region(Some("lviv")).unwrap().source_id,

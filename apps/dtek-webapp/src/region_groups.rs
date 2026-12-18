@@ -139,7 +139,11 @@ async fn load_groups(fetcher: GroupFetcherFn, region: String) -> Option<Vec<Stri
             let mut seen = HashSet::new();
             let mut groups: Vec<String> = raw_keys
                 .into_iter()
-                .filter(|k| STRICT_GPV_REGEX.is_match(k) && seen.insert(k.clone()))
+                .filter(|k| {
+                    (STRICT_GPV_REGEX.is_match(k)
+                        || (region == "chernivtsi" && dtek_core::regions::is_whole_queue(k)))
+                        && seen.insert(k.clone())
+                })
                 .collect();
             groups.sort_by(|a, b| compare_gpv_keys(a, b));
             groups.truncate(MAXIMUM_GROUPS);

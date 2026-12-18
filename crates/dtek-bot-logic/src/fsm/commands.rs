@@ -30,11 +30,11 @@ use crate::fsm::navigation::{
     navigate_to_manage_list, navigate_to_settings, retire_post_appearance_launches,
     return_to_main_menu, schedule_count, send_main_menu, show_navigation_screen,
 };
-use crate::fsm::setup_wizard::{get_active_setup_callback_message_id, start_setup};
 use crate::fsm::schedule_view::{issue_for, overview_address};
+use crate::fsm::setup_wizard::{get_active_setup_callback_message_id, start_setup};
 use crate::outage_text::build_manual_group_label;
 use crate::parsing::{
-    build_manage_target_payload, sanitize_for_telegram_html, try_normalize_manual_group_key,
+    build_manage_target_payload, normalize_region_group, sanitize_for_telegram_html,
     MAIN_MENU_NEW_BUTTON, MAIN_MENU_SCHEDULES_BUTTON, MAIN_MENU_SCHEDULE_BUTTON,
 };
 use crate::ports::{BotPorts, BotRuntimeConfig, InlineButton};
@@ -519,13 +519,18 @@ async fn handle_setgroup_command(
         return Ok(());
     }
 
-    let Some(normalized_group) = try_normalize_manual_group_key(group_input) else {
+    let Some(normalized_group) = normalize_region_group(&subscription.region_id, group_input)
+    else {
         let _ = send_private_text_safe(
             state,
             ports,
             config,
             chat_id,
-            "Не вдалося розпізнати групу. Введіть у форматі 3.2 або 1.1.",
+            if subscription.region_id == "chernivtsi" {
+                "Введіть номер черги від 1 до 12."
+            } else {
+                "Не вдалося розпізнати групу. Введіть у форматі 3.2 або 1.1."
+            },
             false,
         )
         .await?;

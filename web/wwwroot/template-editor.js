@@ -1102,7 +1102,7 @@
             state.previewMeta = { isAllGroupsSubscription: data.scope === 'region', groupKey: meta.groupKey || 'GPV1.1',
                 groupLabel: meta.groupLabel || '', addressLabel: typeof meta.addressLabel === 'string' ? meta.addressLabel : '' };
             const groups = data.scope === 'region' && Array.isArray(meta.groupKeys)
-                ? meta.groupKeys.filter(key => typeof key === 'string' && /^GPV\d{1,4}\.\d{1,4}$/.test(key)).slice(0, 240) : [];
+                ? meta.groupKeys.filter(key => typeof key === 'string' && /^GPV(?:\d{1,4}\.\d{1,4}|[1-9]|1[0-2])$/.test(key)).slice(0, 240) : [];
             state.regionGroups = groups.length ? groups : null;
             $('botBindingLabel').textContent = [meta.addressLabel || meta.groupLabel || meta.groupKey, meta.destinationLabel].filter(Boolean).join(' · ') || 'Шаблон у боті';
             $('botBindingLabel').textContent += (data.scope !== 'region' ? '' : state.regionGroups

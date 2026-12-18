@@ -108,7 +108,13 @@
       "ternopil": "https://github.com/yaroslav2901/OE_OUTAGE_DATA/blob/main/data/Ternopiloblenerho.json",
       "zakarpattia": "https://github.com/yaroslav2901/OE_OUTAGE_DATA/blob/main/data/Zakarpattiaoblenerho.json",
       "zaporizhzhia": "https://github.com/yaroslav2901/OE_OUTAGE_DATA/blob/main/data/Zaporizhzhiaoblenergo.json",
-      "zhytomyr": "https://github.com/yaroslav2901/OE_OUTAGE_DATA/blob/main/data/Zhytomyroblenergo.json"
+      "zhytomyr": "https://github.com/yaroslav2901/OE_OUTAGE_DATA/blob/main/data/Zhytomyroblenergo.json",
+      "vinnytsia": "https://github.com/oldevnet/eos_ua/blob/main/data/Vinnytsiaoblenerho.json",
+      "volyn": "https://github.com/oldevnet/eos_ua/blob/main/data/Volynoblenerho.json",
+      "kirovohrad": "https://github.com/oldevnet/eos_ua/blob/main/data/Kirovohradoblenerho.json",
+      "mykolaiv_eos": "https://github.com/oldevnet/eos_ua/blob/main/data/Mykolaivoblenerho.json",
+      "sumy": "https://github.com/oldevnet/eos_ua/blob/main/data/Sumyoblenerho.json",
+      "chernivtsi": "https://github.com/oldevnet/eos_ua/blob/main/data/Chernivtsioblenerho.json"
     },
     "RegionAffiliations": {
       "kyiv": "м. Київ",
@@ -128,7 +134,13 @@
       "ternopil": "Тернопільська обл.",
       "zakarpattia": "Закарпатська обл.",
       "zaporizhzhia": "Запорізька обл.",
-      "zhytomyr": "Житомирська обл."
+      "zhytomyr": "Житомирська обл.",
+      "vinnytsia": "Вінницька обл.",
+      "volyn": "Волинська обл.",
+      "kirovohrad": "Кіровоградська обл.",
+      "mykolaiv_eos": "Миколаївська обл. (eos_ua)",
+      "sumy": "Сумська обл.",
+      "chernivtsi": "Чернівецька обл."
     },
     "RegionsWithoutCity": [
       "kyiv",
