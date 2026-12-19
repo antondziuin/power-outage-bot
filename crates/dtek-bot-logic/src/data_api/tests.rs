@@ -1298,13 +1298,15 @@ async fn address_sync_waits_for_each_reason_and_removes_warning_on_recovery() ->
         (1, "stale", 0),
         (26, "ok", 0),
         (60, "stale", 0),
+        // The batch adds real elapsed processing time to its clock. Straddle
+        // each boundary by a second here, and test equality on the pure timer.
         (1859, "stale", 0),
-        (1860, "stale", 1),
-        (1861, "ok", 2),
+        (1861, "stale", 1),
+        (1862, "ok", 2),
         (1900, "missing", 2),
         (2199, "missing", 2),
-        (2200, "missing", 3),
-        (2201, "ok", 4),
+        (2201, "missing", 3),
+        (2202, "ok", 4),
     ] {
         let mut address = row.clone();
         if issue == "stale" {
@@ -1348,10 +1350,10 @@ async fn address_sync_waits_for_each_reason_and_removes_warning_on_recovery() ->
                 .count(),
             1
         );
-        if second == 1860 {
+        if second == 1861 {
             assert!(captions[0].contains("Не вдалося оновити дані адреси"));
         }
-        if second == 2200 {
+        if second == 2201 {
             assert!(captions[2].contains("Оператор не вказав групу"));
         }
     }
