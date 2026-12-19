@@ -727,6 +727,9 @@ pub struct DtekAddressLookupResult {
     pub success: bool,
     pub error: Option<String>,
     pub disposition: DtekAddressLookupDisposition,
+    /// Fresh operator response explicitly lacks a group for the selected address/line.
+    #[serde(skip)]
+    pub group_not_reported: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub data_status: Option<DtekDataApiDataStatus>,
 }

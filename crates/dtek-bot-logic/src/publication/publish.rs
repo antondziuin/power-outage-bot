@@ -616,6 +616,24 @@ pub async fn publish_today_and_tomorrow(
             && previous_summary_norm != current_summary_norm
             && DayCaptionBuildResult::strip_status(previous_summary_norm)
                 == DayCaptionBuildResult::strip_status(current_summary_norm);
+        // Hold only a status change. Do not advance any published hash, summary
+        // or image baseline until Telegram has a reason to receive an update.
+        if caption_build.reference_only
+            && schedule_root["referenceReason"] == "pending"
+            && !published_group_changed
+            && !template_changed
+            && message_state.as_ref().is_some_and(|ms| {
+                ms.pending_publish_operation_key.as_deref().is_none_or(str::is_empty)
+                    && (ms.message_id > 0 || is_no_outages_notice_content_hash(Some(&ms.content_hash)))
+                    && is_schedule_hash_equivalent(
+                        previous_schedule_hash.as_deref(),
+                        &schedule_hash,
+                        &legacy_schedule_hash,
+                    )
+            })
+        {
+            continue;
+        }
         // Elapsed-slot correction guard: keep delivered message if future slots didn't change.
         if confirmed
             && !trust_changed_only

@@ -623,6 +623,98 @@ async fn personal_publish_then_caption_only_edit_vs_photo_rerender_with_delete_o
 }
 
 #[tokio::test]
+async fn reference_grace_preserves_baseline_but_publishes_changed_hours_immediately() {
+    let harness = MockBotHarness::new();
+    let ports = harness.ports();
+    let cfg = sample_config();
+    let cooldowns = ChatCooldownTracker::new();
+    let (mut runtime, handle) = BotRuntimeState::new();
+    let now = Utc.with_ymd_and_hms(2026, 6, 1, 9, 0, 0).unwrap();
+    let day = local_day_epoch(now.date_naive(), KYIV_TZ);
+    let key = day.to_string();
+    let mut sub = make_subscription("grace", 42, "42");
+    register_sub(&mut runtime, &sub);
+    let ctx = PublishContext::new(&ports, &handle, &cfg, &cooldowns, SendLane::Background, now);
+    let mut initial_hash = String::new();
+    for (reason, extended, send_photo, edit) in [
+        ("", false, true, false),
+        ("pending", false, false, false),
+        ("", false, false, false),
+        ("pending", true, true, false),
+        ("pending", true, false, false),
+        ("unavailable", true, false, true),
+        ("unavailable", true, false, false),
+        ("", true, false, true),
+        ("pending", true, false, false),
+        ("missing_group", true, false, true),
+        ("", true, false, true),
+    ] {
+        let hours: &[usize] = if extended { &[15, 16, 17] } else { &[15, 16] };
+        let (_, mut root) =
+            build_schedule_json(day, None, hours, &[], None, None, "01.06.2026 12:00");
+        if !reason.is_empty() {
+            root["referenceOnly"] = json!(true);
+            root["referenceReason"] = json!(reason);
+        }
+        let result = publish_today_and_tomorrow(
+            &ctx,
+            &mut sub,
+            &root.to_string(),
+            &root,
+            &[day],
+            KYIV_TZ,
+            PublishDayOptions {
+                current_group_key: Some("GPV1.1"),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(result.success);
+        assert_eq!(result.main_message_published, send_photo, "{reason}");
+        assert_eq!(
+            result.caption_refreshes.len(),
+            usize::from(edit),
+            "{reason}"
+        );
+        if !extended {
+            if initial_hash.is_empty() {
+                initial_hash.clone_from(&sub.day_messages[&key].content_hash);
+            }
+            assert_eq!(sub.day_messages[&key].content_hash, initial_hash);
+        }
+        if edit {
+            let caption = &result.caption_refreshes[0].caption;
+            match reason {
+                "missing_group" => assert!(caption.contains("Оператор не вказав групу")),
+                "unavailable" => assert!(caption.contains("Не вдалося оновити дані адреси")),
+                _ => assert!(!caption.contains("орієнтовний")),
+            }
+            let target = interactive_sync_target(&sub);
+            assert_eq!(
+                apply_caption_refreshes(&ctx, &mut sub, &result.caption_refreshes, &target, 0)
+                    .await
+                    .unwrap(),
+                1
+            );
+        }
+        runtime.drain_commands();
+    }
+    assert_eq!(harness.renderer.render_count.load(Ordering::SeqCst), 2);
+    assert!(harness
+        .telegram
+        .recorded_calls()
+        .iter()
+        .any(|call| matches!(
+            call, RecordedTelegramCall::SendPhoto { caption, .. }
+                if caption.contains("Орієнтовний графік групи 1.1") && !caption.contains("Оператор")
+        )));
+    assert!(sub.day_messages[&key]
+        .schedule_slots_summary
+        .contains("17:00"));
+}
+
+#[tokio::test]
 async fn changing_unknown_hours_refreshes_the_image_without_an_outage_alert() {
     let harness = MockBotHarness::new();
     let ports = harness.ports();

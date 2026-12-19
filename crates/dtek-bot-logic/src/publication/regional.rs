@@ -1571,7 +1571,21 @@ impl RegionalWatchCoordinator {
             )
             .with_regional_quota(&hook);
 
-            let result = if cold {
+            if !cold {
+                if skip.is_none() && is_known_unchanged_group(&pass, &sub, ports) {
+                    pass.decide(id, "unchanged", "unchanged", hook.now(), None);
+                    continue;
+                }
+                if skip.is_none() {
+                    let check = Instant::now();
+                    skip = evaluate_regional_house(&ctx, &pass, &sub).await;
+                    *pass.stages.entry("access".into()).or_default() +=
+                        check.elapsed().as_secs_f64() * 1000.0;
+                }
+            }
+            // A fresh regional change must not wait for the next scheduled
+            // sweep just because the address now needs a qualified caption.
+            let result = if cold || skip == Some("house-reference") {
                 item.retry_regular_turn = true;
                 sync_subscription_batch(
                     &ctx,
@@ -1599,16 +1613,6 @@ impl RegionalWatchCoordinator {
                     }
                 })
             } else {
-                if skip.is_none() && is_known_unchanged_group(&pass, &sub, ports) {
-                    pass.decide(id, "unchanged", "unchanged", hook.now(), None);
-                    continue;
-                }
-                if skip.is_none() {
-                    let check = Instant::now();
-                    skip = evaluate_regional_house(&ctx, &pass, &sub).await;
-                    *pass.stages.entry("access".into()).or_default() +=
-                        check.elapsed().as_secs_f64() * 1000.0;
-                }
                 if let Some(reason) = skip {
                     if reason == "house-unreadable" {
                         pass.retry_or_fail(item, reason, hook.now());
@@ -2629,6 +2633,11 @@ async fn evaluate_regional_house(
         sub.line_selection_needs_confirmation,
         ctx.now_utc,
     );
+    if lookup.success
+        && lookup.disposition == dtek_core::models::DtekAddressLookupDisposition::ReferenceOnly
+    {
+        return Some("house-reference");
+    }
     if lookup.success
         && lookup.disposition == dtek_core::models::DtekAddressLookupDisposition::Normal
         && lookup

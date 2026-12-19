@@ -1062,7 +1062,7 @@ fn all_clear_requires_complete_known_slots_and_verified_group() {
     let reference = build(&root, Some("Група 1.1 (довідковий графік)"));
     assert!(reference.has_complete_schedule && reference.reference_only);
     assert!(!reference.confirms_no_outages());
-    assert!(reference.caption.starts_with("⚠️ Довідковий графік"));
+    assert!(reference.caption.starts_with("ℹ️ Орієнтовний графік групи"));
     assert!(!reference.caption.contains("18:25"));
     assert!(!reference.caption.contains("не очікується"));
     assert_eq!(reference.schedule_signature, clear.schedule_signature);

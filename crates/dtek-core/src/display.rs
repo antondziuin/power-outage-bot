@@ -800,9 +800,17 @@ impl ScheduleCaptionBuilder {
         // Always precede customizable fields so hiding a label or reaching Telegram's
         // length limit cannot drop the qualification.
         if reference_only {
-            header_section.push(
-                "⚠️ Довідковий графік. Оператор не підтвердив чергу для цієї адреси.".to_string(),
-            );
+            let group = group_key.strip_prefix("GPV").unwrap_or(group_key);
+            let warning = match schedule_root["referenceReason"].as_str() {
+                Some("missing_group") => format!(
+                    "⚠️ Оператор не вказав групу для цієї адреси. Показуємо орієнтовний графік групи {group}."
+                ),
+                Some("unavailable") => format!(
+                    "⚠️ Не вдалося оновити дані адреси. Показуємо орієнтовний графік групи {group}."
+                ),
+                _ => format!("ℹ️ Орієнтовний графік групи {group}."),
+            };
+            header_section.push(warning);
         }
         if has_schedule_data && !has_complete_schedule {
             header_section.push("⚠️ Графік неповний. Частина годин невідома.".to_string());

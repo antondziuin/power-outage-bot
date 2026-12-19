@@ -474,6 +474,7 @@ pub fn to_legacy_lookup(
         line_id,
         line_count: all_lines.len() as i32,
         requires_line_selection: false,
+        group_not_reported: false,
         disposition: if retained {
             DtekAddressLookupDisposition::Retained
         } else {
@@ -882,6 +883,7 @@ pub fn to_legacy_region_snapshot(
             }
         }
 
+        lookup.group_not_reported = explicitly_missing_group(subscription, pref_line);
         lookup.data_status = subscription.data_status.clone();
         results.insert(request.subscription_key.clone(), lookup);
     }
@@ -953,6 +955,48 @@ fn source_observation(region: &DtekDataApiRegionSchedule) -> Option<DataApiSnaps
         snapshot_id: region.snapshot_id,
         observed_at_utc,
     })
+}
+
+// A stale response can still contain an old group_not_reported marker. It
+// must never shorten the grace period for a failed address check.
+pub(super) fn explicitly_missing_group(
+    row: &DtekDataApiSubscription,
+    line_id: Option<&str>,
+) -> bool {
+    if row.is_stale
+        || row
+            .data_status
+            .as_ref()
+            .is_some_and(|s| s.status != "current")
+        || row
+            .availability
+            .as_deref()
+            .is_some_and(|s| s != "available")
+    {
+        return false;
+    }
+    let Some(state) = row.state.as_ref() else {
+        return false;
+    };
+    if state["address_available"] != true || state["schedule_applicable"] != true {
+        return false;
+    }
+    let missing = |line: &Value| {
+        line.get("group")
+            .is_some_and(|g| g.is_null() || g.as_str().is_some_and(|s| s.trim().is_empty()))
+    };
+    let lines = state["lines"].as_array().map_or(&[][..], Vec::as_slice);
+    if let Some(id) = line_id.map(str::trim).filter(|s| !s.is_empty()) {
+        // A sibling with no group says nothing about the selected line.
+        if let Some(line) = lines.iter().find(|l| l["id"] == id) {
+            return missing(line);
+        }
+        if !lines.is_empty() {
+            return false;
+        }
+    }
+    state["schedule_status"]["reason"] == "group_not_reported"
+        || (!lines.is_empty() && lines.iter().all(missing))
 }
 
 fn has_current_selected_line_schedule(line: &Value, now_utc: DateTime<Utc>) -> bool {

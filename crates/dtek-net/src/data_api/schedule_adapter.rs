@@ -581,6 +581,7 @@ impl DtekDataApiScheduleAdapter {
             line_id,
             line_count: all_lines_count,
             requires_line_selection: false,
+            group_not_reported: false,
             disposition: if retained {
                 DtekAddressLookupDisposition::Retained
             } else {

@@ -276,6 +276,7 @@ pub struct StateHandle {
     schedule_change_epoch: Arc<AtomicU64>,
     scoped_change_epochs: Arc<RwLock<ScopedChangeEpochs>>,
     pub(crate) dashboard: Arc<crate::status::Observations>,
+    pub(crate) reference_delays: Arc<crate::publication::reference_delay::ReferenceDelays>,
     confirmed_reference_addresses: Arc<parking_lot::Mutex<HashSet<(i64, i64)>>>,
 }
 
@@ -759,6 +760,7 @@ impl BotRuntimeState {
             schedule_change_epoch: Arc::new(AtomicU64::new(1)),
             scoped_change_epochs: Arc::new(RwLock::new(ScopedChangeEpochs::default())),
             dashboard: Arc::default(),
+            reference_delays: Arc::default(),
             confirmed_reference_addresses: Arc::new(parking_lot::Mutex::new(HashSet::new())),
         };
 

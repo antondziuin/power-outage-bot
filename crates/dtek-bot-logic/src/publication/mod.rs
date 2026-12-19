@@ -6,6 +6,7 @@ pub(crate) mod health;
 pub mod house_outages;
 pub mod interactive_sync;
 pub mod publish;
+pub(crate) mod reference_delay;
 pub mod regional;
 pub mod reminders;
 pub mod retention;

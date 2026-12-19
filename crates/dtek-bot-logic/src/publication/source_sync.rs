@@ -672,6 +672,24 @@ pub async fn sync_subscription_batch(
                 }
             }
 
+            let problem = lookup
+                .filter(|_| reference_schedule && manual_group_key.is_none())
+                .and_then(|l| {
+                    use super::reference_delay::Reason;
+                    let reason = if l.group_not_reported {
+                        Reason::MissingGroup
+                    } else {
+                        Reason::Unavailable
+                    };
+                    Some((l.group_key.as_deref()?, reason))
+                });
+            let reference_reason = ctx.state.reference_delays.observe(
+                &sub.subscription_id,
+                &expected_target,
+                problem,
+                ctx.now_utc,
+            );
+
             if use_api
                 && manual_group_key.is_none()
                 && is_data_api_personal_address(sub)
@@ -882,11 +900,18 @@ pub async fn sync_subscription_batch(
             }
 
             let publish_ctx = ctx.with_pre_patch_fingerprint(Some(&pre_patch_fp));
+            // Do not mutate the region shared by other addresses in this batch.
+            let qualified = reference_reason.map(|reason| {
+                let mut root = schedule_root.clone();
+                root["referenceOnly"] = Value::Bool(true);
+                root["referenceReason"] = Value::from(reason);
+                root
+            });
             let pub_res = publish_today_and_tomorrow(
                 &publish_ctx,
                 sub,
                 &snapshot.schedule_json,
-                &schedule_root,
+                qualified.as_ref().unwrap_or(&schedule_root),
                 &day_epochs,
                 tz,
                 PublishDayOptions {

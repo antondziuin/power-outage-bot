@@ -2376,6 +2376,7 @@ pub fn data_api_subscription_to_lookup(
         line_id,
         line_count: all_lines.len() as i32,
         requires_line_selection: false,
+        group_not_reported: false,
         disposition: if retained {
             DtekAddressLookupDisposition::Retained
         } else {

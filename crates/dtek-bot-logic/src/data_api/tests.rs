@@ -1254,6 +1254,131 @@ fn readiness_parity_matrix_covers_all_reason_codes() {
     assert_eq!(no_outage_res.reason, "no_outages_notice_pending");
 }
 
+#[tokio::test]
+async fn address_sync_waits_for_each_reason_and_removes_warning_on_recovery() -> TestResult {
+    use crate::ports::SendLane;
+    use crate::publication::{sync_subscription_batch, ChatCooldownTracker, PublishContext};
+
+    let harness = MockBotHarness::new();
+    let ports = harness.ports();
+    let mut cfg = test_config();
+    cfg.data_api.automatic_bootstrap = false;
+    let (mut runtime, handle) = BotRuntimeState::new();
+    handle.set_bot_user_id(TEST_BOT_ID);
+    let now = test_now();
+    let sub = make_kyiv_personal_sub("wait", 77, now);
+    runtime.persistent.subscriptions.insert("wait".into(), sub);
+    runtime.publish_snapshot();
+    let row = make_kyiv_api_row(17, "GPV3.2", true, false);
+    harness.data_api_store.bindings.lock().insert(
+        "wait".into(),
+        BotDataApiBinding {
+            bot_id: TEST_BOT_ID,
+            legacy_subscription_id: "wait".into(),
+            telegram_user_id: 77,
+            user_subscription_id: 17,
+            address_id: row.address_id.clone(),
+            source_id: row.source_id.clone(),
+            settlement: row.settlement.clone(),
+            street: row.street.clone(),
+            building: row.building.clone(),
+            last_synchronized_at_utc: now,
+            mapping_generation: "g".into(),
+        },
+    );
+    let cooldowns = ChatCooldownTracker::new();
+    let region = make_region_schedule("dtek-kyiv", "GPV3.2", Some(18), false);
+    harness
+        .data_api
+        .regions
+        .lock()
+        .insert("dtek-kyiv".into(), region);
+    for (second, issue, edits) in [
+        (0, "ok", 0),
+        (1, "stale", 0),
+        (26, "ok", 0),
+        (60, "stale", 0),
+        (1859, "stale", 0),
+        (1860, "stale", 1),
+        (1861, "ok", 2),
+        (1900, "missing", 2),
+        (2199, "missing", 2),
+        (2200, "missing", 3),
+        (2201, "ok", 4),
+    ] {
+        let mut address = row.clone();
+        if issue == "stale" {
+            address = make_kyiv_api_row(17, "GPV3.2", true, true);
+        } else if issue == "missing" {
+            let state = address.state.as_mut().unwrap();
+            state["schedule_status"] =
+                json!({"availability":"unknown","reason":"group_not_reported"});
+            state["lines"][0]["group"] = json!(null);
+        }
+        harness
+            .data_api
+            .subscriptions
+            .lock()
+            .insert(77, vec![address]);
+        let ctx = PublishContext::new(
+            &ports,
+            &handle,
+            &cfg,
+            &cooldowns,
+            SendLane::Background,
+            now + ChronoDuration::seconds(second),
+        );
+        let enabled = handle.enabled_subscriptions_snapshot();
+        let report = sync_subscription_batch(&ctx, &enabled, &enabled, false, true).await?;
+        assert_eq!(report.failed, 0);
+        runtime.drain_commands();
+        let calls = harness.telegram.recorded_calls();
+        let captions: Vec<_> = calls
+            .iter()
+            .filter_map(|c| match c {
+                RecordedTelegramCall::EditMessageCaption { caption, .. } => Some(caption),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(captions.len(), edits, "second {second}");
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|c| matches!(c, RecordedTelegramCall::SendPhoto { .. }))
+                .count(),
+            1
+        );
+        if second == 1860 {
+            assert!(captions[0].contains("Не вдалося оновити дані адреси"));
+        }
+        if second == 2200 {
+            assert!(captions[2].contains("Оператор не вказав групу"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn missing_group_requires_a_fresh_response_for_the_selected_line() {
+    let mut row = make_kyiv_api_row(7, "GPV3.2", true, false);
+    let missing =
+        |row: &DtekDataApiSubscription| super::adapter::explicitly_missing_group(row, Some("1"));
+    let state = row.state.as_mut().unwrap();
+    state["schedule_status"] = json!({"availability":"unknown","reason":"group_not_reported"});
+    state["lines"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id":"2","group":null}));
+    assert!(!missing(&row));
+    row.state.as_mut().unwrap()["lines"][0]["group"] = json!(null);
+    assert!(missing(&row));
+    row.is_stale = true;
+    assert!(!missing(&row));
+    row.is_stale = false;
+    row.data_status.as_mut().unwrap().status = "retained".into();
+    assert!(!missing(&row));
+}
+
 #[test]
 fn reference_marker_is_personal_and_survives_provider_group_names() -> TestResult {
     let region = make_region_schedule("dtek-kyiv", "GPV3.2", None, false);
@@ -1296,7 +1421,7 @@ fn reference_marker_is_personal_and_survives_provider_group_names() -> TestResul
         None,
     );
     assert!(caption.reference_only);
-    assert!(caption.caption.contains("Довідковий графік"));
+    assert!(caption.caption.contains("ℹ️ Орієнтовний графік групи"));
     assert!(!caption.confirms_no_outages());
     Ok(())
 }
