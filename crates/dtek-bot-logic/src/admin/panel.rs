@@ -423,10 +423,16 @@ pub async fn render_admin_users_list(
         if disabled_errors > 0 {
             let _ = writeln!(
                 text,
-                "Адрес з помилками sync: {active_errors} (вимкнених: {disabled_errors})"
+                "Проблеми синхронізації серед активних: {active_errors} (вимкнених: {disabled_errors})"
             );
         } else {
-            let _ = writeln!(text, "Адрес з помилками sync: {active_errors}");
+            let _ = writeln!(
+                text,
+                "Проблеми синхронізації серед активних: {active_errors}"
+            );
+        }
+        if active_errors > 0 {
+            let _ = writeln!(text, "{}", super::metrics::sync_breakdown(&st));
         }
         let _ = writeln!(text, "Активних setup-сесій: {total_sessions}");
         let _ = writeln!(
@@ -448,7 +454,12 @@ pub async fn render_admin_users_list(
         }
         append_admin_audience_timestamp(&mut text, &st, tz);
         append_admin_region_statuses(&mut text, &st.persistent, config, tz);
-        crate::admin::metrics::append_schedule_delivery_metrics_summary(&mut text, &recent_metrics);
+        crate::admin::metrics::append_schedule_delivery_metrics_summary(
+            &mut text,
+            &recent_metrics,
+            &st,
+            tz,
+        );
 
         if users.is_empty() {
             text.push_str("\nНемає користувачів з даними.");

@@ -383,6 +383,18 @@ impl ScheduleDeliveryMetricsStore {
             ensure_delivery_schema(&conn)?;
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             save_metric_snapshot(&tx, &metric)?;
+            // A retry of a pending recipient must never reset the stall timer.
+            let progress = changed.iter()
+                .filter(|r| matches!(r.status.as_str(),"delivered" | "unchanged"))
+                .filter_map(|r| r.accepted_at_utc.or(r.progress.last_decision_at_utc))
+                .max();
+            if let (Some(version), Some(at)) = (metric.data_api_snapshot_id,progress) {
+                if tx.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('bot_change_inbox') WHERE name='progress_at')",[],|r|r.get::<_,bool>(0))? {
+                    tx.execute("UPDATE bot_change_inbox SET progress_at=max(progress_at,?1)
+                            WHERE kind='region' AND target=?2 AND version=?3 AND enqueued_at<=?1",
+                        params![at.timestamp_millis(),metric.source_key,version])?;
+                }
+            }
             if let Some(fingerprint) = fingerprint.filter(|_| metric.status == "pending") {
                 tx.execute(
                     "INSERT INTO schedule_delivery_recovery(source_key, update_id, fingerprint)
@@ -2161,6 +2173,7 @@ mod checkpoint_tests {
         let now = DateTime::<Utc>::UNIX_EPOCH + Duration::days(10);
         let mut metric = ScheduleDeliveryMetric::from(ScheduleDeliveryMetricWire {
             source_key: "one".into(),
+            data_api_snapshot_id: Some(7),
             detected_at_utc: now,
             update_id: "first".into(),
             expected: 22,
@@ -2184,9 +2197,22 @@ mod checkpoint_tests {
                 progress: Default::default(),
             })
             .collect();
+        {
+            let db = rusqlite::Connection::open(&path)?;
+            db.execute_batch("CREATE TABLE bot_change_inbox(kind TEXT,target TEXT,version INTEGER,enqueued_at INTEGER,progress_at INTEGER);
+              INSERT INTO bot_change_inbox VALUES('region','one',7,1,0),('region','one',6,1,0),('address','one',7,1,0),('region','two',7,1,0);")?;
+        }
         store
             .save_pass(&path, &metric, &rows, Some("revision"))
             .await?;
+        {
+            let db = rusqlite::Connection::open(&path)?;
+            let sum: i64 =
+                db.query_row("SELECT SUM(progress_at) FROM bot_change_inbox", [], |r| {
+                    r.get(0)
+                })?;
+            assert_eq!(sum, (now + Duration::seconds(20)).timestamp_millis());
+        }
         let open =
             ScheduleDeliveryMetricsStore::recipient_page(&path, &metric, false, 0, 1).await?;
         assert_eq!((open.saved, open.total, open.rows.len()), (22, 2, 1));

@@ -935,6 +935,16 @@ pub trait DataApiStateStorePort: Send + Sync {
         page: &DataApiChangePage,
     ) -> BotResult<bool>;
 
+    async fn record_change_fault(
+        &self,
+        _db_path: &Path,
+        _scope: &str,
+        _job: Option<&DataApiChangeJob>,
+        _active: bool,
+    ) -> BotResult<()> {
+        Ok(())
+    }
+
     async fn claim_change(
         &self,
         db_path: &Path,

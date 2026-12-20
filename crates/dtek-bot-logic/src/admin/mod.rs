@@ -248,6 +248,7 @@ pub async fn handle_admin_callback(
         "metrics" => {
             answer_callback_safe(ports, config, callback_id, None).await;
             render_schedule_delivery_metrics(
+                state,
                 ports,
                 config,
                 chat_id,

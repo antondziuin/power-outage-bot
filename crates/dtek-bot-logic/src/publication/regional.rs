@@ -895,6 +895,7 @@ impl RegionalWatchCoordinator {
             .unwrap_or(&snapshot.schedule_json);
 
         let tz = config.time_zone();
+        let mut checked_root = None;
         let mut withdrawal_due = false;
         let mut signature: Option<RegionalScheduleSignature> = None;
         let mut source_updated_at: Option<DateTime<Utc>> = None;
@@ -915,6 +916,7 @@ impl RegionalWatchCoordinator {
                     }
                     source_updated_at =
                         read_schedule_version_stamp(&root, Some(&probe.source_url), tz, now_utc);
+                    checked_root = Some(root);
                     if signature.is_none() {
                         failure = Some("the schedule has no day data".into());
                     }
@@ -1023,6 +1025,9 @@ impl RegionalWatchCoordinator {
                     });
                 }
             }
+        }
+        if let Some(root) = checked_root {
+            super::health::remember_schedule(key, root);
         }
         super::health::probe_result(key, now_utc, probe.interval, true);
         if withdrawal_due && !self.pending_passes.contains_key(key) {

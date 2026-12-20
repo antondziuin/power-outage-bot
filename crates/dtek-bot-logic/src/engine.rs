@@ -877,7 +877,7 @@ impl BotEngine {
                 loop {
                     tokio::select! {
                         ()=token.cancelled()=>break,
-                        ()=tokio::time::sleep(std::time::Duration::from_secs(60))=>{}
+                        ()=tokio::time::sleep(std::time::Duration::from_secs(15))=>{}
                     }
                     let ctx = publication::PublishContext::new(
                         &ports,

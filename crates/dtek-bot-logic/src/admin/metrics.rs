@@ -29,12 +29,141 @@ const DIAGNOSTICS_PAGE_SIZE: usize = 5;
 
 const DELIVERY_EXPLANATION: &str = "Час від виявлення нових годин до прийняття останнього повідомлення Telegram. Фактичне прочитання клієнтом Telegram не повідомляє.";
 
+type Halves = std::collections::BTreeMap<String, String>;
+
+fn hours_match(sub: &ChannelSubscriptionState, day: &str, expected: &Halves) -> bool {
+    let Some(message) = sub.day_messages.get(day).filter(|m| m.message_id > 0) else {
+        return false;
+    };
+    let Ok(actual) = serde_json::from_str::<Halves>(&message.published_schedule_halves_json) else {
+        return false;
+    };
+    if sub.is_all_groups_subscription {
+        return !expected.is_empty()
+            && message.published_group_key.is_empty()
+            && actual == *expected;
+    }
+    let Some(group) = sub.group_key.as_deref().filter(|g| !g.is_empty()) else {
+        return false;
+    };
+    message.published_group_key.eq_ignore_ascii_case(group)
+        && expected
+            .get(group)
+            .is_some_and(|hours| actual.get(group) == Some(hours))
+}
+
+fn sync_reason(e: &str) -> &'static str {
+    if e.starts_with("Відстеження адреси призупинено") {
+        "пауза в API"
+    } else if e.starts_with("Адресу ще не підключено") {
+        "без прив’язки"
+    } else if e.starts_with("obsolete-group:") {
+        "група відсутня"
+    } else if e.contains("Telegram") {
+        "Telegram"
+    } else {
+        "інші"
+    }
+}
+
+pub(super) fn sync_breakdown(st: &BotRuntimeState) -> String {
+    let mut reasons = std::collections::BTreeMap::new();
+    for e in st
+        .persistent
+        .subscriptions
+        .values()
+        .filter(|s| s.enabled)
+        .filter_map(|s| s.last_sync_error.as_deref())
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+    {
+        *reasons.entry(sync_reason(e)).or_insert(0) += 1;
+    }
+    reasons
+        .into_iter()
+        .map(|(why, n)| format!("{why} {n}"))
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+// Compare the persisted message baseline with a recent valid probe. A later
+// regular sync can close the gap without rewriting the original batch history.
+fn current_hours(st: &BotRuntimeState, source: &str, tz: Tz, now: DateTime<Utc>) -> String {
+    use crate::publication::flow::{delivery_source_key, resolve_target_day_epochs};
+    use dtek_core::schedule::ScheduleChangeBaseline;
+    let subs: Vec<_> = st
+        .persistent
+        .subscriptions
+        .values()
+        .filter(|s| s.enabled && delivery_source_key(&s.region_id) == source)
+        .collect();
+    let Some(first) = subs.first() else {
+        return "немає активних підписок".into();
+    };
+    let paused = subs
+        .iter()
+        .filter(|s| {
+            s.last_sync_error
+                .as_deref()
+                .is_some_and(|e| sync_reason(e) == "пауза в API")
+        })
+        .count();
+    let errors = subs
+        .iter()
+        .filter(|s| {
+            s.last_sync_error
+                .as_deref()
+                .is_some_and(|e| !e.trim().is_empty())
+        })
+        .count()
+        - paused;
+    let mut parts = Vec::new();
+    if let Some(root) = crate::publication::health::current_schedule(&first.region_id, now) {
+        for epoch in resolve_target_day_epochs(&root, tz, now) {
+            let Some(date) = DateTime::from_timestamp(epoch, 0) else {
+                continue;
+            };
+            let all = ScheduleChangeBaseline::read_day_halves(&root, epoch, None);
+            if all.is_empty() {
+                continue;
+            }
+            let Ok(expected) =
+                serde_json::from_str::<Halves>(&ScheduleChangeBaseline::encode(&all))
+            else {
+                continue;
+            };
+            let key = epoch.to_string();
+            let count = subs
+                .iter()
+                .filter(|s| hours_match(s, &key, &expected))
+                .count();
+            parts.push(format!(
+                "{} {count}/{}",
+                date.with_timezone(&tz).format("%d.%m"),
+                subs.len()
+            ));
+        }
+    }
+    if parts.is_empty() {
+        parts.push("очікуємо графік".to_owned());
+    }
+    if paused > 0 {
+        parts.push(format!("пауза {paused}"));
+    }
+    if errors > 0 {
+        parts.push(format!("помилки {errors}"));
+    }
+    parts.join(" · ")
+}
+
 /// Appends the compact per-source delivery summary onto the `/admin` users panel.
 pub fn append_schedule_delivery_metrics_summary(
     text: &mut String,
     history: &[ScheduleDeliveryMetric],
+    st: &BotRuntimeState,
+    tz: Tz,
 ) {
-    text.push_str("\nДоставка оновлень графіків:\n");
+    text.push_str("\nЗбіг годин у збережених дописах за датою · час останньої розсилки\n");
     let mut latest_by_source: Vec<&ScheduleDeliveryMetric> = Vec::new();
     for metric in history {
         if !latest_by_source
@@ -51,13 +180,10 @@ pub fn append_schedule_delivery_metrics_summary(
     for metric in latest_by_source.into_iter().take(8) {
         let _ = writeln!(
             text,
-            "• {}: {}; сповіщено: {}/{} підписок; з помилкою: {}; {}",
+            "• {} — {} · {}",
             sanitize_for_telegram_html(&metric.source_name),
-            format_delivery_duration(metric.worst_delivery_milliseconds),
-            metric.delivered,
-            metric.expected,
-            metric.failed,
-            delivery_status_label(&metric.status)
+            current_hours(st, &metric.source_key, tz, Utc::now()),
+            format_delivery_duration(metric.worst_delivery_milliseconds)
         );
     }
 }
@@ -65,6 +191,7 @@ pub fn append_schedule_delivery_metrics_summary(
 /// Renders either the source overview (`admin:metrics:sources`) or per-source history
 /// (`admin:metrics:<source_key>|<page>`).
 pub async fn render_schedule_delivery_metrics(
+    state: &Rc<RefCell<BotRuntimeState>>,
     ports: &BotPorts,
     config: &BotRuntimeConfig,
     chat_id: i64,
@@ -124,8 +251,18 @@ pub async fn render_schedule_delivery_metrics(
             );
             let _ = writeln!(
                 text,
-                "  Підписок: {}; сповіщено: {}; з помилкою: {}",
+                "  Підписок {} · Telegram прийняв {} · помилки {}",
                 latest.expected, latest.delivered, latest.failed
+            );
+            let _ = writeln!(
+                text,
+                "  Без змін {} · пропущено {} · виключено {}",
+                latest.unchanged, latest.superseded, latest.excluded
+            );
+            let _ = writeln!(
+                text,
+                "  Збіг годин у дописах — {}",
+                current_hours(&state.borrow(), source_key, config.time_zone(), Utc::now())
             );
             if latest.remaining() > 0 {
                 let _ = writeln!(
@@ -231,7 +368,7 @@ pub async fn render_schedule_delivery_metrics(
             }
             let _ = writeln!(
                 text,
-                "Підписок: {}; сповіщено: {}; з помилкою: {}",
+                "Підписок {} · Telegram прийняв {} · помилки {}",
                 metric.expected, metric.delivered, metric.failed
             );
             let waiting_without_error = (metric.remaining() - metric.failed).max(0);
@@ -382,6 +519,7 @@ pub async fn render_schedule_delivery_recipients(
     };
     let Some((metric, history_pos)) = selected else {
         return render_schedule_delivery_metrics(
+            state,
             ports,
             config,
             chat_id,
@@ -630,7 +768,7 @@ pub fn delivery_status_label(status: &str) -> &'static str {
     match status {
         "completed" => "завершено",
         "superseded" => "замінено новішим графіком",
-        "partial" => "не всім доставлено",
+        "partial" => "частину пропущено",
         _ => "триває",
     }
 }
@@ -705,6 +843,65 @@ pub fn delivery_reason_label(reason: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn later_sync_changes_current_coverage_without_changing_history() {
+        use dtek_core::models::DayMessageState;
+        let now = DateTime::from_timestamp(1_797_720_000, 0).unwrap();
+        let (mut state, _) = BotRuntimeState::new();
+        let mut sub = ChannelSubscriptionState {
+            enabled: true,
+            region_id: "test_coverage".into(),
+            group_key: Some("GPV5.1".into()),
+            ..Default::default()
+        };
+        let day = "1797717600";
+        let key = "TEST_COVERAGE|api";
+        let slots: serde_json::Map<_, _> = (1..=24)
+            .map(|i| (i.to_string(), serde_json::json!("yes")))
+            .collect();
+        crate::publication::health::remember_schedule(
+            key,
+            serde_json::json!({"fact":{"data":{(day):{"GPV5.1":slots}}}}),
+        );
+        crate::publication::health::probe_result(key, now, chrono::Duration::seconds(60), true);
+        let coverage = |state: &BotRuntimeState| {
+            current_hours(state, "test_coverage", chrono_tz::Europe::Kyiv, now)
+        };
+        state
+            .persistent
+            .subscriptions
+            .insert("one".into(), sub.clone());
+        assert!(coverage(&state).contains("0/1"));
+        sub.day_messages.insert(
+            day.into(),
+            DayMessageState {
+                message_id: 123,
+                published_group_key: "GPV5.1".into(),
+                published_schedule_halves_json: serde_json::json!({"GPV5.1":"0".repeat(48)})
+                    .to_string(),
+                ..Default::default()
+            },
+        );
+        state
+            .persistent
+            .subscriptions
+            .insert("one".into(), sub.clone());
+        assert!(coverage(&state).contains("1/1"));
+        sub.group_key = Some("GPV1.1".into());
+        sub.last_sync_error = Some("Відстеження адреси призупинено.".into());
+        state
+            .persistent
+            .subscriptions
+            .insert("one".into(), sub.clone());
+        assert!(coverage(&state).contains("0/1 · пауза 1"));
+        crate::publication::health::probe_result(key, now, chrono::Duration::seconds(60), false);
+        assert!(coverage(&state).contains("очікуємо графік"));
+        crate::publication::health::forget_probe(key);
+        sub.enabled = false;
+        state.persistent.subscriptions.insert("one".into(), sub);
+        assert!(coverage(&state).contains("немає активних"));
+    }
 
     #[test]
     fn delivery_percentiles_only_include_confirmed_subscriptions() {

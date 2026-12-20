@@ -2658,7 +2658,7 @@ pub fn delivery_status_label(status: &str) -> &'static str {
     match status {
         "completed" => "завершено",
         "superseded" => "замінено новішим графіком",
-        "partial" => "не всім доставлено",
+        "partial" => "частину пропущено",
         _ => "триває",
     }
 }

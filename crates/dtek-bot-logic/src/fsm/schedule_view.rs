@@ -8,7 +8,7 @@ use dtek_core::display::{
     SubscriptionDisplayLabel,
 };
 use dtek_core::models::{ChannelSubscriptionState, DayMessageState, DtekDataApiRegionSchedule};
-use dtek_core::regions::{is_oe_region, source_id_for_region, supports_address_collection};
+use dtek_core::regions::source_id_for_region;
 use serde_json::json;
 
 use super::helpers::{
@@ -353,25 +353,7 @@ fn add_source_and_history(
     tz: Tz,
 ) -> bool {
     let origin = source.and_then(|s| s.schedule_source.as_ref());
-    let default_name = if supports_address_collection(Some(&sub.region_id)) {
-        "ДТЕК"
-    } else if source_id_for_region(&sub.region_id).is_some_and(|id| id.starts_with("eos-")) {
-        "eos_ua"
-    } else if is_oe_region(Some(&sub.region_id)) {
-        "OE_OUTAGE_DATA"
-    } else if sub.region_id == "mykolaiv_obl" {
-        "Миколаївобленерго"
-    } else {
-        "Регіональний графік"
-    };
-    let name = origin
-        .map(|s| s.name.trim())
-        .filter(|s| !s.is_empty())
-        .unwrap_or(default_name);
-    text.push_str(&format!(
-        "\n\nДжерело — {}.",
-        sanitize_for_telegram_html(name)
-    ));
+    text.push('\n');
     let checked = origin
         .and_then(|s| s.checked_at.as_deref())
         .or_else(|| source.and_then(|s| s.last_checked_at.as_deref()))

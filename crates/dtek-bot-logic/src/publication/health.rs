@@ -22,6 +22,7 @@ struct ProbeHealth {
     interval: chrono::Duration,
     last_success: Option<DateTime<Utc>>,
     failed: bool,
+    schedule: Option<std::sync::Arc<serde_json::Value>>,
 }
 
 impl ProbeHealth {
@@ -37,6 +38,25 @@ impl ProbeHealth {
 // successful checks independently from changes and from Telegram send times.
 static PROBES: LazyLock<parking_lot::Mutex<BTreeMap<String, ProbeHealth>>> =
     LazyLock::new(Default::default);
+
+pub(crate) fn remember_schedule(key: &str, root: serde_json::Value) {
+    PROBES.lock().entry(key.to_owned()).or_default().schedule = Some(std::sync::Arc::new(root));
+}
+
+pub(crate) fn current_schedule(
+    region: &str,
+    now: DateTime<Utc>,
+) -> Option<std::sync::Arc<serde_json::Value>> {
+    let probes = PROBES.lock();
+    let region = region.to_ascii_uppercase();
+    let probe = probes
+        .get(&format!("{region}|api"))
+        .or_else(|| probes.get(&format!("{region}|site")))?;
+    if probe.delayed(now) {
+        return None;
+    }
+    probe.schedule.clone()
+}
 
 pub(crate) fn probe_result(key: &str, now: DateTime<Utc>, interval: chrono::Duration, valid: bool) {
     let mut probes = PROBES.lock();
@@ -210,7 +230,7 @@ pub(crate) fn summary(now: DateTime<Utc>, queue: Option<&QueueHealth>) -> String
     text
 }
 
-/// One warning per continuing backlog, plus a recovery when all affected jobs leave.
+/// One warning per incident and a recovery once no alert condition remains.
 pub(crate) async fn check_backlog(
     ctx: &PublishContext<'_>,
     scope: &str,
@@ -232,8 +252,10 @@ pub(crate) async fn check_backlog(
             continue;
         };
         let text = match notice {
-            Notice::Backlog(n) => format!("⚠️ Частина оновлень затримується. Для однієї зміни вже було {n} спроб. Подробиці в розділі доставки /admin."),
-            Notice::Cleared => "✅ У черзі більше немає змін із понад 10 спробами. Результат доставки можна перевірити в /admin.".into(),
+            Notice::Stalled => "⚠️ Щонайменше 3 хвилини немає прогресу для одного з оновлень. Перевірте чергу в /admin.".to_string(),
+            Notice::Overdue => "⚠️ Одне з оновлень обробляється вже 10 хвилин або довше. Подробиці в /admin.".into(),
+            Notice::Critical => "⚠️ Критична помилка доступу до API або збереження оновлень. Перевірте роботу бота та /admin.".into(),
+            Notice::Cleared => "✅ Критичних помилок і тривалих затримок у черзі вже немає. Стан графіків можна перевірити в /admin.".into(),
         };
         let result = ctx
             .ports
@@ -274,6 +296,7 @@ mod tests {
             interval: chrono::Duration::seconds(15),
             last_success: Some(now - chrono::Duration::seconds(31)),
             failed: false,
+            schedule: None,
         };
         assert!(p.delayed(now));
         p.interval = chrono::Duration::seconds(125);

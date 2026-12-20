@@ -3816,7 +3816,7 @@ async fn schedule_overview_and_issues_respect_the_owner_and_chat_scope() -> Test
     handle_private_command(&state, &ports, &config, uid, uid, "/schedule", "").await?;
     let (_, text, _) = latest_inline_rows(&harness).ok_or("missing schedule")?;
     assert!(text.contains("10:00-11:00"));
-    assert!(text.contains("Джерело — ДТЕК"));
+    assert!(!text.contains("Джерело —"));
     assert!(text.contains("Час перевірки джерела недоступний."));
     let mut second = make_subscription("S7102", uid, "-10042", "kyiv", "", "Другий", "2", "GPV1.2");
     second.line_selection_needs_confirmation = true;

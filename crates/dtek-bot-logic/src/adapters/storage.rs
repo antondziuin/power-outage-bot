@@ -19,10 +19,9 @@ use dtek_core::models::{
 use dtek_storage::dotnet_compat::{canonical_bootstrap_api_url, format_dotnet_utc_o};
 use dtek_storage::{
     BotDataApiStateStore, BotStateSqliteStore, CommunityForumConfig, CommunityForumStore,
-    DataApiChangeCursor as StorageChangeCursor,
-    DataApiChangeHint as StorageChangeHint, DataApiChangeJob as StorageChangeJob,
-    DataApiChangePage as StorageChangePage, HouseOutageNotificationStore,
-    HouseOutageObserveRequest, InteractiveSyncEnqueueResult,
+    DataApiChangeCursor as StorageChangeCursor, DataApiChangeHint as StorageChangeHint,
+    DataApiChangeJob as StorageChangeJob, DataApiChangePage as StorageChangePage,
+    HouseOutageNotificationStore, HouseOutageObserveRequest, InteractiveSyncEnqueueResult,
     InteractiveSyncJob as StorageInteractiveSyncJob, InteractiveSyncQueueStore,
     PostAppearanceLaunchRequest, PostAppearanceWebAppLaunchStore,
     ResolvedAddressScheduleSqliteStore, RetentionBatchOptions, SaveBindingReadinessRequest,
@@ -722,6 +721,30 @@ impl DataApiStateStorePort for SqliteDataApiStateStoreAdapter {
             )
             .await
             .map_err(map_storage_err)
+    }
+
+    async fn record_change_fault(
+        &self,
+        db_path: &Path,
+        scope: &str,
+        job: Option<&DataApiChangeJob>,
+        active: bool,
+    ) -> BotResult<()> {
+        let path = db_path.to_owned();
+        let scope = scope.to_owned();
+        let job = job.cloned();
+        run_sqlite_blocking(move || {
+            let db=open_rw_sqlite(&path,250,true)?;
+            if let Some(job)=job {
+                db.execute("UPDATE bot_change_inbox SET critical=?1 WHERE scope=?2 AND kind=?3 AND target=?4 AND version=?5 AND lease=?6",
+                   rusqlite::params![active,scope,job.kind,job.target,job.version,job.lease_token])
+            } else if active {
+                db.execute("INSERT OR IGNORE INTO queue_feed_fault(scope) VALUES(?1)",[scope])
+            } else {
+                db.execute("DELETE FROM queue_feed_fault WHERE scope=?1",[scope])
+            }.map_err(|e|BotLogicError::Storage(e.to_string()))?;
+            Ok(())
+        }).await
     }
 
     async fn claim_change(

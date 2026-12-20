@@ -182,6 +182,7 @@ impl ChangeFeedRunner {
                         retry_after_secs,
                         ..
                     } => (classification.clone(), *status_code, *retry_after_secs),
+                    e if critical_error(e) => ("critical".to_string(), None, None),
                     _ => ("transport_error".to_string(), None, None),
                 };
                 let delay =
@@ -325,6 +326,14 @@ impl ChangeFeedRunner {
                         rate_limit_retry_secs = Some(retry_after_secs.unwrap_or(60).max(30));
                     }
                 }
+                if critical_error(&err)
+                    && data_api_store
+                        .record_change_fault(&self.db_path, &self.scope, Some(&job), true)
+                        .await
+                        .is_err()
+                {
+                    warn!("Could not persist critical queue fault");
+                }
                 if job.attempt <= 1 {
                     warn!(
                         kind = %kind,
@@ -414,12 +423,25 @@ impl ChangeFeedRunner {
             tasks.spawn(async move {
                 let mut cursor = store.get_change_cursor(&runner.db_path, &runner.scope).await?;
                 let mut failures = 0u32;
+                let mut recorded_fault = None;
                 while !token.is_cancelled() {
                     let poll_res = tokio::select! {
                         biased;
                         () = token.cancelled() => break,
                         res = runner.poll_once(api.as_ref(), store.as_ref(), cursor.as_ref(), &mut failures) => res,
                     };
+                    // Reconcile a persisted fault on the first successful poll after restart.
+                    let fault = match &poll_res {
+                        Ok(ChangeFeedPollOutcome::Backoff {status_code, classification,..}) =>
+                            (matches!(status_code,Some(401|403)) || matches!(classification.as_str(),"auth_failed"|"critical")).then_some(true),
+                        Ok(_) => Some(false),
+                        Err(e) => critical_error(e).then_some(true),
+                    };
+                    if let Some(active)=fault.filter(|_| fault != recorded_fault) {
+                        if store.record_change_fault(&runner.db_path,&runner.scope,None,active).await.is_ok(){
+                            recorded_fault=Some(active);
+                        } else { warn!("Could not persist feed health"); }
+                    }
                     match poll_res {
                         Ok(ChangeFeedPollOutcome::Idle) => {
                             tokio::select! {
@@ -626,4 +648,18 @@ pub fn compute_receive_backoff(
 pub fn compute_dispatch_retry_delay(attempt: i32) -> Duration {
     let shift = u32::try_from((attempt.saturating_sub(1)).clamp(0, 5)).unwrap_or(0);
     Duration::from_secs((1_u64 << shift).min(30))
+}
+
+fn critical_error(err: &BotLogicError) -> bool {
+    match err {
+        BotLogicError::DataApi {
+            status_code,
+            classification,
+            ..
+        } => matches!(status_code, Some(401 | 403)) || classification == "auth_failed",
+        BotLogicError::Configuration(_)
+        | BotLogicError::Storage(_)
+        | BotLogicError::ActorClosed(_) => true,
+        _ => false,
+    }
 }
