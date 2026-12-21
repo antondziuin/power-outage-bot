@@ -619,7 +619,8 @@ pub async fn publish_today_and_tomorrow(
         // Hold only a status change. Do not advance any published hash, summary
         // or image baseline until Telegram has a reason to receive an update.
         if caption_build.reference_only
-            && schedule_root["referenceReason"] == "pending"
+            && (schedule_root["referenceReason"] == "pending"
+                || (schedule_root["referenceReason"] == "queued_pending" && trust_changed_only))
             && !published_group_changed
             && !template_changed
             && message_state.as_ref().is_some_and(|ms| {

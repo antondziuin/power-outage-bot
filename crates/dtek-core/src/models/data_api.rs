@@ -147,6 +147,9 @@ pub struct DtekDataApiDataStatus {
     pub status: String,
     pub message: String,
     pub reason_code: Option<String>,
+    /// True only if the individual street was skipped while the regional queue paused.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check_deferred: Option<bool>,
     pub reason: Option<String>,
     pub last_attempt_at: Option<String>,
     pub retry_not_before: Option<String>,

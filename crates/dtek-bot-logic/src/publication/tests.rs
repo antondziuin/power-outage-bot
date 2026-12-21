@@ -623,6 +623,43 @@ async fn personal_publish_then_caption_only_edit_vs_photo_rerender_with_delete_o
 }
 
 #[tokio::test]
+async fn confirmed_queue_grace_sends_new_hours_without_a_failure_warning() {
+    let harness = MockBotHarness::new();
+    let ports = harness.ports();
+    let cfg = sample_config();
+    let cooldowns = ChatCooldownTracker::new();
+    let (mut runtime, handle) = BotRuntimeState::new();
+    let now = Utc.with_ymd_and_hms(2026, 6, 1, 9, 0, 0).unwrap();
+    let day = local_day_epoch(now.date_naive(), KYIV_TZ);
+    let mut sub = make_subscription("queued", 42, "42");
+    register_sub(&mut runtime, &sub);
+    let ctx = PublishContext::new(&ports, &handle, &cfg, &cooldowns, SendLane::Background, now);
+    for (queued, end, publish) in [(false,16,true),(true,16,false),(true,17,true),(true,17,false)] {
+        let hours: Vec<_> = (15..=end).collect();
+        let (_, mut root) = build_schedule_json(day, None, &hours, &[], None, None, "01.06.2026 12:00");
+        if queued {
+            root["referenceOnly"] = json!(true);
+            root["referenceReason"] = json!("queued_pending");
+        }
+        let result = publish_today_and_tomorrow(
+            &ctx, &mut sub, &root.to_string(), &root, &[day], KYIV_TZ,
+            PublishDayOptions {current_group_key: Some("GPV1.1"), ..Default::default()},
+        ).await.unwrap();
+        assert!(result.success);
+        assert_eq!(result.main_message_published, publish);
+        assert!(result.caption_refreshes.is_empty());
+        runtime.drain_commands();
+    }
+    assert_eq!(harness.renderer.render_count.load(Ordering::SeqCst), 2);
+    for call in harness.telegram.recorded_calls() {
+        if let RecordedTelegramCall::SendPhoto {caption, ..} = call {
+            assert!(!caption.contains("Орієнтовний") && !caption.contains("⚠️"));
+        }
+    }
+    assert!(sub.day_messages[&day.to_string()].schedule_slots_summary.contains("17:00"));
+}
+
+#[tokio::test]
 async fn reference_grace_preserves_baseline_but_publishes_changed_hours_immediately() {
     let harness = MockBotHarness::new();
     let ports = harness.ports();

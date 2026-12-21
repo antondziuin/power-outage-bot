@@ -799,9 +799,12 @@ impl ScheduleCaptionBuilder {
 
         // Always precede customizable fields so hiding a label or reaching Telegram's
         // length limit cannot drop the qualification.
-        if reference_only {
+        if reference_only && schedule_root["referenceReason"] != "queued_pending" {
             let group = group_key.strip_prefix("GPV").unwrap_or(group_key);
             let warning = match schedule_root["referenceReason"].as_str() {
+                Some("queued") => format!(
+                    "⚠️ Адреса ще в черзі на перевірку. Показуємо графік останньої підтвердженої групи {group}."
+                ),
                 Some("missing_group") => format!(
                     "⚠️ Оператор не вказав групу для цієї адреси. Показуємо орієнтовний графік групи {group}."
                 ),

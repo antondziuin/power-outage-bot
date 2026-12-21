@@ -6,6 +6,7 @@ use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Reason {
+    Queued,
     Unavailable,
     MissingGroup,
 }
@@ -52,6 +53,8 @@ impl ReferenceDelays {
         row.last = now;
         let elapsed = now - row.since;
         Some(match reason {
+            Reason::Queued if elapsed >= Duration::hours(3) => "queued",
+            Reason::Queued => "queued_pending",
             Reason::MissingGroup if elapsed >= Duration::minutes(5) => "missing_group",
             Reason::Unavailable if elapsed >= Duration::minutes(30) => "unavailable",
             _ => "pending",
@@ -75,6 +78,13 @@ mod tests {
                 now + Duration::seconds(secs),
             )
         };
+        let queued = Reason::Queued;
+        for sec in (0..10800).step_by(600).chain([10799]) {
+            assert_eq!(check("q", "home", "1", queued, sec), Some("queued_pending"));
+        }
+        assert_eq!(check("q", "home", "1", queued, 10800), Some("queued"));
+        assert_eq!(check("q", "home", "1", Reason::Unavailable, 10801), Some("pending"));
+        assert_eq!(check("q", "home", "1", Reason::Unavailable, 12601), Some("unavailable"));
         let temp = Reason::Unavailable;
         let missing = Reason::MissingGroup;
         assert_eq!(check("a", "home", "1", temp, 0), Some("pending"));

@@ -1307,10 +1307,27 @@ async fn address_sync_waits_for_each_reason_and_removes_warning_on_recovery() ->
         (2199, "missing", 2),
         (2201, "missing", 3),
         (2202, "ok", 4),
+        (2300, "queue", 4),
+        (4101, "paused_queue", 4),
+        (6200, "queue", 4),
+        (8200, "paused_queue", 4),
+        (10400, "queue", 4),
+        (12500, "paused_queue", 4),
+        (13099, "queue", 4),
+        (13101, "paused_queue", 5),
+        (13102, "ok", 6),
+        (13200, "direct", 6),
+        (15001, "direct", 7),
+        (15002, "ok", 8),
     ] {
         let mut address = row.clone();
         if issue == "stale" {
             address = make_kyiv_api_row(17, "GPV3.2", true, true);
+        } else if matches!(issue, "queue" | "paused_queue" | "direct") {
+            address = make_kyiv_api_row(17, "GPV3.2", true, true);
+            let status = address.data_status.as_mut().unwrap();
+            status.check_deferred = (issue != "direct").then_some(true);
+            status.reason_code = Some(if issue == "queue" { "provider_queue" } else { "provider_backoff" }.into());
         } else if issue == "missing" {
             let state = address.state.as_mut().unwrap();
             state["schedule_status"] =
@@ -1352,6 +1369,12 @@ async fn address_sync_waits_for_each_reason_and_removes_warning_on_recovery() ->
         );
         if second == 1861 {
             assert!(captions[0].contains("Не вдалося оновити дані адреси"));
+        }
+        if second == 13101 {
+            assert!(captions[4].contains("Адреса ще в черзі на перевірку"));
+        }
+        if second == 15001 {
+            assert!(captions[6].contains("Не вдалося оновити дані адреси"));
         }
         if second == 2201 {
             assert!(captions[2].contains("Оператор не вказав групу"));

@@ -676,12 +676,24 @@ pub async fn sync_subscription_batch(
                 .filter(|_| reference_schedule && manual_group_key.is_none())
                 .and_then(|l| {
                     use super::reference_delay::Reason;
+                    let group = l.group_key.as_deref()?;
+                    let queued = l.data_status.as_ref().is_some_and(|s| {
+                        s.check_deferred.unwrap_or(s.reason_code.as_deref() == Some("provider_queue"))
+                    });
                     let reason = if l.group_not_reported {
                         Reason::MissingGroup
+                    } else if queued
+                        && !sub.line_selection_needs_confirmation
+                        && !l.requires_line_selection
+                        && sub.last_confirmed_group_key.as_deref().is_some_and(|saved| {
+                            !saved.is_empty() && ordinal_ignore_case_eq(saved, group)
+                        })
+                    {
+                        Reason::Queued
                     } else {
                         Reason::Unavailable
                     };
-                    Some((l.group_key.as_deref()?, reason))
+                    Some((group, reason))
                 });
             let reference_reason = ctx.state.reference_delays.observe(
                 &sub.subscription_id,
