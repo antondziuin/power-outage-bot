@@ -31,6 +31,8 @@ Telegram Mini App:
 
 - For Mykolaiv use mykolaiv_obl with https://off.energy.mk.ua/ in the bot and Mini App. The operator supplies the queue and address catalog. Keep all six [eos_ua](https://github.com/oldevnet/eos_ua) feeds in Power API for comparison and out of the bot configuration and allowlist until verified.
 - Track an address, a single queue, or selected queues in a region. Set an optional timer to remove emergency alerts.
+- If a manually selected queue disappears, the bot checks two complete schedules at least a minute apart. It switches addresses back to automatic detection and asks queue-only subscribers to choose a new queue.
+- Telegram rate limits for schedule delivery survive restarts. The /admin panel shows deferred address notices, retries for pending changes, reminders missed since startup, and subscriptions with unconfirmed queues.
 - Ask about an outage by text or voice in a private chat. The assistant checks the saved address or queue and offers a choice when several match.
 - Choose frames or underlines for schedule changes and optionally list the changed intervals below the schedule.
 - **Schedule Change Marks**: Visual diff highlights (added/removed/changed half-hour slots)

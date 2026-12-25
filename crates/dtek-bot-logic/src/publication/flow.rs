@@ -1170,28 +1170,14 @@ pub fn is_edit_not_found_or_uneditable(result: &TelegramApiResult) -> bool {
 
 #[must_use]
 pub fn is_rate_limited(result: &TelegramApiResult) -> bool {
-    !result.success && result.status_code == Some(429)
+    !result.success && dtek_net::telegram::is_rate_limited(result)
 }
 
-/// Parses Telegram's `parameters.retry_after` seconds from `response_body` (or `"retry after N"` in `error_text`).
+/// Uses the transport's bounded retry delay, falling back to Telegram's text description.
 #[must_use]
 pub fn read_retry_after(result: &TelegramApiResult) -> Option<Duration> {
-    if let Some(body) = result
-        .response_body
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-    {
-        if let Ok(val) = serde_json::from_str::<Value>(body) {
-            if let Some(secs) = val
-                .get("parameters")
-                .and_then(|p| p.get("retry_after"))
-                .and_then(Value::as_i64)
-            {
-                if secs > 0 {
-                    return Some(Duration::seconds(secs));
-                }
-            }
-        }
+    if let Some(delay) = dtek_net::telegram::read_result_retry_after(result) {
+        return Duration::from_std(delay).ok();
     }
     if let Some(err) = result.error_text.as_deref() {
         let lower = err.to_ascii_lowercase();
@@ -1204,7 +1190,7 @@ pub fn read_retry_after(result: &TelegramApiResult) -> Option<Duration> {
                     .collect();
                 if let Ok(secs) = digits.parse::<i64>() {
                     if secs > 0 {
-                        return Some(Duration::seconds(secs));
+                        return Some(Duration::seconds(secs.min(86_400)));
                     }
                 }
             }
@@ -2796,4 +2782,55 @@ pub fn to_time_snapshots(details: &[ScheduleSlotsChangeDetail]) -> Vec<ScheduleC
             current_schedule_slots_summary: d.current_schedule_slots_summary.clone(),
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn publication_honors_telegram_rate_limit_even_when_http_status_differs() {
+        let body = r#"{"ok":false,"error_code":429,"parameters":{"retry_after":90}}"#;
+        let limited = TelegramApiResult::failed(
+            Some(400),
+            Some("Retry after 10".into()),
+            Some(body.into()),
+            true,
+        );
+        assert!(is_rate_limited(&limited));
+        assert_eq!(house_notice_retry_delay(&limited), Duration::seconds(90));
+        assert!(!is_rate_limited(&TelegramApiResult::ok(
+            Some(200),
+            Some(1),
+            Some(body.into())
+        )));
+        assert!(!is_rate_limited(&TelegramApiResult::failed(
+            Some(400),
+            None,
+            Some(r#"{"ok":false,"error_code":400}"#.into()),
+            true
+        )));
+    }
+
+    #[test]
+    fn publication_retry_delay_uses_text_fallback_and_bounds_both_sources() {
+        let limited = TelegramApiResult::failed(
+            Some(429),
+            Some("Too Many Requests: retry after 75 seconds".into()),
+            Some(r#"{"parameters":{"retry_after":0}}"#.into()),
+            true,
+        );
+        assert!(is_rate_limited(&limited));
+        assert_eq!(read_retry_after(&limited), Some(Duration::seconds(75)));
+
+        let huge = i64::MAX;
+        let body = json!({"parameters": {"retry_after": huge}}).to_string();
+        for (text, body) in [
+            (None, Some(body)),
+            (Some(format!("Retry after {huge}")), None),
+        ] {
+            let result = TelegramApiResult::failed(Some(429), text, body, true);
+            assert_eq!(read_retry_after(&result), Some(Duration::days(1)));
+        }
+    }
 }

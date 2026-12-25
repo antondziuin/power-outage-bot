@@ -20,7 +20,7 @@ use crate::admin::{
 use crate::error::BotResult;
 use crate::fingerprints::{interactive_sync_target_fingerprint, push_field_str, sha256_upper};
 use crate::parsing::{compact_manage_selector, sanitize_for_telegram_html};
-use crate::ports::{BotPorts, BotRuntimeConfig, InlineButton};
+use crate::ports::{BotPorts, BotRuntimeConfig, InlineButton, QueueHealth};
 use crate::state::BotRuntimeState;
 
 const SOURCES_PAGE_SIZE: usize = 8;
@@ -39,9 +39,23 @@ fn hours_match(sub: &ChannelSubscriptionState, day: &str, expected: &Halves) -> 
         return false;
     };
     if sub.is_all_groups_subscription {
-        return !expected.is_empty()
-            && message.published_group_key.is_empty()
-            && actual == *expected;
+        if actual.is_empty() || !message.published_group_key.is_empty() {
+            return false;
+        }
+        let Some(selection) = sub
+            .post_appearance_settings
+            .as_ref()
+            .map(|settings| &settings.selected_group_keys)
+            .filter(|keys| !keys.is_empty())
+        else {
+            return actual == *expected;
+        };
+        // Match regional_selection: only selected queues published for this day
+        // are present in the saved post. Both maps use the same key ordering.
+        let selected: std::collections::HashSet<_> = selection.iter().map(String::as_str).collect();
+        return actual.iter().eq(expected
+            .iter()
+            .filter(|(group, _)| selected.contains(group.as_str())));
     }
     let Some(group) = sub.group_key.as_deref().filter(|g| !g.is_empty()) else {
         return false;
@@ -84,6 +98,80 @@ pub(super) fn sync_breakdown(st: &BotRuntimeState) -> String {
         .map(|(why, n)| format!("{why} {n}"))
         .collect::<Vec<_>>()
         .join(" · ")
+}
+
+fn unconfirmed_group(sub: &ChannelSubscriptionState, data_api: bool) -> bool {
+    if !sub.enabled || sub.is_all_groups_subscription {
+        return false;
+    }
+    if sub.line_selection_needs_confirmation
+        || crate::outage_text::is_obsolete_group_error(sub.last_sync_error.as_deref())
+    {
+        return true;
+    }
+    if sub
+        .manual_group_key
+        .as_deref()
+        .is_some_and(|key| !key.trim().is_empty())
+    {
+        return false;
+    }
+    let Some(group) = sub
+        .group_key
+        .as_deref()
+        .filter(|key| !key.trim().is_empty())
+    else {
+        return true;
+    };
+    let reference = sub.group_label.as_deref().is_some_and(|label| {
+        label
+            .trim_end()
+            .ends_with(dtek_core::display::ScheduleCaptionBuilder::REFERENCE_GROUP_SUFFIX)
+    });
+    reference
+        || (data_api
+            && crate::publication::flow::is_data_api_personal_address(sub)
+            && sub
+                .last_confirmed_group_key
+                .as_deref()
+                .is_none_or(|saved| !group.eq_ignore_ascii_case(saved)))
+}
+
+/// Queue gauges are point-in-time counts. The deadline counter only covers observed
+/// reminders during this process and must never be presented as a durable daily total.
+pub(super) fn append_delivery_health(
+    text: &mut String,
+    st: &BotRuntimeState,
+    data_api: bool,
+    queue: Option<&QueueHealth>,
+) {
+    let unconfirmed = st
+        .persistent
+        .subscriptions
+        .values()
+        .filter(|sub| unconfirmed_group(sub, data_api))
+        .count();
+    let _ = writeln!(
+        text,
+        "Активних підписок із непідтвердженою групою зараз — {unconfirmed}."
+    );
+    if let Some(q) = queue {
+        let _ = writeln!(
+            text,
+            "Відкладених адресних сповіщень зараз — {}. Повторних спроб для змін у поточній черзі — {}.",
+            q.deferred_house, q.retry_attempts
+        );
+    } else {
+        text.push_str("Дані про відкладені сповіщення та повторні спроби недоступні.\n");
+    }
+    let missed = crate::publication::health::missed_reminders()
+        .filter(|_| data_api)
+        .map_or_else(|| "дані недоступні".to_owned(), |n| n.to_string());
+    let _ = writeln!(
+        text,
+        "Прострочених нагадувань від запуску бота (допуск {} с) — {missed}.",
+        dtek_core::schedule::ScheduleReminderPlanner::MAXIMUM_LATENESS_SECS
+    );
 }
 
 // Compare the persisted message baseline with a recent valid probe. A later
@@ -221,6 +309,12 @@ pub async fn render_schedule_delivery_metrics(
             .await
             .ok()
             .flatten();
+        append_delivery_health(
+            &mut text,
+            &state.borrow(),
+            crate::fsm::helpers::data_api_enabled(ports, config),
+            queue.as_ref(),
+        );
         text.push_str(&crate::publication::health::summary(now, queue.as_ref()));
         text.push_str(&crate::publication::health::probe_summary(now, config));
         let mut sources = ports.ops_store.load_delivery_overview(&db).await?;
@@ -843,6 +937,108 @@ pub fn delivery_reason_label(reason: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn group_health_counts_active_uncertain_subscriptions_once() {
+        let mut sub = ChannelSubscriptionState {
+            enabled: true,
+            region_id: "kyiv".into(),
+            street: "Тестова".into(),
+            house: "1".into(),
+            group_key: Some("GPV1.1".into()),
+            ..Default::default()
+        };
+        assert!(!unconfirmed_group(&sub, false));
+        assert!(unconfirmed_group(&sub, true));
+        sub.last_confirmed_group_key = Some("GPV2.1".into());
+        assert!(unconfirmed_group(&sub, true));
+        sub.last_confirmed_group_key = sub.group_key.clone();
+        assert!(!unconfirmed_group(&sub, true));
+        sub.group_label = Some("Група 1.1 (довідковий графік)".into());
+        assert!(unconfirmed_group(&sub, true));
+        sub.manual_group_key = sub.group_key.clone();
+        assert!(!unconfirmed_group(&sub, true));
+        sub.last_sync_error = Some("obsolete-group: 1.1".into());
+        assert!(unconfirmed_group(&sub, true));
+        sub.last_sync_error = None;
+        sub.line_selection_needs_confirmation = true;
+        assert!(unconfirmed_group(&sub, true));
+        sub.enabled = false;
+        assert!(!unconfirmed_group(&sub, true));
+        sub.enabled = true;
+        sub.is_all_groups_subscription = true;
+        assert!(!unconfirmed_group(&sub, true));
+    }
+
+    #[test]
+    fn delivery_health_distinguishes_missing_queue_from_zero_without_exposing_addresses() {
+        let (mut st, _) = BotRuntimeState::new();
+        st.persistent.subscriptions.insert(
+            "private-id".into(),
+            ChannelSubscriptionState {
+                enabled: true,
+                address_label: "private-address".into(),
+                ..Default::default()
+            },
+        );
+        let mut text = String::new();
+        append_delivery_health(&mut text, &st, false, None);
+        assert!(text.contains("непідтвердженою групою зараз — 1"));
+        assert!(text.contains("повторні спроби недоступні"));
+        assert!(text.contains("допуск 90 с) — дані недоступні"));
+        assert!(!text.contains("private"));
+        text.clear();
+        let queue = QueueHealth {
+            retry_attempts: 7,
+            ..Default::default()
+        };
+        append_delivery_health(&mut text, &st, true, Some(&queue));
+        assert!(text.contains("адресних сповіщень зараз — 0"));
+        assert!(text.contains("змін у поточній черзі — 7"));
+        assert!(text.contains("від запуску бота (допуск 90 с)"));
+    }
+
+    #[test]
+    fn regional_coverage_matches_the_selected_queues_available_on_that_day() {
+        use dtek_core::models::{DayMessageState, PostAppearanceSettings};
+        let mut expected = Halves::from([
+            ("GPV1.1".into(), "0".repeat(48)),
+            ("GPV2.1".into(), "1".repeat(48)),
+        ]);
+        let matches = |selection: &[&str], actual: &Halves, expected: &Halves| {
+            let mut sub = ChannelSubscriptionState {
+                is_all_groups_subscription: true,
+                post_appearance_settings: Some(PostAppearanceSettings {
+                    selected_group_keys: selection.iter().map(|key| key.to_string()).collect(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            sub.day_messages.insert(
+                "day".into(),
+                DayMessageState {
+                    message_id: 1,
+                    published_schedule_halves_json: serde_json::to_string(actual).unwrap(),
+                    ..Default::default()
+                },
+            );
+            hours_match(&sub, "day", expected)
+        };
+        let post = Halves::from([("GPV2.1".into(), "1".repeat(48))]);
+        assert!(matches(&[], &expected, &expected));
+        assert!(!matches(&[], &post, &expected));
+        assert!(matches(&["GPV2.1"], &post, &expected));
+        assert!(!matches(&["GPV2.1"], &expected, &expected));
+        assert!(!matches(&["GPV3.1"], &Halves::new(), &expected));
+
+        let selected = ["GPV2.1", "GPV3.1"];
+        expected.insert("GPV1.1".into(), "2".repeat(48));
+        assert!(matches(&selected, &post, &expected));
+        expected.insert("GPV3.1".into(), "0".repeat(48));
+        assert!(!matches(&selected, &post, &expected));
+        expected.insert("GPV2.1".into(), "0".repeat(48));
+        assert!(!matches(&["GPV2.1"], &post, &expected));
+    }
 
     #[test]
     fn later_sync_changes_current_coverage_without_changing_history() {

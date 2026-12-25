@@ -15,8 +15,8 @@ use super::helpers::{
     build_manage_chat_display_name, data_api_address_matches, find_owned_subscription_by_selector,
     format_epoch_dd_mm_yyyy, is_chat_with_bot_subscription, manage_config_fingerprint_for_sub,
     owned_subscriptions_sorted, publication_button_hint, resolve_subscription_group_text_for_ui,
-    try_build_topic_display_text, try_resolve_manage_schedule_day_preview, uses_data_api,
-    MANAGE_LIST_PAGE_SIZE,
+    try_build_topic_display_text, try_resolve_manage_schedule_day_preview, usable_day,
+    uses_data_api, MANAGE_LIST_PAGE_SIZE,
 };
 use super::navigation::{has_saved_addresses_screen, show_navigation_screen};
 use crate::error::BotResult;
@@ -113,17 +113,6 @@ fn is_qualified(sub: &ChannelSubscriptionState, day: &DayMessageState) -> bool {
             .group_label
             .as_deref()
             .is_some_and(|g| g.ends_with(ScheduleCaptionBuilder::REFERENCE_GROUP_SUFFIX))
-}
-
-fn usable_day(sub: &ChannelSubscriptionState, day: &DayMessageState) -> bool {
-    let slots = day.schedule_slots_summary.trim();
-    let group = sub.manual_group_key.as_ref().or(sub.group_key.as_ref());
-    day.message_id > 0
-        && day.pending_publish_operation_key.is_none()
-        && !slots.is_empty()
-        && !matches!(slots, "дані графіка недоступні" | "невідомо")
-        && (day.published_group_key.is_empty()
-            || group.is_some_and(|g| g.eq_ignore_ascii_case(&day.published_group_key)))
 }
 
 fn group_only_parts(sub: &ChannelSubscriptionState) -> Option<(&str, String)> {
@@ -242,7 +231,7 @@ fn confirmed_end(
         return Some(end);
     }
     let tomorrow = try_resolve_manage_schedule_day_preview(sub, "tomorrow", tz, now).0?;
-    if !usable_day(sub, &tomorrow) || is_qualified(sub, &tomorrow) {
+    if is_qualified(sub, &tomorrow) {
         return None;
     }
     let summary = tomorrow.schedule_slots_summary.trim();
@@ -278,7 +267,7 @@ fn today_text(sub: &ChannelSubscriptionState, now: DateTime<Utc>, tz: Tz) -> Str
         return text;
     }
     let (day, _) = try_resolve_manage_schedule_day_preview(sub, "today", tz, now);
-    let Some(day) = day.filter(|d| usable_day(sub, d)) else {
+    let Some(day) = day else {
         text.push_str("\nПідтвердженого графіка на сьогодні поки немає.");
         return text;
     };
@@ -742,6 +731,56 @@ mod tests {
             text.ends_with("Джерело перевірено 12.12 о 22:13."),
             "{text}"
         );
+    }
+
+    #[test]
+    fn day_previews_require_a_completed_publication_for_the_selected_group() {
+        let local = KYIV_TZ.with_ymd_and_hms(2026, 12, 31, 23, 30, 0).unwrap();
+        let now = local.with_timezone(&Utc);
+        let mut sub = ChannelSubscriptionState {
+            group_key: Some("GPV1.1".into()),
+            manual_group_key: Some("GPV4.1".into()),
+            ..Default::default()
+        };
+        let epoch = local_day_epoch(local.date_naive(), KYIV_TZ);
+        let day = DayMessageState {
+            day_epoch: epoch,
+            message_id: 42,
+            published_group_key: "GPV4.1".into(),
+            schedule_slots_summary: "відключень за графіком не очікується".into(),
+            ..Default::default()
+        };
+        let available = |sub: &mut ChannelSubscriptionState, day: DayMessageState| {
+            sub.day_messages.insert(epoch.to_string(), day);
+            try_resolve_manage_schedule_day_preview(sub, "today", KYIV_TZ, now)
+                .0
+                .is_some()
+        };
+        assert!(available(&mut sub, day.clone()));
+        for invalid in [
+            DayMessageState {
+                pending_publish_operation_key: Some("pending".into()),
+                ..day.clone()
+            },
+            DayMessageState {
+                published_group_key: "GPV1.1".into(),
+                ..day.clone()
+            },
+            DayMessageState {
+                schedule_slots_summary: "дані графіка недоступні".into(),
+                ..day.clone()
+            },
+        ] {
+            assert!(!available(&mut sub, invalid));
+        }
+        sub.is_all_groups_subscription = true;
+        sub.manual_group_key = None;
+        sub.group_key = None;
+        let regional = DayMessageState {
+            published_group_key: String::new(),
+            ..day
+        };
+        assert!(available(&mut sub, regional));
     }
 
     #[test]

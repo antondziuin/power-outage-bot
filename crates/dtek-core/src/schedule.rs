@@ -945,6 +945,12 @@ fn plan_reminders(
         else {
             return Vec::new();
         };
+        // Suppliers can label the end of the final hour as either 00:00 or 24:00.
+        let end = if start == 23 * 60 && end == 0 {
+            24 * 60
+        } else {
+            end
+        };
         if end - start != 60 {
             return Vec::new();
         }

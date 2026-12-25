@@ -384,6 +384,11 @@ pub async fn sync_subscription_batch(
             use_api,
             subscriptions: mut region_group,
         } = batch;
+        let reset_observations = |subs: &[ChannelSubscriptionState]| {
+            for sub in subs {
+                ctx.state.obsolete_groups.reset(&sub.subscription_id);
+            }
+        };
         let Some(source_url) = ctx
             .config
             .bot
@@ -392,6 +397,7 @@ pub async fn sync_subscription_batch(
             .filter(|u| !u.trim().is_empty())
             .cloned()
         else {
+            reset_observations(&region_group);
             let err = format!(
                 "Region '{region_id}' is missing in TelegramChannelOutageBot:RegionSources."
             );
@@ -472,6 +478,7 @@ pub async fn sync_subscription_batch(
         }
 
         if !snapshot.success {
+            reset_observations(&region_group);
             let err = snapshot
                 .error
                 .unwrap_or_else(|| format!("Failed to fetch region '{region_id}'."));
@@ -494,6 +501,7 @@ pub async fn sync_subscription_batch(
         }
 
         let Ok(schedule_root) = serde_json::from_str::<Value>(&snapshot.schedule_json) else {
+            reset_observations(&region_group);
             let err = format!("Failed to parse schedule JSON for region '{region_id}'.");
             for sub in &mut region_group {
                 report.failed += 1;
@@ -506,6 +514,7 @@ pub async fn sync_subscription_batch(
             read_schedule_version_stamp(&schedule_root, Some(&source_url), tz, ctx.now_utc);
         let day_epochs = resolve_target_day_epochs(&schedule_root, tz, ctx.now_utc);
         if day_epochs.is_empty() {
+            reset_observations(&region_group);
             if use_api {
                 let note = "Графік на сьогодні або завтра відсутній у джерелі (fact.data порожній або містить лише інші дати).";
                 record_region_no_schedule_info(ctx, &region_id, note, &mut region_group);
@@ -643,33 +652,43 @@ pub async fn sync_subscription_batch(
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
 
-            // Detect obsolete manual groups when the region schedule is healthy and populated
-            // (e.g., DTEK Dnipro switching from 12 *.1/*.2 groups to 18 *.1 groups, or Kyiv).
-            if let Some(ref manual) = manual_group_key.clone() {
-                if is_group_obsolete_in_fact_and_preset(
+            if let Some(manual) = manual_group_key.clone().filter(|manual| {
+                is_group_obsolete_in_fact_and_preset(
                     schedule_root.get("fact").unwrap_or(&Value::Null),
                     schedule_root.get("preset"),
                     manual,
+                    dtek_core::time::local_day_epoch(
+                        ctx.now_utc.with_timezone(&tz).date_naive(),
+                        tz,
+                    ),
+                )
+            }) {
+                // One timestamp per fetch, even if processing the batch takes minutes.
+                // This group has no publishable rows on any day; leave existing posts intact.
+                if !ctx.state.obsolete_groups.confirm(
+                    &sub.subscription_id,
+                    &expected_target,
+                    region_data_obtained_utc,
                 ) {
-                    let has_address =
-                        !sub.street.trim().is_empty() || !sub.house.trim().is_empty();
-                    if has_address {
-                        auto_migrate_obsolete_address_manual_group(ctx, &region_id, sub, manual)
-                            .await?;
-                        manual_group_key = None;
-                        if lookup.is_none() {
-                            // Lookup was skipped because manual_group_key was set before fetch;
-                            // next scheduled or interactive sync will resolve the live address group.
-                            report.processed += 1;
-                            continue;
-                        }
-                    } else {
-                        notify_obsolete_group_only_subscription(ctx, &region_id, sub, manual)
-                            .await?;
+                    report.processed += 1;
+                    continue;
+                }
+                if !sub.street.trim().is_empty() || !sub.house.trim().is_empty() {
+                    auto_migrate_obsolete_address_manual_group(ctx, &region_id, sub, &manual)
+                        .await?;
+                    manual_group_key = None;
+                    if lookup.is_none() {
+                        // Next sync will resolve the address without the manual override.
                         report.processed += 1;
                         continue;
                     }
+                } else {
+                    notify_obsolete_group_only_subscription(ctx, &region_id, sub, &manual).await?;
+                    report.processed += 1;
+                    continue;
                 }
+            } else {
+                ctx.state.obsolete_groups.reset(&sub.subscription_id);
             }
 
             let problem = lookup
@@ -1469,7 +1488,8 @@ async fn notify_subscription_chat(
     }
     if is_rate_limited(&res) {
         ctx.cooldowns
-            .start_cooldown(&sub.channel_chat_id, &res, finished, None);
+            .start_cooldown(&sub.channel_chat_id, &res, finished, None)
+            .await;
     } else {
         handle_telegram_chat_failure(ctx, sub, &res).await?;
     }
@@ -1496,7 +1516,8 @@ async fn set_publish_error(
         }
         if is_rate_limited(failure) {
             ctx.cooldowns
-                .start_cooldown(&sub.channel_chat_id, failure, ctx.now_utc, None);
+                .start_cooldown(&sub.channel_chat_id, failure, ctx.now_utc, None)
+                .await;
             return Ok(());
         }
     }
@@ -1579,22 +1600,20 @@ async fn set_subscription_error(
     Ok(())
 }
 
-/// Returns `true` only when the regional schedule is demonstrably populated (`>= 12` valid `GPV*`
-/// groups on at least one scheduled day) AND `group_key` is absent from every scheduled day in
-/// `fact.data`.
+/// Only today's complete rows can justify resetting a manual choice. Presence
+/// on any supplied day still vetoes migration, including a partial tomorrow.
 ///
 /// Intentionally does NOT treat `preset.sch_names` as authoritative proof that a group is still
 /// active: operators such as DTEK Dnipro (`48` preset names vs `18` live `GPV1.1..GPV18.1` groups)
 /// and DTEK Kyiv (`120` preset names vs `60` live `GPV1.1..GPV60.1` groups) retain retired `*.2`
 /// keys inside `preset.sch_names` and `preset.data` after migrating their queue grid.
-/// Requiring `>= 12` populated `GPV*` groups in `fact.data` prevents false positives on empty,
-/// degraded, or partial regional updates (e.g., Ivano-Frankivsk snapshots temporarily publishing
-/// only 6 or 10 of 12 queues).
+/// Keep the 12-group minimum as an additional guard against truncated rosters.
 #[must_use]
 pub fn is_group_obsolete_in_fact_and_preset(
     fact: &Value,
-    _preset: Option<&Value>,
+    preset: Option<&Value>,
     group_key: &str,
+    today_epoch: i64,
 ) -> bool {
     let wanted = group_key.trim();
     if wanted.is_empty() {
@@ -1603,29 +1622,24 @@ pub fn is_group_obsolete_in_fact_and_preset(
     let Some(days_obj) = fact.get("data").and_then(Value::as_object) else {
         return false;
     };
-    let mut populated_day_seen = false;
-    for day_val in days_obj.values() {
-        let Some(groups_obj) = day_val.as_object() else {
-            continue;
-        };
-        let valid_gpv_count = groups_obj
-            .iter()
-            .filter(|(k, v)| {
-                k.to_ascii_uppercase().starts_with("GPV")
-                    && v.as_object().is_some_and(|hours| !hours.is_empty())
-            })
-            .count();
-        if valid_gpv_count >= 12 {
-            populated_day_seen = true;
-        }
-        if groups_obj
-            .keys()
-            .any(|k| ordinal_ignore_case_eq(k, wanted))
-        {
-            return false;
-        }
+    let Some(today) = days_obj
+        .get(&today_epoch.to_string())
+        .and_then(Value::as_object)
+    else {
+        return false;
+    };
+    if today.len() < 12
+        || days_obj
+            .values()
+            .filter_map(Value::as_object)
+            .any(|rows| rows.keys().any(|key| ordinal_ignore_case_eq(key, wanted)))
+    {
+        return false;
     }
-    populated_day_seen
+    today
+        .keys()
+        .all(|key| crate::parsing::is_strict_gpv_key(key))
+        && dtek_core::display::has_complete_group_rows(today, preset)
 }
 
 async fn auto_migrate_obsolete_address_manual_group(
@@ -1636,15 +1650,17 @@ async fn auto_migrate_obsolete_address_manual_group(
 ) -> BotResult<()> {
     let prev_err = sub.last_sync_error.clone();
     record_subscription_source_recovery(ctx, region_id, sub, prev_err.as_deref());
+    let expected_target = interactive_sync_target(sub);
     sub.manual_group_key = None;
     sub.last_sync_error = None;
     sub.last_owner_notified_sync_error = None;
     sub.updated_at_utc = ctx.now_utc;
 
-    let _ = ctx.state.post(StateCommand::ClearObsoleteManualGroup {
+    ctx.state.post(StateCommand::ClearObsoleteManualGroup {
         subscription_id: sub.subscription_id.clone(),
+        expected_target,
         updated_at_utc: ctx.now_utc,
-    });
+    })?;
 
     if sub.owner_user_id > 0 {
         let owner_chat = sub.owner_user_id.to_string();
@@ -1704,12 +1720,12 @@ async fn notify_obsolete_group_only_subscription(
     sub.last_owner_notified_sync_error = Some(error_marker.clone());
     sub.updated_at_utc = ctx.now_utc;
 
-    let _ = ctx.state.post(StateCommand::SetSyncError {
+    ctx.state.post(StateCommand::MarkObsoleteGroup {
         subscription_id: sub.subscription_id.clone(),
-        last_sync_error: Some(error_marker.clone()),
-        last_owner_notified_sync_error: Some(error_marker),
-        clear_owner_notified: false,
-    });
+        expected_target: interactive_sync_target(sub),
+        marker: error_marker,
+        updated_at_utc: ctx.now_utc,
+    })?;
 
     if changed && sub.owner_user_id > 0 {
         let owner_chat = sub.owner_user_id.to_string();
@@ -2305,6 +2321,7 @@ fn format_region_for_admin(region_name: &str, region_id: &str) -> String {
 
 fn is_permanent_admin_delivery_failure(result: &TelegramApiResult) -> bool {
     !result.success
+        && !is_rate_limited(result)
         && (result.status_code == Some(403)
             || (result.status_code == Some(400)
                 && result
@@ -2407,6 +2424,20 @@ mod notice_tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct CountAcks(AtomicUsize);
+
+    #[test]
+    fn rate_limited_admin_notice_stays_pending() {
+        let result = TelegramApiResult::failed(
+            Some(403),
+            None,
+            Some(r#"{"ok":false,"error_code":429}"#.into()),
+            true,
+        );
+        assert!(!is_permanent_admin_delivery_failure(&result));
+        assert!(is_permanent_admin_delivery_failure(
+            &TelegramApiResult::failed(Some(403), None, None, true,)
+        ));
+    }
 
     impl RegionalQuotaHook for CountAcks {
         fn is_at_minute_limit(&self, _: &str, _: DateTime<Utc>) -> bool {

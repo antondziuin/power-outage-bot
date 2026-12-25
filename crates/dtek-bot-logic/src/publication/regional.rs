@@ -557,7 +557,7 @@ pub struct RegionalWatchCoordinator {
     deferred: VecDeque<DeferredCheckpoint>,
     regular_confirmations: HashMap<String, RegularPublicationConfirmation>,
     quota: Arc<PerChatQuotaTracker>,
-    cooldowns: ChatCooldownTracker,
+    cooldowns: Arc<ChatCooldownTracker>,
     next_key_refresh_utc: Option<DateTime<Utc>>,
 }
 
@@ -570,6 +570,10 @@ impl Default for RegionalWatchCoordinator {
 impl RegionalWatchCoordinator {
     #[must_use]
     pub fn new() -> Self {
+        Self::with_cooldowns(Arc::new(ChatCooldownTracker::new()))
+    }
+
+    pub(crate) fn with_cooldowns(cooldowns: Arc<ChatCooldownTracker>) -> Self {
         Self {
             watch: RegionalScheduleWatch::new(),
             probe_states: HashMap::new(),
@@ -578,7 +582,7 @@ impl RegionalWatchCoordinator {
             deferred: VecDeque::new(),
             regular_confirmations: HashMap::new(),
             quota: Arc::new(PerChatQuotaTracker::default()),
-            cooldowns: ChatCooldownTracker::new(),
+            cooldowns,
             next_key_refresh_utc: None,
         }
     }
@@ -2765,7 +2769,8 @@ async fn publish_regional_candidate(
         if let Some(ref failure) = result.telegram_failure {
             if is_rate_limited(failure) {
                 ctx.cooldowns
-                    .start_cooldown(&sub.channel_chat_id, failure, ctx.now_utc, None);
+                    .start_cooldown(&sub.channel_chat_id, failure, ctx.now_utc, None)
+                    .await;
                 return Ok(RegionalCandidateOutcome::Throttled);
             }
             if ctx.is_requested_publication_current(&sub.subscription_id, &target, user_revision) {
@@ -2902,7 +2907,8 @@ async fn publish_regional_candidate(
             }
             if is_rate_limited(&send_res) {
                 ctx.cooldowns
-                    .start_cooldown(&sub.channel_chat_id, &send_res, ctx.now_utc, None);
+                    .start_cooldown(&sub.channel_chat_id, &send_res, ctx.now_utc, None)
+                    .await;
                 return Ok(RegionalCandidateOutcome::Throttled);
             }
             if !send_res.is_explicit_rejection {

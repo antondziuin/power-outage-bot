@@ -341,8 +341,13 @@ impl BotEngine {
         }
 
         let bot_id = self.initialize(&shutdown).await?;
+        let store = self
+            .ports
+            .ops_store
+            .chat_cooldown_store(&self.config.state_db_path(), bot_id);
+        let cooldowns = Arc::new(ChatCooldownTracker::restore(store, Utc::now()).await);
         let bg_cancel = shutdown.child_token();
-        let mut bg_tasks = self.spawn_background_loops(bot_id, bg_cancel.clone());
+        let mut bg_tasks = self.spawn_background_loops(bot_id, bg_cancel.clone(), cooldowns);
 
         let main_result = self.run_main_poll_loop(bot_id, &shutdown).await;
 
@@ -371,10 +376,16 @@ impl BotEngine {
     }
 
     /// Spawns the 7 background loops plus `ResolvedScheduleRetention` onto Tokio's multi-thread pool.
-    fn spawn_background_loops(&self, bot_id: i64, cancel: CancellationToken) -> JoinSet<()> {
+    fn spawn_background_loops(
+        &self,
+        bot_id: i64,
+        cancel: CancellationToken,
+        shared_cooldowns: Arc<ChatCooldownTracker>,
+    ) -> JoinSet<()> {
         let mut tasks = JoinSet::new();
-        let regional_coordinator = Arc::new(AsyncMutex::new(RegionalWatchCoordinator::new()));
-        let shared_cooldowns = Arc::new(ChatCooldownTracker::new());
+        let regional_coordinator = Arc::new(AsyncMutex::new(
+            RegionalWatchCoordinator::with_cooldowns(Arc::clone(&shared_cooldowns)),
+        ));
 
         if self.config.bot.enabled
             && self.config.bot.status_dashboard_enabled

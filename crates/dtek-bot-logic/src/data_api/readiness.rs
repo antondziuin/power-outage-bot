@@ -42,6 +42,7 @@ use crate::parsing::sanitize_for_telegram_html;
 use crate::ports::{
     BotPorts, BotRuntimeConfig, DataApiPort, DataApiStateStorePort, SendLane, SendTextRequest,
 };
+use crate::publication::interactive_sync_target;
 use crate::publication::source_sync::is_group_obsolete_in_fact_and_preset;
 use crate::state::{DataApiCacheUpdate, StateCommand, StateHandle};
 
@@ -692,7 +693,7 @@ pub async fn run_readiness_loop_tick(
     let mut personal_map: HashMap<String, DtekDataApiSubscription> = HashMap::new();
     let mut inactive: HashSet<String> = HashSet::new();
     let mut failures: HashMap<String, String> = HashMap::new();
-    let mut fingerprints: HashMap<String, String> = HashMap::new();
+    let mut fingerprints = HashMap::new();
     let mut bindings: HashMap<String, BotDataApiBinding> = HashMap::new();
 
     for local in &candidates {
@@ -710,7 +711,13 @@ pub async fn run_readiness_loop_tick(
         }
         fingerprints.insert(
             local.subscription_id.clone(),
-            data_api_publication_fingerprint(local),
+            (
+                data_api_publication_fingerprint(local),
+                local
+                    .manual_group_key
+                    .as_ref()
+                    .map(|_| interactive_sync_target(local)),
+            ),
         );
         if let Some(binding) = routing.find_saved_binding(&local.subscription_id).cloned() {
             bindings.insert(local.subscription_id.clone(), binding);
@@ -845,11 +852,16 @@ pub async fn run_readiness_loop_tick(
         if is_data_api_publication_active(config, routing, local, now_utc) {
             continue;
         }
-        let Some(fingerprint) = fingerprints.get(&local.subscription_id) else {
+        let Some((fingerprint, manual_target)) = fingerprints.get(&local.subscription_id) else {
             all_ready = false;
             continue;
         };
-        if *fingerprint != data_api_publication_fingerprint(local) {
+        if *fingerprint != data_api_publication_fingerprint(local)
+            || manual_target
+                .as_ref()
+                .is_some_and(|target| *target != interactive_sync_target(local))
+        {
+            state_handle.obsolete_groups.reset(&local.subscription_id);
             all_ready = false;
             continue;
         }
@@ -857,8 +869,8 @@ pub async fn run_readiness_loop_tick(
         let region_key = local.region_id.to_ascii_lowercase();
         // Auto-migrate address subscriptions whose manual_group_key no longer exists in the
         // region's live Data API schedule (e.g., old Kyiv/Dnipro *.2 manual overrides).
-        if let (Some(region), Some(manual)) = (
-            regions.get(&region_key),
+        if let (Some(target), Some(manual)) = (
+            manual_target.as_deref(),
             local
                 .manual_group_key
                 .as_deref()
@@ -866,14 +878,37 @@ pub async fn run_readiness_loop_tick(
                 .filter(|s| !s.is_empty()),
         ) {
             let has_address = !local.street.trim().is_empty() || !local.house.trim().is_empty();
-            if has_address
-                && !region.is_stale
-                && is_group_obsolete_in_fact_and_preset(&region.fact, Some(&region.preset), manual)
-            {
-                let _ = state_handle.post(StateCommand::ClearObsoleteManualGroup {
+            let tz = config.time_zone();
+            let missing = regions.get(&region_key).is_some_and(|region| {
+                !region.is_stale
+                    && source_id_for_region(&local.region_id) == Some(region.source_id.as_str())
+                    && is_group_obsolete_in_fact_and_preset(
+                        &region.fact,
+                        Some(&region.preset),
+                        manual,
+                        dtek_core::time::local_day_epoch(now_utc.with_timezone(&tz).date_naive(), tz),
+                    )
+            });
+            if !missing || failures.contains_key(&local.subscription_id) {
+                state_handle.obsolete_groups.reset(&local.subscription_id);
+            } else if has_address {
+                if !state_handle
+                    .obsolete_groups
+                    .confirm(&local.subscription_id, target, now_utc)
+                    || state_handle
+                        .latest_subscription_for_publish(&local.subscription_id)
+                        .is_none_or(|current| {
+                            !current.enabled || interactive_sync_target(&current) != target
+                        })
+                {
+                    all_ready = false;
+                    continue;
+                }
+                state_handle.post(StateCommand::ClearObsoleteManualGroup {
                     subscription_id: local.subscription_id.clone(),
+                    expected_target: target.to_owned(),
                     updated_at_utc: now_utc,
-                });
+                })?;
                 if local.owner_user_id > 0 {
                     let owner_chat = local.owner_user_id.to_string();
                     let region_name = config.region_display_name(&local.region_id);

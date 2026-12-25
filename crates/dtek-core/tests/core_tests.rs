@@ -1602,6 +1602,29 @@ fn schedule_reminder_planner_edge_cases() {
         1
     );
 
+    // A midnight end is valid for 23:00 only. A malformed midday slot invalidates
+    // the entire grid, even if the planned outage is later in the evening.
+    for (key, start) in [("24", "23:00"), ("12", "11:00")] {
+        let mut region = cross_region.clone();
+        let mut house = valid_house.clone();
+        let slot = json!([format!("{start}-00:00"), start, "00:00"]);
+        region.preset["time_zone"][key] = slot.clone();
+        house.state.as_mut().unwrap()["lines"][0]["schedule"]["time_zone"][key] = slot;
+        let expected = if key == "24" {
+            cross_reminders.as_slice()
+        } else {
+            &[]
+        };
+        assert_eq!(
+            ScheduleReminderPlanner::for_group(&sub, &region, KYIV_TZ, now_midnight),
+            expected
+        );
+        assert_eq!(
+            ScheduleReminderPlanner::for_house(&sub, &house, KYIV_TZ, now_midnight),
+            expected
+        );
+    }
+
     let mut stale_house = valid_house.clone();
     stale_house.is_stale = true;
     assert!(

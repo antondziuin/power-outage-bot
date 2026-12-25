@@ -1373,6 +1373,57 @@ async fn paused_shared_address_shows_its_warning_on_the_card_without_starting_a_
 // ── 6. Manage Callbacks, Fingerprint Freshness, Reminders, Confirm Expiry ────
 
 #[tokio::test]
+async fn manage_group_buttons_accept_whole_queues_only_in_chernivtsi() -> TestResult {
+    let (state, harness, ports, mut config) = make_harness();
+    let uid = 4003;
+    config
+        .bot
+        .region_sources
+        .insert("chernivtsi".into(), "https://example.com/schedule".into());
+    harness.collector.snapshots.lock().insert(
+        "chernivtsi".into(),
+        DtekRegionSnapshot {
+            success: true,
+            schedule_json: json!({"fact":{"data":{"1735689600":{"GPV12":{"1":"yes"}}}}})
+                .to_string(),
+            ..Default::default()
+        },
+    );
+    for (id, region, current, invalid) in [
+        ("S1", "chernivtsi", "GPV1", "GPV1.1"),
+        ("S2", "kyiv", "GPV1.1", "GPV12"),
+    ] {
+        let mut sub = make_subscription(id, uid, "-10042", region, "", "", "", current);
+        sub.manual_group_key = Some(current.into());
+        let wrong = manage_group_pick_callback(&sub, invalid, 0);
+        state
+            .borrow_mut()
+            .persistent
+            .subscriptions
+            .insert(id.into(), sub);
+        dispatch_manage_cb(&state, &ports, &config, uid, uid, 5, "invalid", &wrong).await?;
+        assert_eq!(
+            state.borrow().persistent.subscriptions[id]
+                .manual_group_key
+                .as_deref(),
+            Some(current)
+        );
+    }
+    let change = "manage:group_change:S1|0";
+    dispatch_manage_cb(&state, &ports, &config, uid, uid, 5, "change", change).await?;
+    let (_, _, rows) = latest_inline_rows(&harness).ok_or("missing queue picker")?;
+    let pick = find_callback_matching(&rows, "manage:gp:S1|GPV12|").ok_or("missing queue 12")?;
+    dispatch_manage_cb(&state, &ports, &config, uid, uid, 5, "pick", &pick).await?;
+    assert_eq!(
+        state.borrow().persistent.subscriptions["S1"]
+            .manual_group_key
+            .as_deref(),
+        Some("GPV12")
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn manage_callbacks_toggles_reminders_group_pick_and_stale_fingerprint() -> TestResult {
     let (state, harness, ports, config) = make_harness();
     let uid = 4001_i64;
@@ -3455,6 +3506,54 @@ async fn community_forum_group_cannot_be_bound_via_link_or_forward() -> TestResu
         )),
         "expected community forum refusal message, got: {calls:?}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn changing_groups_retires_old_day_previews_before_the_next_sync() -> TestResult {
+    let (state, harness, ports, config) = make_harness();
+    let uid = 5013;
+    let mut sub = make_subscription("S5013", uid, "-10042", "kyiv", "", "Тестова", "1", "GPV1.1");
+    let tz = config.time_zone();
+    let today = Utc::now().with_timezone(&tz).date_naive();
+    let tomorrow = today.succ_opt().ok_or("missing tomorrow")?;
+    // A legacy post without a group tag and a newer post with an explicit group.
+    for (date, group) in [(today, ""), (tomorrow, "GPV1.1")] {
+        let epoch = dtek_core::time::local_day_epoch(date, tz);
+        sub.day_messages.insert(
+            epoch.to_string(),
+            DayMessageState {
+                day_epoch: epoch,
+                message_id: 44,
+                published_group_key: group.into(),
+                schedule_slots_summary: "відключення: 10:00-12:00".into(),
+                ..Default::default()
+            },
+        );
+    }
+    let pick = manage_group_pick_callback(&sub, "GPV4.1", 0);
+    state
+        .borrow_mut()
+        .persistent
+        .subscriptions
+        .insert(sub.subscription_id.clone(), sub);
+    let details = "manage:details:S5013|0";
+    dispatch_manage_cb(&state, &ports, &config, uid, uid, 5, "details", details).await?;
+    let (_, _, rows) = latest_inline_rows(&harness).ok_or("missing settings")?;
+    let today = find_callback_matching(&rows, "manage:show_day:S5013|today|").ok_or("no today")?;
+    let tomorrow =
+        find_callback_matching(&rows, "manage:show_day:S5013|tomorrow|").ok_or("no tomorrow")?;
+
+    dispatch_manage_cb(&state, &ports, &config, uid, uid, 5, "pick", &pick).await?;
+    let (_, text, rows) = latest_inline_rows(&harness).ok_or("missing updated settings")?;
+    assert!(text.contains("4.1"), "{text}");
+    assert!(find_callback_matching(&rows, "manage:show_day:").is_none());
+    for old_button in [today, tomorrow] {
+        dispatch_manage_cb(&state, &ports, &config, uid, uid, 5, "old", &old_button).await?;
+        let (_, text, _) = latest_inline_rows(&harness).ok_or("missing notice")?;
+        assert!(text.contains("зараз недоступний"), "{text}");
+        assert!(!text.contains("10:00-12:00"));
+    }
     Ok(())
 }
 

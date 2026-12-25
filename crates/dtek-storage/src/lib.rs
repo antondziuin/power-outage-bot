@@ -20,6 +20,7 @@ pub mod schedule_reminders;
 pub mod setup_attempts;
 pub mod sqlite;
 pub mod subscription_owner;
+pub mod telegram_cooldowns;
 pub mod template_assistant_quota;
 pub mod template_assistant_sessions;
 pub mod template_editor_grants;

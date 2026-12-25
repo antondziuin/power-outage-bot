@@ -929,6 +929,14 @@ fn from_storage_sync_job(job: StorageInteractiveSyncJob) -> InteractiveSyncJob {
 
 #[async_trait]
 impl OperationalStoresPort for SqliteOperationalStoresAdapter {
+    fn chat_cooldown_store(
+        &self,
+        db_path: &Path,
+        bot_id: i64,
+    ) -> Option<dtek_storage::telegram_cooldowns::ChatCooldownStore> {
+        dtek_storage::telegram_cooldowns::ChatCooldownStore::new(db_path, bot_id)
+    }
+
     async fn queue_notice(
         &self,
         path: &Path,
@@ -992,20 +1000,27 @@ impl OperationalStoresPort for SqliteOperationalStoresAdapter {
             let setup = dtek_storage::setup_attempts::totals(&conn, (now-chrono::Duration::days(7)).timestamp_millis()).ok();
             let now = now.timestamp_millis();
             let totals = conn.query_row(
-                "SELECT COUNT(*), COALESCE(MAX(attempts), 0),
+                "WITH notices AS (
+                    SELECT COUNT(*) FILTER (WHERE h.ready_at <= ?1) AS due,
+                           COUNT(*) FILTER (WHERE h.ready_at > ?1) AS deferred
+                    FROM house_outage_notifications h
+                    JOIN subscriptions s ON s.subscription_id=h.publication_id
+                    WHERE h.pending_json IS NOT NULL AND h.uncertain_until<=?1
+                      AND s.enabled=1 AND s.notify_on_outage_info_changes=1
+                 )
+                 SELECT COUNT(*), COALESCE(MAX(attempts), 0),
                     COALESCE(MAX(CASE WHEN MAX(ready_at,enqueued_at) BETWEEN 1 AND ?1
                         THEN (?1 - MAX(ready_at,enqueued_at)) / 1000 ELSE 0 END), 0),
                     (SELECT COUNT(*) FROM subscriptions WHERE enabled=0 AND last_sync_error IN (?2,?3)),
-                    (SELECT COUNT(*) FROM house_outage_notifications h
-                     JOIN subscriptions s ON s.subscription_id=h.publication_id
-                     WHERE h.pending_json IS NOT NULL AND h.ready_at<=?1 AND h.uncertain_until<=?1
-                     AND s.enabled=1 AND s.notify_on_outage_info_changes=1)
+                    (SELECT due FROM notices), (SELECT deferred FROM notices),
+                    COALESCE(SUM(MAX(attempts - 1, 0)), 0)
                  FROM bot_change_inbox",
                 params![now, crate::state::MISSING_TELEGRAM_CHAT_PAUSE_ERROR, crate::state::TELEGRAM_CHAT_RIGHTS_PAUSE_ERROR],
                 |row| Ok(crate::ports::QueueHealth {
                     setup,
                     pending:row.get(0)?, max_attempts:row.get(1)?, oldest_ready_secs:row.get(2)?,
                     lost_access:row.get(3)?, overdue_house:row.get(4)?,
+                    deferred_house: row.get(5)?, retry_attempts: row.get(6)?,
                 }),
             ).map_err(|_| BotLogicError::Storage("Queue diagnostics unavailable".into()))?;
             Ok(Some(totals))
@@ -1599,6 +1614,39 @@ mod tests {
         BotDataApiBindingParity, BotDataApiBootstrapPhase, ChannelSubscriptionState,
     };
     use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn queue_health_counts_deferred_notices_and_extra_claims_of_open_changes(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let db = dir.path().join("state.db");
+        let adapter = SqliteOperationalStoresAdapter::default();
+        let now = DateTime::<Utc>::from_timestamp_millis(10_000).unwrap();
+        let conn = Connection::open(&db)?;
+        assert!(adapter.queue_health(&db, now).await.is_err());
+        conn.execute_batch(
+            "CREATE TABLE subscriptions(subscription_id, enabled, notify_on_outage_info_changes, last_sync_error);
+             CREATE TABLE bot_change_inbox(attempts, ready_at, enqueued_at);
+             CREATE TABLE house_outage_notifications(publication_id, pending_json, ready_at, uncertain_until);
+             INSERT INTO subscriptions VALUES
+             ('later',1,1,NULL), ('now',1,1,NULL), ('claimed',1,1,NULL), ('done',1,1,NULL),
+             ('disabled',0,1,NULL), ('muted',1,0,NULL);
+             INSERT INTO house_outage_notifications VALUES
+             ('later','{}',10001,0), ('now','{}',10000,10000), ('claimed','{}',0,10001),
+             ('done',NULL,11000,0), ('disabled','{}',11000,0), ('muted','{}',11000,0);",
+        )?;
+        let q = adapter.queue_health(&db, now).await.unwrap().unwrap();
+        assert_eq!((q.overdue_house, q.deferred_house), (1, 1));
+        assert_eq!((q.pending, q.retry_attempts), (0, 0));
+        conn.execute_batch(
+            "INSERT INTO bot_change_inbox VALUES (0,0,1), (1,0,1), (3,0,1), (4,12000,1);",
+        )?;
+        let later = now + chrono::Duration::milliseconds(1);
+        let q = adapter.queue_health(&db, later).await.unwrap().unwrap();
+        assert_eq!((q.overdue_house, q.deferred_house), (3, 0));
+        assert_eq!((q.pending, q.retry_attempts), (4, 5));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn sqlite_state_and_day_roundtrip() -> BotResult<()> {

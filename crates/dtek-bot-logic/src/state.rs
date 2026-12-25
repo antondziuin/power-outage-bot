@@ -151,6 +151,14 @@ pub enum StateCommand {
     /// automatic group detection after an operator queue-scheme change.
     ClearObsoleteManualGroup {
         subscription_id: String,
+        expected_target: String,
+        updated_at_utc: DateTime<Utc>,
+    },
+    /// A late group-only warning must not mark a replacement group as obsolete.
+    MarkObsoleteGroup {
+        subscription_id: String,
+        expected_target: String,
+        marker: String,
         updated_at_utc: DateTime<Utc>,
     },
     /// Pause a subscription because Telegram reported the destination chat is missing.
@@ -277,6 +285,7 @@ pub struct StateHandle {
     scoped_change_epochs: Arc<RwLock<ScopedChangeEpochs>>,
     pub(crate) dashboard: Arc<crate::status::Observations>,
     pub(crate) reference_delays: Arc<crate::publication::reference_delay::ReferenceDelays>,
+    pub(crate) obsolete_groups: Arc<crate::publication::obsolete_groups::ObsoleteGroups>,
     confirmed_reference_addresses: Arc<parking_lot::Mutex<HashSet<(i64, i64)>>>,
 }
 
@@ -723,6 +732,7 @@ pub struct BotRuntimeState {
     snapshot_tx: watch::Sender<Arc<BotPersistentState>>,
     routing_tx: watch::Sender<Arc<DataApiRoutingSnapshot>>,
     cmd_rx: mpsc::UnboundedReceiver<StateCommand>,
+    obsolete_groups: Arc<crate::publication::obsolete_groups::ObsoleteGroups>,
     wake: Arc<Notify>,
     quiet_hours: Arc<QuietHoursCache>,
     data_api_revisions: Arc<RwLock<HashMap<i64, i64>>>,
@@ -761,6 +771,7 @@ impl BotRuntimeState {
             scoped_change_epochs: Arc::new(RwLock::new(ScopedChangeEpochs::default())),
             dashboard: Arc::default(),
             reference_delays: Arc::default(),
+            obsolete_groups: Arc::default(),
             confirmed_reference_addresses: Arc::new(parking_lot::Mutex::new(HashSet::new())),
         };
 
@@ -789,6 +800,7 @@ impl BotRuntimeState {
             snapshot_tx,
             routing_tx,
             cmd_rx,
+            obsolete_groups: Arc::clone(&handle.obsolete_groups),
             wake,
             quiet_hours,
             data_api_revisions,
@@ -866,6 +878,7 @@ impl BotRuntimeState {
 
     /// Publishes an immutable snapshot to all background loops.
     pub fn publish_snapshot(&self) {
+        self.obsolete_groups.retain_current(&self.persistent);
         let next = Arc::new(self.persistent.clone());
         self.snapshot_tx.send_modify(|snapshot| {
             *snapshot = next;
@@ -1083,15 +1096,38 @@ impl BotRuntimeState {
                         }
                     }
                 }
-                StateCommand::ClearObsoleteManualGroup {
+                StateCommand::MarkObsoleteGroup {
                     subscription_id,
+                    expected_target,
+                    marker,
                     updated_at_utc,
                 } => {
                     if let Some(sub) = self.persistent.subscriptions.get_mut(&subscription_id) {
-                        if sub
-                            .manual_group_key
-                            .as_deref()
-                            .is_some_and(|m| !m.trim().is_empty())
+                        if sub.enabled
+                            && crate::publication::interactive_sync_target(sub) == expected_target
+                            && (sub.last_sync_error.as_ref() != Some(&marker)
+                                || sub.last_owner_notified_sync_error.as_ref() != Some(&marker))
+                        {
+                            sub.last_sync_error = Some(marker.clone());
+                            sub.last_owner_notified_sync_error = Some(marker);
+                            sub.updated_at_utc = updated_at_utc;
+                            self.state_dirty = true;
+                            mutated = true;
+                        }
+                    }
+                }
+                StateCommand::ClearObsoleteManualGroup {
+                    subscription_id,
+                    expected_target,
+                    updated_at_utc,
+                } => {
+                    if let Some(sub) = self.persistent.subscriptions.get_mut(&subscription_id) {
+                        if sub.enabled
+                            && crate::publication::interactive_sync_target(sub) == expected_target
+                            && sub
+                                .manual_group_key
+                                .as_deref()
+                                .is_some_and(|m| !m.trim().is_empty())
                         {
                             sub.manual_group_key = None;
                             sub.last_sync_error = None;

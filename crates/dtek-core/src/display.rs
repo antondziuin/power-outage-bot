@@ -548,7 +548,7 @@ impl ScheduleCaptionBuilder {
         let Some(day) = try_get_day_schedule(root, day_epoch, group_key) else {
             return cells.iter().collect();
         };
-        for slot in resolve_time_zone_slots(root) {
+        for slot in resolve_time_zone_slots(root.get("preset")) {
             let value = try_read_string(day, &slot.slot_key).map(|s| s.trim().to_ascii_lowercase());
             for (index, cell) in cells.iter_mut().enumerate() {
                 let minute = (index as i32) * 30;
@@ -672,7 +672,7 @@ impl ScheduleCaptionBuilder {
         );
         let day_schedule = try_get_day_schedule(schedule_root, day_epoch, group_key);
         let has_day_schedule = day_schedule.is_some();
-        let time_zone_slots = resolve_time_zone_slots(schedule_root);
+        let time_zone_slots = resolve_time_zone_slots(schedule_root.get("preset"));
         let fact_update = schedule_root
             .get("fact")
             .and_then(|f| try_read_string(f, "update"));
@@ -752,8 +752,9 @@ impl ScheduleCaptionBuilder {
         let merged_mandatory = merge_chunks(&mandatory_chunks);
         let merged_probable = merge_chunks(&probable_chunks);
         let has_schedule_data = has_day_schedule && has_any_slot_data;
-        let has_complete_schedule = day_schedule
-            .is_some_and(|day| has_complete_coverage(schedule_root, day, &time_zone_slots));
+        let has_complete_schedule = day_schedule.is_some_and(|day| {
+            has_complete_coverage(schedule_root.get("preset"), day, &time_zone_slots)
+        });
 
         let default_appearance = PostAppearanceSettings::default();
         let s = appearance.unwrap_or(&default_appearance);
@@ -1266,7 +1267,7 @@ impl ScheduleCaptionBuilder {
             return false;
         };
 
-        let slots = resolve_time_zone_slots(schedule_root);
+        let slots = resolve_time_zone_slots(schedule_root.get("preset"));
         for group_node in day_node.values() {
             if !group_node.is_object() {
                 continue;
@@ -1303,7 +1304,7 @@ impl ScheduleCaptionBuilder {
             return sha256_lower_hex(&sb);
         };
 
-        let slots = resolve_time_zone_slots(schedule_root);
+        let slots = resolve_time_zone_slots(schedule_root.get("preset"));
         if !all_groups_complete(schedule_root, day_epoch) {
             sb.push_str("partial|");
         }
@@ -1502,13 +1503,12 @@ impl ScheduleCaptionBuilder {
 
 /// Supplier windows describe the local clock face, including on DST transitions.
 /// Check the entire day and each boundary, not just the number of map entries.
-fn has_complete_coverage(root: &Value, day: &Value, slots: &[TimeZoneSlot]) -> bool {
+fn has_complete_coverage(preset: Option<&Value>, day: &Value, slots: &[TimeZoneSlot]) -> bool {
     let Some(hours) = day.as_object() else {
         return false;
     };
     if hours.len() != slots.len()
-        || root
-            .get("preset")
+        || preset
             .and_then(|p| p.get("time_zone"))
             .is_some_and(|zones| zones.as_object().is_none_or(|map| map.len() != slots.len()))
     {
@@ -1543,13 +1543,21 @@ fn all_groups_complete(root: &Value, day_epoch: i64) -> bool {
     else {
         return false;
     };
-    // The preset is a label dictionary, not the roster for a given date. It can
-    // contain retired queues as well as groups published for another day.
-    let slots = resolve_time_zone_slots(root);
+    has_complete_group_rows(groups, root.get("preset"))
+}
+
+/// Validate every published row using the supplier's slot boundaries. Preset
+/// labels can include retired queues and are not the roster for this date.
+#[must_use]
+pub fn has_complete_group_rows(
+    groups: &serde_json::Map<String, Value>,
+    preset: Option<&Value>,
+) -> bool {
+    let slots = resolve_time_zone_slots(preset);
     !groups.is_empty()
         && groups
             .values()
-            .all(|day| has_complete_coverage(root, day, &slots))
+            .all(|day| has_complete_coverage(preset, day, &slots))
 }
 
 fn has_any_day_data(schedule_root: &Value, day_epoch: i64) -> bool {
@@ -1575,9 +1583,8 @@ fn try_get_day_schedule<'a>(root: &'a Value, day_epoch: i64, group_key: &str) ->
     group_node.is_object().then_some(group_node)
 }
 
-fn resolve_time_zone_slots(root: &Value) -> Vec<TimeZoneSlot> {
-    let Some(tz_node) = root
-        .get("preset")
+fn resolve_time_zone_slots(preset: Option<&Value>) -> Vec<TimeZoneSlot> {
+    let Some(tz_node) = preset
         .and_then(|p| p.get("time_zone"))
         .and_then(Value::as_object)
     else {

@@ -438,14 +438,15 @@ pub async fn expire_notices(
                 .await
             {
                 Ok(res) if super::flow::is_delete_message_result_successful(&res) => None,
+                Ok(res) if super::flow::is_rate_limited(&res) => {
+                    limited = true;
+                    Some(now + house_notice_retry_delay(&res))
+                }
                 Ok(res) if matches!(res.status_code, Some(400 | 403)) => {
                     tracing::warn!("Emergency notice deletion rejected");
                     None
                 }
-                Ok(res) => {
-                    limited = super::flow::is_rate_limited(&res);
-                    Some(now + house_notice_retry_delay(&res))
-                }
+                Ok(res) => Some(now + house_notice_retry_delay(&res)),
                 Err(BotLogicError::Cancelled) => return Err(BotLogicError::Cancelled),
                 Err(_) => Some(now + chrono::Duration::minutes(1)),
             }

@@ -377,6 +377,12 @@ pub async fn render_admin_users_list(
         .load_delivery_overview(&config.state_db_path())
         .await
         .unwrap_or_default();
+    let queue = ports
+        .ops_store
+        .queue_health(&config.state_db_path(), Utc::now())
+        .await
+        .ok()
+        .flatten();
 
     let tz = config.time_zone();
     let (text, rows) = {
@@ -434,6 +440,12 @@ pub async fn render_admin_users_list(
         if active_errors > 0 {
             let _ = writeln!(text, "{}", super::metrics::sync_breakdown(&st));
         }
+        super::metrics::append_delivery_health(
+            &mut text,
+            &st,
+            crate::fsm::helpers::data_api_enabled(ports, config),
+            queue.as_ref(),
+        );
         let _ = writeln!(text, "Активних setup-сесій: {total_sessions}");
         let _ = writeln!(
             text,

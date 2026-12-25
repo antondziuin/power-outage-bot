@@ -1003,6 +1003,15 @@ pub trait DataApiStateStorePort: Send + Sync {
 /// WebApp inbox, and resolved-schedule audit DB).
 #[async_trait]
 pub trait OperationalStoresPort: Send + Sync {
+    /// SQLite-backed in production. In-memory workers keep cooldowns local.
+    fn chat_cooldown_store(
+        &self,
+        _db_path: &Path,
+        _bot_id: i64,
+    ) -> Option<dtek_storage::telegram_cooldowns::ChatCooldownStore> {
+        None
+    }
+
     /// Aggregate metadata only. Unavailable diagnostics must not imply an empty queue.
     async fn queue_notice(
         &self,
@@ -1612,7 +1621,11 @@ pub struct QueueHealth {
     pub setup: Option<dtek_storage::setup_attempts::SetupTotals>,
     pub pending: i64,
     pub max_attempts: i64,
+    /// Claims beyond the first for each change still in the inbox.
+    pub retry_attempts: i64,
     pub oldest_ready_secs: i64,
     pub lost_access: i64,
     pub overdue_house: i64,
+    /// Pending address notices waiting for a future retry, excluding in-flight claims.
+    pub deferred_house: i64,
 }

@@ -203,7 +203,9 @@ pub fn try_read_fresh_group_pick(
         };
     };
     let expected = manage_config_fingerprint_for_sub(&owned, &format!("group_pick:{group}"));
-    let fresh = parts.len() == 4 && parts.get(3).copied() == Some(expected.as_str());
+    let fresh = parts.len() == 4
+        && parts.get(3).copied() == Some(expected.as_str())
+        && crate::parsing::normalize_region_group(&owned.region_id, &group).is_some();
     FreshGroupPickResult {
         subscription: Some(owned),
         group,
@@ -2512,20 +2514,6 @@ pub async fn handle_manage_callback(
                 .await?;
                 return Ok(());
             };
-            if day_state.message_id <= 0 {
-                show_schedule_notice(
-                    state,
-                    ports,
-                    config,
-                    chat_id,
-                    message_id,
-                    &build_manage_target_payload(&subscription.subscription_id, return_page),
-                    &format!("Розклад на {day_label} ще не опубліковано."),
-                )
-                .await?;
-                return Ok(());
-            }
-
             let mut preview_rows = Vec::new();
             let mut preview_text = format!(
                 "📅 Розклад на {day_label} ({})\n🏠 {}\n🔌 {}\n{}",

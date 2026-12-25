@@ -1,10 +1,12 @@
 //! Schedule publication, fast regional watch, captions, reminders, house outages,
 //! interactive sync, delivery metrics, and resolved-schedule retention.
 
+mod cooldown;
 pub mod flow;
 pub(crate) mod health;
 pub mod house_outages;
 pub mod interactive_sync;
+pub(crate) mod obsolete_groups;
 pub mod publish;
 pub(crate) mod reference_delay;
 pub mod regional;

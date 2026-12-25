@@ -1,7 +1,7 @@
 //! Aggregate worker counters for the administrator. No user or chat identifiers.
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::Relaxed};
 use std::sync::LazyLock;
 
 use chrono::{DateTime, Utc};
@@ -15,6 +15,7 @@ static LAST_POLL: AtomicI64 = AtomicI64::new(0);
 static FALLBACKS: AtomicU64 = AtomicU64::new(0);
 static INCOMPLETE: AtomicU64 = AtomicU64::new(0);
 static MISSED: AtomicU64 = AtomicU64::new(0);
+static REMINDERS_STARTED: AtomicBool = AtomicBool::new(false);
 static RENDER_FAILURES: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Default)]
@@ -108,6 +109,16 @@ pub(crate) fn render_failed() {
 
 pub(crate) fn reminder_missed() {
     MISSED.fetch_add(1, Relaxed);
+}
+
+pub(crate) fn reminder_tick_started() {
+    REMINDERS_STARTED.store(true, Relaxed);
+}
+
+pub(crate) fn missed_reminders() -> Option<u64> {
+    REMINDERS_STARTED
+        .load(Relaxed)
+        .then(|| MISSED.load(Relaxed))
 }
 
 pub(crate) fn record_poll(now: DateTime<Utc>) {
@@ -218,8 +229,8 @@ pub(crate) fn summary(now: DateTime<Utc>, queue: Option<&QueueHealth>) -> String
     } else {
         text.push_str("Після запуску ще немає успішного опитування Telegram.\n");
     }
-    let _ = writeln!(text, "Від запуску бота — неповних або довідкових перевірок {}, пропущених нагадувань {}, збоїв зображення {}, переходів на текст {}.",
-        INCOMPLETE.load(Relaxed), MISSED.load(Relaxed), RENDER_FAILURES.load(Relaxed), FALLBACKS.load(Relaxed));
+    let _ = writeln!(text, "Від запуску бота — неповних або довідкових перевірок {}, збоїв зображення {}, переходів на текст {}.",
+        INCOMPLETE.load(Relaxed), RENDER_FAILURES.load(Relaxed), FALLBACKS.load(Relaxed));
     if let Some(setup) = queue.and_then(|q| q.setup.as_ref()) {
         let _ = writeln!(text, "За 7 днів — розпочато {}, нових підключень {}, змінено {}, закрито без збереження {}, ручних перевірок {}.",
             setup.started, setup.created, setup.edited, setup.closed, setup.checks);
@@ -318,6 +329,7 @@ mod tests {
             oldest_ready_secs: 115,
             lost_access: 3,
             overdue_house: 2,
+            ..Default::default()
         };
         let report = summary(now, Some(&queue));
         for expected in [

@@ -428,6 +428,7 @@ pub fn try_parse_manage_show_day_payload(payload: &str) -> Option<(String, Strin
 }
 
 /// Parses `"<selector>|<group>[|<page>]"` for manage group picker callbacks.
+/// The caller checks the queue format against the selected subscription's region.
 #[must_use]
 pub fn try_parse_manage_group_pick_payload(payload: &str) -> Option<(String, String, i32)> {
     let trimmed = payload.trim();
@@ -440,7 +441,11 @@ pub fn try_parse_manage_group_pick_payload(payload: &str) -> Option<(String, Str
     if selector.is_empty() || group_raw.is_empty() {
         return None;
     }
-    let group = try_normalize_manual_group_key(group_raw)?;
+    let group = if dtek_core::regions::is_whole_queue(group_raw) {
+        group_raw.to_string()
+    } else {
+        try_normalize_manual_group_key(group_raw)?
+    };
     let page = parts
         .next()
         .and_then(|p| p.trim().parse::<i32>().ok())

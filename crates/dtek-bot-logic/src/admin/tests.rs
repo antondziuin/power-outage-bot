@@ -296,6 +296,9 @@ async fn admin_users_pagination_insights_cache_and_toggle_flow() {
         assert!(text.contains("Сторінка: 1/2"));
         assert!(text.contains("Користувачів: 11"));
         assert!(text.contains("Сума аудиторії: 20"));
+        assert!(text.contains("Активних підписок із непідтвердженою групою"));
+        assert!(text.contains("повторні спроби недоступні"));
+        assert!(text.contains("Прострочених нагадувань від запуску"));
         let has_next = rows
             .iter()
             .flatten()
@@ -597,6 +600,17 @@ async fn admin_delivery_metrics_and_diagnostics_rendering() {
     )
     .await;
     assert!(matches!(sources_res, Ok(AdminCallbackOutcome::Handled)));
+    assert!(harness
+        .telegram
+        .recorded_calls()
+        .iter()
+        .any(|call| matches!(
+            call,
+            RecordedTelegramCall::EditInlineKeyboard { text, .. }
+                if text.contains("Активних підписок із непідтвердженою групою")
+                    && text.contains("повторні спроби недоступні")
+                    && text.contains("Прострочених нагадувань від запуску")
+        )));
 
     let source_res = handle_admin_callback(
         ctx,

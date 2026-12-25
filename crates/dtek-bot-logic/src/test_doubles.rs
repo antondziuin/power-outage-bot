@@ -149,6 +149,7 @@ pub struct MockTelegramPort {
     pub bot_user_id: AtomicI64,
     pub calls: Mutex<Vec<RecordedTelegramCall>>,
     pub poll_queue: Mutex<VecDeque<TelegramPollOutcome>>,
+    pub delete_results: Mutex<VecDeque<TelegramApiResult>>,
     pub blocked_users: Mutex<HashMap<i64, DateTime<Utc>>>,
     pub newly_blocked: Mutex<Vec<(i64, DateTime<Utc>)>>,
     pub chats: Mutex<HashMap<String, TelegramChatInfo>>,
@@ -168,6 +169,7 @@ impl Default for MockTelegramPort {
             bot_user_id: AtomicI64::new(999_001),
             calls: Mutex::new(Vec::new()),
             poll_queue: Mutex::new(VecDeque::new()),
+            delete_results: Mutex::new(VecDeque::new()),
             blocked_users: Mutex::new(HashMap::new()),
             newly_blocked: Mutex::new(Vec::new()),
             chats: Mutex::new(HashMap::new()),
@@ -519,7 +521,11 @@ impl TelegramPort for MockTelegramPort {
             chat_id: chat_id.to_string(),
             message_id,
         });
-        Ok(TelegramApiResult::ok(Some(200), None, None))
+        Ok(self
+            .delete_results
+            .lock()
+            .pop_front()
+            .unwrap_or_else(|| TelegramApiResult::ok(Some(200), None, None)))
     }
 
     async fn create_forum_topic(

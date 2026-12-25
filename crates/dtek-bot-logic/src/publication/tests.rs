@@ -1030,6 +1030,131 @@ async fn quiet_hours_sets_disable_notification_true_during_kyiv_night() {
 // ── 4. No-Outages Advance Notice & Initial Today Notice ──────────────────────
 
 #[tokio::test]
+async fn unconfirmed_advance_keeps_its_guard_across_midnight_then_retries_as_today() {
+    let harness = MockBotHarness::new();
+    let ports = harness.ports();
+    let mut cfg = sample_config();
+    cfg.bot.skip_publish_when_no_outages = true;
+    let cooldowns = ChatCooldownTracker::new();
+    let (mut runtime, handle) = BotRuntimeState::new();
+    let start = Utc.with_ymd_and_hms(2026, 6, 1, 20, 59, 0).unwrap(); // 23:59 Kyiv
+    let day = local_day_epoch(start.date_naive().succ_opt().unwrap(), KYIV_TZ);
+    let (wire, root) = build_schedule_json(day, None, &[], &[14], None, None, "01.06.2026 23:59");
+    let mut sub = make_subscription("midnight", 42, "42");
+    register_sub(&mut runtime, &sub);
+    // An accepted response without a usable message ID leaves the result uncertain.
+    harness.telegram.next_message_id.store(0, Ordering::SeqCst);
+    let ctx = PublishContext::new(
+        &ports,
+        &handle,
+        &cfg,
+        &cooldowns,
+        SendLane::Background,
+        start,
+    );
+    for (seconds, pending, sends) in [
+        (0, false, 1),
+        (60, true, 1),
+        (600, false, 2),
+        (660, false, 2),
+    ] {
+        let result = publish_today_and_tomorrow(
+            &ctx.with_now_utc(start + Duration::seconds(seconds)),
+            &mut sub,
+            &wire,
+            &root,
+            &[day],
+            KYIV_TZ,
+            PublishDayOptions::default(),
+        )
+        .await
+        .unwrap();
+        runtime.drain_commands();
+        assert_eq!(result.success, seconds != 0);
+        assert_eq!(result.has_pending_publish, pending, "t={seconds}");
+        assert_eq!(
+            harness.telegram.recorded_calls().len(),
+            sends,
+            "t={seconds}"
+        );
+    }
+    assert!(matches!(
+        harness.telegram.recorded_calls().last(),
+        Some(RecordedTelegramCall::SendText { text, .. })
+            if text.contains("На сьогодні відключень за графіком немає")
+    ));
+}
+
+#[tokio::test]
+async fn chat_cooldown_defers_no_outage_notices_until_scheduled_sync() {
+    let harness = MockBotHarness::new();
+    let ports = harness.ports();
+    let mut cfg = sample_config();
+    cfg.bot.skip_publish_when_no_outages = true;
+    let cooldowns = ChatCooldownTracker::new();
+    let (mut runtime, handle) = BotRuntimeState::new();
+    let now = Utc.with_ymd_and_hms(2026, 6, 1, 10, 0, 0).unwrap();
+    let today = local_day_epoch(now.date_naive(), KYIV_TZ);
+    let tomorrow = local_day_epoch(now.date_naive().succ_opt().unwrap(), KYIV_TZ);
+    let (wire, root) = build_schedule_json(
+        today,
+        Some(tomorrow),
+        &[],
+        &[14],
+        Some(&[]),
+        Some(&[15]),
+        "01.06.2026 13:00",
+    );
+    let mut sub = make_subscription("cooldown", 42, "42");
+    register_sub(&mut runtime, &sub);
+    cooldowns
+        .start_cooldown(
+            "42",
+            &dtek_core::models::TelegramApiResult::failed(Some(429), None, None, true),
+            now,
+            Some(Duration::seconds(30)),
+        )
+        .await;
+    let ctx = PublishContext::new(&ports, &handle, &cfg, &cooldowns, SendLane::Background, now);
+    for (seconds, pending) in [(0, true), (30, false)] {
+        let result = publish_today_and_tomorrow(
+            &ctx.with_now_utc(now + Duration::seconds(seconds)),
+            &mut sub,
+            &wire,
+            &root,
+            &[today, tomorrow],
+            KYIV_TZ,
+            PublishDayOptions {
+                publish_no_outages_today_notice: seconds == 0,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        runtime.drain_commands();
+        assert!(result.success);
+        assert_eq!(result.has_pending_publish, pending);
+        let delivered = if pending { 0 } else { 2 };
+        if pending {
+            let marker = &sub.day_messages[&today.to_string()];
+            assert_eq!(marker.message_id, 0);
+            assert!(marker.pending_publish_registered_at_utc.is_none());
+            assert!(super::flow::is_pending_initial_no_outages_notice(Some(
+                marker
+            )));
+        } else {
+            assert!(sub.day_messages.values().all(|ms| ms.message_id > 0));
+        }
+        assert_eq!(harness.telegram.recorded_calls().len(), delivered);
+    }
+    assert!(harness
+        .telegram
+        .recorded_calls()
+        .iter()
+        .all(|call| matches!(call, RecordedTelegramCall::SendText { .. })));
+}
+
+#[tokio::test]
 async fn no_outages_advance_tomorrow_and_initial_today_notices() {
     let harness = MockBotHarness::new();
     let ports = harness.ports();
@@ -1564,8 +1689,34 @@ async fn house_outage_sound_follows_the_incident_through_clearance() {
         .is_empty());
     let jobs = store.due_expiries(&db, bot_id, later).await.unwrap();
     assert_eq!(jobs.len(), 2);
+    // A JSON flood wait takes precedence over the HTTP status. Keep the
+    // rejected job for retry and leave the second job untouched this tick.
+    harness
+        .telegram
+        .delete_results
+        .lock()
+        .push_back(dtek_core::models::TelegramApiResult::failed(
+            Some(400),
+            None,
+            Some(r#"{"ok":false,"error_code":429,"parameters":{"retry_after":90}}"#.into()),
+            false,
+        ));
+    super::house_outages::expire_notices(&ports, &cfg, bot_id, later)
+        .await
+        .unwrap();
+    let retry = later + Duration::seconds(90);
+    let ready = store
+        .due_expiries(&db, bot_id, retry - Duration::seconds(1))
+        .await
+        .unwrap();
+    assert_eq!(ready.len(), 1);
+    assert_eq!(ready[0].message_id, jobs[1].message_id);
+    assert_eq!(
+        store.due_expiries(&db, bot_id, retry).await.unwrap().len(),
+        2
+    );
     for _ in 0..2 {
-        super::house_outages::expire_notices(&ports, &cfg, bot_id, later)
+        super::house_outages::expire_notices(&ports, &cfg, bot_id, retry)
             .await
             .unwrap();
     }
@@ -1583,10 +1734,10 @@ async fn house_outage_sound_follows_the_incident_through_clearance() {
         .collect();
     assert_eq!(
         deleted,
-        jobs.iter().map(|j| j.message_id).collect::<Vec<_>>()
+        [jobs[0].message_id, jobs[1].message_id, jobs[0].message_id]
     );
     assert!(store
-        .due_expiries(&db, bot_id, later)
+        .due_expiries(&db, bot_id, retry)
         .await
         .unwrap()
         .is_empty());
@@ -3557,6 +3708,147 @@ async fn source_sync_batch_failures_preserve_all_subscription_ids() {
     assert!(region_state.failing_subscription_ids.contains("S_FAIL_3"));
 }
 
+#[test]
+fn obsolete_group_requires_complete_rows_today_and_absence_on_every_day() {
+    use super::source_sync::is_group_obsolete_in_fact_and_preset;
+    let today = 1_780_261_200;
+    let rows: serde_json::Map<_, _> = (1..=12)
+        .map(|n| (format!("GPV{n}.1"), build_day_hours(&[])))
+        .collect();
+    let preset = json!({"time_zone": build_24h_time_zone()});
+    let obsolete =
+        |fact: &Value| is_group_obsolete_in_fact_and_preset(fact, Some(&preset), "GPV1.2", today);
+    let mut fact = json!({"data": {(today - 86400).to_string(): rows}});
+    assert!(!obsolete(&fact));
+    fact["data"][today.to_string()] = json!(rows);
+    assert!(obsolete(&fact));
+    let mut tomorrow = fact.clone();
+    tomorrow["data"][(today + 86400).to_string()] = json!({"GPV1.2": {"1": "yes"}});
+    assert!(!obsolete(&tomorrow));
+    fact["data"][today.to_string()]["GPV1.1"]["24"] = json!("unknown");
+    assert!(!obsolete(&fact));
+    fact["data"][today.to_string()]["GPV1.1"] = json!({"1": "yes"});
+    assert!(!obsolete(&fact));
+}
+
+#[test]
+fn obsolete_group_command_cannot_clear_a_newer_manual_choice() {
+    let (mut runtime, handle) = BotRuntimeState::new();
+    let mut sub = make_subscription("manual", 42, "42");
+    sub.manual_group_key = Some("GPV1.2".into());
+    let expected_target = interactive_sync_target(&sub);
+    register_sub(&mut runtime, &sub);
+    let now = Utc::now();
+    assert!(!handle.obsolete_groups.confirm("manual", &expected_target, now));
+    sub.manual_group_key = Some("GPV2.1".into());
+    register_sub(&mut runtime, &sub);
+    assert!(!handle.obsolete_groups.confirm("manual", &expected_target, now + Duration::minutes(1)));
+    handle
+        .post(crate::state::StateCommand::ClearObsoleteManualGroup {
+            subscription_id: sub.subscription_id.clone(),
+            expected_target: expected_target.clone(),
+            updated_at_utc: Utc::now(),
+        })
+        .unwrap();
+    handle
+        .post(crate::state::StateCommand::MarkObsoleteGroup {
+            subscription_id: sub.subscription_id.clone(),
+            expected_target,
+            marker: "obsolete-group: old".into(),
+            updated_at_utc: Utc::now(),
+        })
+        .unwrap();
+    runtime.drain_commands();
+    assert!(runtime.persistent.subscriptions["manual"].last_sync_error.is_none());
+    assert_eq!(
+        runtime.persistent.subscriptions["manual"].manual_group_key,
+        sub.manual_group_key
+    );
+}
+
+#[tokio::test]
+async fn obsolete_group_readiness_restarts_confirmation_after_incomplete_data() {
+    use crate::data_api::{run_readiness_loop_tick, DataApiRoutingState, ReadinessLoopState};
+    use dtek_core::models::{BotDataApiBootstrapCheckpoint, BotDataApiBootstrapPhase};
+    let harness = MockBotHarness::new();
+    let ports = harness.ports();
+    let mut cfg = sample_config();
+    enable_data_api(&mut cfg);
+    cfg.data_api.automatic_bootstrap = true;
+    let (mut runtime, handle) = BotRuntimeState::new();
+    let now = Utc.with_ymd_and_hms(2026, 6, 1, 10, 0, 0).unwrap();
+    let today = local_day_epoch(now.date_naive(), KYIV_TZ).to_string();
+    let mut sub = make_subscription("manual", 901, "901");
+    sub.manual_group_key = Some("GPV1.2".into());
+    register_sub(&mut runtime, &sub);
+    let mut routing = DataApiRoutingState {
+        bot_id: 999001,
+        checkpoint: Some(BotDataApiBootstrapCheckpoint {
+            api_base_url: cfg.data_api.base_url.clone(),
+            bot_id: 999001,
+            phase: BotDataApiBootstrapPhase::Registered,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    routing.saved_bindings.insert(
+        sub.subscription_id.clone(),
+        BotDataApiBinding {
+            bot_id: routing.bot_id,
+            legacy_subscription_id: sub.subscription_id.clone(),
+            telegram_user_id: sub.owner_user_id,
+            user_subscription_id: 42,
+            ..Default::default()
+        },
+    );
+    harness.data_api.subscriptions.lock().insert(
+        sub.owner_user_id,
+        vec![DtekDataApiSubscription {
+            id: 42,
+            source_id: "dtek-kyiv".into(),
+            street: sub.street.clone(),
+            building: sub.house.clone(),
+            enabled: true,
+            monitoring_active: true,
+            ..Default::default()
+        }],
+    );
+    let rows: serde_json::Map<_, _> = (1..=12)
+        .map(|n| (format!("GPV{n}.1"), build_day_hours(&[])))
+        .collect();
+    let mut readiness = ReadinessLoopState::default();
+    for sec in [0, 60, 120, 180] {
+        let mut region = DtekDataApiRegionSchedule {
+            source_id: "dtek-kyiv".into(),
+            fact: json!({"data": {(today.clone()): rows}}),
+            preset: json!({"time_zone": build_24h_time_zone()}),
+            ..Default::default()
+        };
+        if sec == 60 {
+            region.fact["data"][&today]["GPV1.1"]["24"] = json!("unknown");
+        }
+        harness.data_api.regions.lock().insert(region.source_id.clone(), region);
+        run_readiness_loop_tick(
+            Path::new("state.db"),
+            &cfg,
+            &mut routing,
+            &mut readiness,
+            &ports,
+            &handle,
+            now + Duration::seconds(sec),
+        )
+        .await
+        .unwrap();
+        runtime.drain_commands();
+        assert_eq!(
+            runtime.persistent.subscriptions["manual"].manual_group_key.is_none(),
+            sec == 180,
+            "seconds = {sec}"
+        );
+        assert_eq!(harness.telegram.recorded_calls().len(), usize::from(sec == 180));
+    }
+}
+
 #[tokio::test]
 async fn obsolete_manual_group_migrates_address_sub_and_notifies_group_only_once() {
     let harness = MockBotHarness::new();
@@ -3600,14 +3892,16 @@ async fn obsolete_manual_group_migrates_address_sub_and_notifies_group_only_once
         crate::publication::source_sync::is_group_obsolete_in_fact_and_preset(
             &sched_root["fact"],
             Some(&sched_root["preset"]),
-            "GPV3.2"
+            "GPV3.2",
+            today_ep,
         )
     );
     assert!(
         !crate::publication::source_sync::is_group_obsolete_in_fact_and_preset(
             &sched_root["fact"],
             Some(&sched_root["preset"]),
-            "GPV18.1"
+            "GPV18.1",
+            today_ep,
         )
     );
     // Group picker must prefer live `fact.data` groups (18) over stale `preset.sch_names` (37),
@@ -3647,7 +3941,8 @@ async fn obsolete_manual_group_migrates_address_sub_and_notifies_group_only_once
         !crate::publication::source_sync::is_group_obsolete_in_fact_and_preset(
             &partial_fact,
             None,
-            "GPV1.1"
+            "GPV1.1",
+            today_ep,
         )
     );
 
@@ -3705,6 +4000,27 @@ async fn obsolete_manual_group_migrates_address_sub_and_notifies_group_only_once
     let ctx = PublishContext::new(&ports, &handle, &cfg, &cooldowns, SendLane::Background, now);
     let enabled = handle.enabled_subscriptions_snapshot();
     let batch = vec![addr_sub.clone(), grp_sub.clone()];
+    for sec in [0, 59] {
+        let early = ctx.with_now_utc(now + Duration::seconds(sec));
+        sync_subscription_batch(&early, &batch, &enabled, false, false)
+            .await
+            .unwrap();
+        runtime.drain_commands();
+        assert_eq!(
+            runtime.persistent.subscriptions["S_OBS_ADDR"].manual_group_key,
+            addr_sub.manual_group_key
+        );
+        assert_eq!(
+            runtime.persistent.subscriptions["S_OBS_GRP"].last_sync_error,
+            grp_sub.last_sync_error
+        );
+        assert!(!harness.telegram.recorded_calls().iter().any(|call| match call {
+            RecordedTelegramCall::SendInlineKeyboard { chat_id, .. } => *chat_id == 902,
+            RecordedTelegramCall::SendText { chat_id, .. } => chat_id == "901",
+            _ => false,
+        }));
+    }
+    let ctx = ctx.with_now_utc(now + Duration::minutes(1));
     sync_subscription_batch(&ctx, &batch, &enabled, false, false)
         .await
         .unwrap();
@@ -3747,13 +4063,17 @@ async fn obsolete_manual_group_migrates_address_sub_and_notifies_group_only_once
     assert!(!dnipro_region.is_unavailable);
     assert!(dnipro_region.failing_subscription_ids.is_empty());
 
-    // 4) Second sync tick must NOT spam owner 902 again (admin recovery alert flush is allowed).
+    // Another complete pair of observations must not repeat the warning.
     harness.telegram.calls.lock().clear();
     let grp_again = vec![runtime.persistent.subscriptions["S_OBS_GRP"].clone()];
     let enabled2 = handle.enabled_subscriptions_snapshot();
-    sync_subscription_batch(&ctx, &grp_again, &enabled2, false, false)
-        .await
-        .unwrap();
+    for minute in [2, 3] {
+        let later = ctx.with_now_utc(now + Duration::minutes(minute));
+        sync_subscription_batch(&later, &grp_again, &enabled2, false, false)
+            .await
+            .unwrap();
+        runtime.drain_commands();
+    }
     assert!(
         !harness.telegram.recorded_calls().iter().any(|c| match c {
             RecordedTelegramCall::SendInlineKeyboard { chat_id, .. } => *chat_id == 902,

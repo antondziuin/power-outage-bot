@@ -1115,6 +1115,20 @@ pub fn leave_all_groups_mode(
     group_only_key: Option<&str>,
 ) {
     if !sub.is_all_groups_subscription {
+        // Both manual group selectors overwrite group_key before the next sync.
+        // Older posts lack a group tag, so preserve the old group while it is known.
+        if let (Some(next), Some(previous)) = (
+            group_only_key,
+            sub.manual_group_key.as_deref().or(sub.group_key.as_deref()),
+        ) {
+            if !previous.trim().is_empty() && !previous.eq_ignore_ascii_case(next) {
+                for day in sub.day_messages.values_mut() {
+                    if day.message_id > 0 && day.published_group_key.trim().is_empty() {
+                        day.published_group_key = previous.to_string();
+                    }
+                }
+            }
+        }
         return;
     }
     sub.is_all_groups_subscription = false;
@@ -1631,6 +1645,21 @@ pub fn build_daily_history_messages(
         .collect()
 }
 
+/// Use the same publication and group checks for buttons, previews and manual sends.
+pub(super) fn usable_day(sub: &ChannelSubscriptionState, day: &DayMessageState) -> bool {
+    let slots = day.schedule_slots_summary.trim();
+    let group = sub.manual_group_key.as_ref().or(sub.group_key.as_ref());
+    day.message_id > 0
+        && day
+            .pending_publish_operation_key
+            .as_deref()
+            .is_none_or(|key| key.trim().is_empty())
+        && !slots.is_empty()
+        && !matches!(slots, "дані графіка недоступні" | "невідомо")
+        && (day.published_group_key.trim().is_empty()
+            || group.is_some_and(|g| g.eq_ignore_ascii_case(&day.published_group_key)))
+}
+
 #[must_use]
 pub fn try_resolve_manage_schedule_day_preview(
     sub: &ChannelSubscriptionState,
@@ -1648,26 +1677,17 @@ pub fn try_resolve_manage_schedule_day_preview(
     let Some(target) = target_date else {
         return (None, day_label);
     };
-    let require_non_empty = selector == "tomorrow";
-    let mut candidates: Vec<&DayMessageState> = sub
+    let day = sub
         .day_messages
         .values()
-        .filter(|d| {
-            d.day_epoch > 0
-                && d.message_id > 0
-                && (!require_non_empty || !d.schedule_slots_summary.trim().is_empty())
+        .filter(|day| day.day_epoch > 0 && usable_day(sub, day))
+        .filter(|day| {
+            DateTime::<Utc>::from_timestamp(day.day_epoch, 0)
+                .is_some_and(|dt| dt.with_timezone(&tz).date_naive() == target)
         })
-        .collect();
-    candidates.sort_by_key(|d| d.day_epoch);
-
-    for candidate in candidates {
-        if let Some(dt) = DateTime::<Utc>::from_timestamp(candidate.day_epoch, 0) {
-            if dt.with_timezone(&tz).date_naive() == target {
-                return (Some(candidate.clone()), day_label);
-            }
-        }
-    }
-    (None, day_label)
+        .min_by_key(|day| day.day_epoch)
+        .cloned();
+    (day, day_label)
 }
 
 #[must_use]

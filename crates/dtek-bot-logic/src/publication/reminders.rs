@@ -201,6 +201,7 @@ pub async fn run_schedule_reminder_tick_with_cache(
         return Ok(outcome);
     };
 
+    crate::publication::health::reminder_tick_started();
     let tick_started = Instant::now();
     let enabled = state.enabled_subscriptions_snapshot();
     let mut eligible: Vec<&ChannelSubscriptionState> = enabled
@@ -949,7 +950,8 @@ async fn process_schedule_reminder(
     let retry = finished + house_notice_retry_delay(&res);
     if is_rate_limited(&res) {
         ctx.cooldowns
-            .start_cooldown(&local.channel_chat_id, &res, finished, None);
+            .start_cooldown(&local.channel_chat_id, &res, finished, None)
+            .await;
         // A failed SQLite release must not hide a Telegram 429 and let the
         // remainder of this tick continue hitting the same limit.
         if res.is_explicit_rejection {
